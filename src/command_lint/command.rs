@@ -16,4 +16,5 @@ pub use self::model::{
     CommandArg, CommandRedirect, EnvAssignment, InterceptedCommand, RedirectKind, RedirectTarget,
     ShellScope,
 };
+pub(super) use self::model::{FdRedirect, FileWriteMode, FileWriteTarget};
 pub use self::shell::ParsedCommand;

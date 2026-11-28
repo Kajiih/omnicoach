@@ -371,10 +371,21 @@ impl Topic {
         TopicDoc {
             description: "Command-line flag, argument and subcommand structure.",
             scope_note: "How command-line programs, subcommands and flags are passed in shell \
-                         invocations. Not version-control workflow semantics (see `vcs`).",
+                         invocations. Not version-control workflow semantics (see `vcs`) or \
+                         choosing dedicated agent tools over shell commands (see `tool-choice`).",
         },
     )
     .aliases(&["cli"]);
+
+    pub(crate) const TOOL_CHOICE: Self = Self::root(
+        "tool-choice",
+        TopicDoc {
+            description: "Choosing dedicated agent tools versus shell commands.",
+            scope_note: "Using shell commands where a dedicated agent tool exists (file writing, \
+                         editing, or reading). Not command-line flag structure (see \
+                         `command-line`) or version-control workflows (see `vcs`).",
+        },
+    );
 }
 
 /// Consensus facet: do reasonable people disagree with the rule?

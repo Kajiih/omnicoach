@@ -67,6 +67,22 @@ impl InterceptedCommand {
             None => after_cd,
         })
     }
+
+    /// Resolves the effective redirection outcome for file descriptor `fd` by folding
+    /// [`Self::redirects`] left to right under POSIX and Bash semantics.
+    ///
+    /// Returns `None` when no redirection modifies `fd` (including POSIX no-op self-duplications
+    /// `n>&n` / `n<&n` and Bash self-moves `n>&n-` / `n<&n-`).
+    #[must_use]
+    pub(in crate::command_lint) fn fd_redirect(&self, fd: u32) -> Option<FdRedirect<'_>> {
+        let mut outcome = None;
+        for redirect in &self.redirects {
+            if let Some(next) = redirect.effect_on_fd(fd) {
+                outcome = Some(next);
+            }
+        }
+        outcome
+    }
 }
 
 /// A single shell word (program name or CLI argument) with unquoted text and span.
@@ -137,6 +153,113 @@ pub struct CommandRedirect {
     pub span: SourceSpan,
 }
 
+impl CommandRedirect {
+    const fn effect_on_fd(&self, fd: u32) -> Option<FdRedirect<'_>> {
+        match self.kind {
+            RedirectKind::OutputAndError => {
+                self.combined_write_effect(fd, FileWriteMode::Overwrite)
+            }
+            RedirectKind::AppendOutputAndError => {
+                self.combined_write_effect(fd, FileWriteMode::Append)
+            }
+            RedirectKind::DuplicateInput | RedirectKind::DuplicateOutput => {
+                self.duplicate_effect_on_fd(fd)
+            }
+            _ => self.single_fd_effect(fd),
+        }
+    }
+
+    const fn combined_write_effect(&self, fd: u32, mode: FileWriteMode) -> Option<FdRedirect<'_>> {
+        if fd != 1 && fd != 2 {
+            return None;
+        }
+        match &self.target {
+            RedirectTarget::File(target) => {
+                Some(FdRedirect::WriteFile(FileWriteTarget { target, mode }))
+            }
+            _ => None,
+        }
+    }
+
+    const fn duplicate_effect_on_fd(&self, fd: u32) -> Option<FdRedirect<'_>> {
+        let target_fd = match self.kind {
+            RedirectKind::DuplicateInput => self.target_fd_or(0),
+            _ => self.target_fd_or(1),
+        };
+        match &self.target {
+            RedirectTarget::Fd(source_fd) if target_fd == fd && *source_fd != fd => {
+                Some(FdRedirect::DuplicateFd)
+            }
+            RedirectTarget::Close if target_fd == fd => Some(FdRedirect::Close),
+            RedirectTarget::MoveFd(source_fd) if target_fd == fd && *source_fd == fd => None,
+            RedirectTarget::MoveFd(source_fd) if *source_fd == fd => Some(FdRedirect::Close),
+            RedirectTarget::MoveFd(_) if target_fd == fd => Some(FdRedirect::DuplicateFd),
+            RedirectTarget::File(_)
+                if target_fd == fd
+                    || (self.fd.is_none()
+                        && matches!(self.kind, RedirectKind::DuplicateOutput)
+                        && fd == 2) =>
+            {
+                Some(FdRedirect::UnresolvedDuplicate)
+            }
+            _ => None,
+        }
+    }
+
+    const fn single_fd_effect(&self, fd: u32) -> Option<FdRedirect<'_>> {
+        let default_fd = match self.kind {
+            RedirectKind::Read
+            | RedirectKind::ReadWrite
+            | RedirectKind::HereDoc
+            | RedirectKind::HereString => 0,
+            _ => 1,
+        };
+        if self.target_fd_or(default_fd) != fd {
+            return None;
+        }
+        match (self.kind, &self.target) {
+            (RedirectKind::Write | RedirectKind::Clobber, RedirectTarget::File(target)) => {
+                Some(FdRedirect::WriteFile(FileWriteTarget {
+                    target,
+                    mode: FileWriteMode::Overwrite,
+                }))
+            }
+            (RedirectKind::Append, RedirectTarget::File(target)) => {
+                Some(FdRedirect::WriteFile(FileWriteTarget {
+                    target,
+                    mode: FileWriteMode::Append,
+                }))
+            }
+            (RedirectKind::Read, RedirectTarget::File(_)) => Some(FdRedirect::ReadFile),
+            (RedirectKind::ReadWrite, RedirectTarget::File(_)) => Some(FdRedirect::ReadWriteFile),
+            (RedirectKind::HereDoc, RedirectTarget::HereDoc { has_expansion, .. }) => {
+                Some(FdRedirect::HereDoc {
+                    has_expansion: *has_expansion,
+                })
+            }
+            (RedirectKind::HereString, RedirectTarget::HereString(_)) => {
+                Some(FdRedirect::HereString)
+            }
+            (
+                RedirectKind::Read
+                | RedirectKind::ReadWrite
+                | RedirectKind::Write
+                | RedirectKind::Append
+                | RedirectKind::Clobber,
+                RedirectTarget::ProcessSubstitution { .. },
+            ) => Some(FdRedirect::ProcessSubstitution),
+            _ => None,
+        }
+    }
+
+    const fn target_fd_or(&self, default: u32) -> u32 {
+        match self.fd {
+            Some(fd) => fd,
+            None => default,
+        }
+    }
+}
+
 /// Operator kind for a [`CommandRedirect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectKind {
@@ -162,6 +285,50 @@ pub enum RedirectKind {
     HereDoc,
     /// `<<< word`
     HereString,
+}
+
+/// Resolved per-descriptor outcome of a command's redirection list for one file descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::command_lint) enum FdRedirect<'a> {
+    /// Redirected to a file for writing (`>`, `>>`, `>|`, `&>`, `&>>`, bare `>&`).
+    WriteFile(FileWriteTarget<'a>),
+    /// Redirected to a file for reading (`<`).
+    ReadFile,
+    /// Opened read-write without truncation (`<>`).
+    ReadWriteFile,
+    /// Fed from a here-document (`<<` or `<<-`).
+    HereDoc {
+        /// `true` when the delimiter is unquoted and the body contains dynamic shell expansions.
+        has_expansion: bool,
+    },
+    /// Fed from a here-string (`<<<`).
+    HereString,
+    /// Duplicated or moved from another file descriptor (`n>&m`, `n<&m`, or destination `n` of `n>&m-`).
+    DuplicateFd,
+    /// Explicitly closed (`n>&-`, `n<&-`, or source descriptor `m` of `n>&m-` / `n<&m-`).
+    Close,
+    /// Redirected to a process substitution (`>(...)` or `<(...)`).
+    ProcessSubstitution,
+    /// Duplication with a non-descriptor word target (`2>&foo`, `>&"$FD"`, `<&foo`).
+    UnresolvedDuplicate,
+}
+
+/// Target file operand and write mode for a file-targeting output redirection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::command_lint) struct FileWriteTarget<'a> {
+    /// Target filename word.
+    pub target: &'a CommandArg,
+    /// Whether the redirection overwrites or appends.
+    pub mode: FileWriteMode,
+}
+
+/// How a file-targeting output redirection writes to its target path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::command_lint) enum FileWriteMode {
+    /// Truncates or creates the file (`>`, `>|`, `&>`, bare `>&`).
+    Overwrite,
+    /// Appends to the file (`>>`, `&>>`).
+    Append,
 }
 
 /// Target operand of a [`CommandRedirect`].
@@ -252,7 +419,39 @@ impl WorkingDirState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ParsedCommand;
     use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ExpectedFd<'a> {
+        None,
+        WriteFile(&'a str, FileWriteMode),
+        ReadFile,
+        ReadWriteFile,
+        HereDoc { has_expansion: bool },
+        HereString,
+        DuplicateFd,
+        Close,
+        ProcessSubstitution,
+        UnresolvedDuplicate,
+    }
+
+    fn project_fd_redirect(outcome: Option<FdRedirect<'_>>) -> ExpectedFd<'_> {
+        match outcome {
+            None => ExpectedFd::None,
+            Some(FdRedirect::WriteFile(found)) => {
+                ExpectedFd::WriteFile(found.target.text.as_str(), found.mode)
+            }
+            Some(FdRedirect::ReadFile) => ExpectedFd::ReadFile,
+            Some(FdRedirect::ReadWriteFile) => ExpectedFd::ReadWriteFile,
+            Some(FdRedirect::HereDoc { has_expansion }) => ExpectedFd::HereDoc { has_expansion },
+            Some(FdRedirect::HereString) => ExpectedFd::HereString,
+            Some(FdRedirect::DuplicateFd) => ExpectedFd::DuplicateFd,
+            Some(FdRedirect::Close) => ExpectedFd::Close,
+            Some(FdRedirect::ProcessSubstitution) => ExpectedFd::ProcessSubstitution,
+            Some(FdRedirect::UnresolvedDuplicate) => ExpectedFd::UnresolvedDuplicate,
+        }
+    }
 
     #[test]
     fn executable_base_name_strips_unix_directory_prefix() {
@@ -270,5 +469,219 @@ mod tests {
         };
         assert_eq!(bare.executable_base_name(), "jj");
         assert_eq!(qualified.executable_base_name(), "jj");
+    }
+
+    #[rstest::rstest]
+    #[case::implicit_write_fd1(
+        "echo hi > f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::explicit_write_fd1(
+        "echo hi 1> f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::append_fd1("echo hi >> f", 1, ExpectedFd::WriteFile("f", FileWriteMode::Append))]
+    #[case::clobber_fd1(
+        "echo hi >| f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::stderr_write_leaves_fd1_unset("echo hi 2> f", 1, ExpectedFd::None)]
+    #[case::stderr_write_sets_fd2(
+        "echo hi 2> f",
+        2,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::later_write_wins(
+        "echo hi > a > b",
+        1,
+        ExpectedFd::WriteFile("b", FileWriteMode::Overwrite)
+    )]
+    #[case::later_dup_to_stderr_overrides_fd1("echo hi > f >&2", 1, ExpectedFd::DuplicateFd)]
+    #[case::later_write_overrides_stderr_dup(
+        "echo hi >&2 > f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::self_dup_fd1_after_write_is_noop(
+        "echo hi > f 1>&1",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::self_dup_fd1_after_close_keeps_close("echo hi >&- 1>&1", 1, ExpectedFd::Close)]
+    #[case::self_dup_fd1_alone_is_none("echo hi 1>&1", 1, ExpectedFd::None)]
+    #[case::self_dup_fd0_after_heredoc_is_noop(
+        indoc::indoc! {"
+            cat <<'EOF' 0<&0 > f
+            hi
+            EOF"},
+        0,
+        ExpectedFd::HereDoc { has_expansion: false }
+    )]
+    #[case::self_move_fd1_after_write_is_noop(
+        "echo hi > f 1>&1-",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::close_stdout("echo hi >&-", 1, ExpectedFd::Close)]
+    #[case::close_stdin("cat <&-", 0, ExpectedFd::Close)]
+    #[case::close_stderr_leaves_fd1_unset("echo hi 2>&-", 1, ExpectedFd::None)]
+    #[case::move_fd2_to_stdout_sets_fd1("echo hi >&2-", 1, ExpectedFd::DuplicateFd)]
+    #[case::move_fd2_to_stdout_closes_fd2("echo hi >&2-", 2, ExpectedFd::Close)]
+    #[case::move_closes_source_fd1("echo hi > f 2>&1-", 1, ExpectedFd::Close)]
+    #[case::move_sets_dest_fd2("echo hi > f 2>&1-", 2, ExpectedFd::DuplicateFd)]
+    #[case::move_leaves_unrelated_fd3_unset("echo hi > f 2>&1-", 3, ExpectedFd::None)]
+    #[case::move_closes_source_fd0(
+        indoc::indoc! {"
+            cat <<'EOF' 3<&0-
+            hi
+            EOF"},
+        0,
+        ExpectedFd::Close
+    )]
+    #[case::move_sets_dest_fd3(
+        indoc::indoc! {"
+            cat <<'EOF' 3<&0-
+            hi
+            EOF"},
+        3,
+        ExpectedFd::DuplicateFd
+    )]
+    #[case::write_after_move_reopens_fd1(
+        "echo hi > f 2>&1- > g",
+        1,
+        ExpectedFd::WriteFile("g", FileWriteMode::Overwrite)
+    )]
+    #[case::ampersand_write_leaves_fd0_unset("echo hi &> f", 0, ExpectedFd::None)]
+    #[case::ampersand_write_sets_fd1(
+        "echo hi &> f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::ampersand_write_sets_fd2(
+        "echo hi &> f",
+        2,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::ampersand_write_leaves_fd3_unset("echo hi &> f", 3, ExpectedFd::None)]
+    #[case::ampersand_append_leaves_fd0_unset("echo hi &>> f", 0, ExpectedFd::None)]
+    #[case::ampersand_append_sets_fd1(
+        "echo hi &>> f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Append)
+    )]
+    #[case::ampersand_append_sets_fd2(
+        "echo hi &>> f",
+        2,
+        ExpectedFd::WriteFile("f", FileWriteMode::Append)
+    )]
+    #[case::ampersand_append_leaves_fd3_unset("echo hi &>> f", 3, ExpectedFd::None)]
+    #[case::bare_ampersand_write_sets_fd1(
+        "echo hi >& f",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::bare_ampersand_write_sets_fd2(
+        "echo hi >& f",
+        2,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::bare_read_write_leaves_fd1_unset("echo hi <> f", 1, ExpectedFd::None)]
+    #[case::bare_read_write_sets_fd0("echo hi <> f", 0, ExpectedFd::ReadWriteFile)]
+    #[case::explicit_fd1_read_write_is_not_truncating_write(
+        "echo hi 1<> f",
+        1,
+        ExpectedFd::ReadWriteFile
+    )]
+    #[case::write_then_dup_err_keeps_fd1_write(
+        "echo hi > f 2>&1",
+        1,
+        ExpectedFd::WriteFile("f", FileWriteMode::Overwrite)
+    )]
+    #[case::write_then_dup_err_sets_fd2_to_dup("echo hi > f 2>&1", 2, ExpectedFd::DuplicateFd)]
+    #[case::explicit_fd_dup_word_is_unresolved(
+        "echo hi 2>&foo",
+        2,
+        ExpectedFd::UnresolvedDuplicate
+    )]
+    #[case::explicit_fd_dup_word_leaves_fd1_unset("echo hi 2>&foo", 1, ExpectedFd::None)]
+    #[case::bare_dynamic_dup_is_unresolved(
+        r#"echo hi >&"$FD""#,
+        1,
+        ExpectedFd::UnresolvedDuplicate
+    )]
+    #[case::bare_dynamic_dup_overrides_fd2(
+        r#"echo hi 2> err.log >&"$OUT""#,
+        2,
+        ExpectedFd::UnresolvedDuplicate
+    )]
+    #[case::bare_dynamic_dup_leaves_fd0_unset(r#"echo hi >&"$OUT""#, 0, ExpectedFd::None)]
+    #[case::bare_dynamic_dup_leaves_fd3_unset(r#"echo hi >&"$OUT""#, 3, ExpectedFd::None)]
+    #[case::explicit_fd1_dynamic_dup_leaves_fd2_intact(
+        r#"echo hi 2> err.log 1>&"$FD""#,
+        2,
+        ExpectedFd::WriteFile("err.log", FileWriteMode::Overwrite)
+    )]
+    #[case::bare_input_dup_word_is_unresolved("cat <&foo", 0, ExpectedFd::UnresolvedDuplicate)]
+    #[case::bare_input_dup_word_leaves_fd2_intact(
+        "cat 2> err.log <&foo",
+        2,
+        ExpectedFd::WriteFile("err.log", FileWriteMode::Overwrite)
+    )]
+    #[case::read_after_heredoc_overrides_fd0(
+        indoc::indoc! {"
+            cat <<'EOF' < a.txt
+            hi
+            EOF"},
+        0,
+        ExpectedFd::ReadFile
+    )]
+    #[case::heredoc_after_read_overrides_fd0(
+        indoc::indoc! {"
+            cat < a.txt <<'EOF'
+            hi
+            EOF"},
+        0,
+        ExpectedFd::HereDoc { has_expansion: false }
+    )]
+    #[case::expanding_heredoc_preserves_flag(
+        indoc::indoc! {"
+            cat <<EOF
+            $HOME
+            EOF"},
+        0,
+        ExpectedFd::HereDoc { has_expansion: true }
+    )]
+    #[case::fd3_heredoc_leaves_fd0_unset(
+        indoc::indoc! {"
+            cat 3<<'EOF'
+            hi
+            EOF"},
+        0,
+        ExpectedFd::None
+    )]
+    #[case::fd3_heredoc_sets_fd3(
+        indoc::indoc! {"
+            cat 3<<'EOF'
+            hi
+            EOF"},
+        3,
+        ExpectedFd::HereDoc { has_expansion: false }
+    )]
+    #[case::herestring_sets_fd0("cat <<< hi", 0, ExpectedFd::HereString)]
+    #[case::herestring_leaves_fd1_unset("cat <<< hi", 1, ExpectedFd::None)]
+    #[case::output_process_substitution_fd1("echo hi > >(cat)", 1, ExpectedFd::ProcessSubstitution)]
+    #[case::input_process_substitution_fd0("cat < <(echo hi)", 0, ExpectedFd::ProcessSubstitution)]
+    fn fd_redirect_follows_left_to_right_posix_and_bash_order(
+        #[case] script: &str,
+        #[case] fd: u32,
+        #[case] expected: ExpectedFd<'_>,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let cmd = &parsed.commands()[0];
+        let actual = project_fd_redirect(cmd.fd_redirect(fd));
+        assert_eq!(actual, expected, "script: `{script}`, fd: {fd}");
     }
 }
