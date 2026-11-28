@@ -16,13 +16,14 @@ Items here represent design areas and technical directions to evaluate rather th
 - --include-tests on omnicoach graph slice: slice currently excludes tests/** callers, forcing a second rg call whenever finding which unit tests exercise a symbol before editing.
 - Add stmt, ann, assign, to banned abbreviations.
 - Is it a smell that we are calling `.clone` manually so many times?
-
 - I often see the following in omnicoach users: is it correct, should we make it by design?
-```
+
+```text
 
     # omni:ignore[specific-collection-parameter] -- Sequence[str] avoids bare-str iteration
     tokens: Sequence[str],
 ```
+
 - > omnicoach/.github/dependabot.yml tracks github-actions only (without cargo section),
   - Should we address this?
 
@@ -263,10 +264,11 @@ Candidates and known-gap follow-ups to prioritize, not commitments. Evaluated ca
     - **Description-preservation follow-ups on `jj describe` / `jj squash`**: optionally flag `jj squash -m` overwriting an already-described destination when `-u` was intended, and preserve configured commit trailers when updating an existing description.
     - **`unbounded-jj-log` follow-ups**: evaluate an optional `max-limit` cap on `-n` / `--limit` (for example `1000`) and whether `JjClient` (`--limit 1 -r <x> -T immutable`) should be queried on `<rev>::` to distinguish mutable roots from immutable bases (`trunk()::`, `main@origin::`), or whether purely syntactic boundedness (`<rev>:: & mutable()`) remains preferable.
 - **Shell & agent hook rules (`command_lint` + `hook`)**:
-  - *Status*: The candidates below predate [ADR 015](docs/dev/decisions/015_command_coaching_scope.md) and are inputs to the first-principles redesign (Prioritized Next Steps #1), not accepted designs.
+  - *Status*: The candidates below predate [ADR 015](docs/dev/decisions/015_command_coaching_scope.md) and are inputs to the first-principles redesign (Prioritized Next Steps #1), not accepted designs. `external-http-fetch` (`curl`/`wget`) was evaluated and not pursued (see [docs/dev/not_pursued_rules.md](docs/dev/not_pursued_rules.md)).
+  - *Harness tool capability and naming threading (`PreToolUseEvent` $\to$ `CommandContext` — trigger-gated)*: hook payloads across Claude Code, Gemini CLI, Codex, and Antigravity carry no harness identifier or available-tool list (and `omnicoach command` has no harness), so adapters infer capabilities from their protocol and payload shape. Defer threading a harness capability profile into `CommandContext` until adding the first coaching rule whose proper tool is absent in some harness (such as file-read on Codex).
   - *Executable existence check (deferred)*: `omnicoach hook` inherits `hooks.json`'s `PATH` rather than sandbox, Nix devshell, or `direnv` runtime `PATH`s, causing false positives on valid binaries; revisit only if hooks receive the target shell environment.
   - *Block redundant shell wrappers (`bash -c`, `sh -c`, `zsh -c`, `eval`)*: when the agent runner already executes in `bash`, wrapping commands in `bash -c "..."` or `eval` breaks prefix-based auto-approval, causes nested-quote `$VAR` bugs, and hides inner commands.
-  - *Block shell file-reading/editing, URL-fetching, and inline Python (`python3 -c`)*: reject `cat`, `head`, `tail`, `sed`, `curl`, `wget`, `tee`, heredoc/redirection writes to workspace files, and `python`/`python3 -c "..."`, steering agents to dedicated file/HTTP tools or a reusable script in `scratch/`.
+  - *Block shell file-reading/editing and inline Python (`python3 -c`)*: reject `cat`, `head`, `tail`, `sed`, `tee`, heredoc/redirection writes to workspace files, and `python`/`python3 -c "..."`, steering agents to dedicated file tools or a reusable script in `scratch/`.
   - *Block `rm` in agent scratch directories (`rm-in-scratch`)*: deny `rm` targeting agent conversation `scratch/` directories (`brain/<id>/scratch/` or configured scratch roots), instructing the agent to keep scratch files persisted for trajectory auditability and to overwrite via file tools or pick a new filename rather than triggering destructive-command approval prompts or opening a `scratch/` auto-allow escape surface.
   - *Enforce single-command prefix-approvable shapes when sandbox bypass is requested*: wire `BypassSandbox` on hook command events and warn/deny commands with unquoted pipes (`|`), command substitutions (`$(...)`), leading `VAR=val` env prefixes, or multi-command chains (`&&`, `;`, `\n`) when sandbox bypass is enabled.
   - *Configurable banned command / API patterns*: project- or profile-configured command replacements (e.g. steering raw build/search invocations to agent-friendly wrappers).
