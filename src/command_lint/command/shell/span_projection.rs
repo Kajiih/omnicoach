@@ -33,6 +33,11 @@ impl CharToByteMap {
         self.shift_local_span(self.map_local_span(brush_span))
     }
 
+    pub(super) fn map_trimmed_span(&self, source: &str, brush_span: &BrushSpan) -> SourceSpan {
+        let local = trim_leading_blanks(source, self.map_local_span(brush_span));
+        self.shift_local_span(local)
+    }
+
     pub(super) fn map_local_span(&self, brush_span: &BrushSpan) -> SourceSpan {
         SourceSpan::new(
             self.local_char_to_byte(brush_span.start.index),
@@ -53,6 +58,16 @@ impl CharToByteMap {
             |offsets| offsets.get(char_offset).copied().unwrap_or(self.byte_len),
         )
     }
+}
+
+/// Strips leading ASCII horizontal blanks (`' '` and `'\t'`) from `span` within `source`.
+fn trim_leading_blanks(source: &str, span: SourceSpan) -> SourceSpan {
+    let Some(slice) = source.get(span.start..span.end) else {
+        return span;
+    };
+    let trimmed = slice.trim_start_matches([' ', '\t']);
+    let leading = slice.len() - trimmed.len();
+    SourceSpan::new(span.start + leading, span.end)
 }
 
 /// Strips a trailing `\n` or `\r\n` line terminator from `span` within `source`.

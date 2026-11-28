@@ -11,7 +11,7 @@ use brush_parser::ast::{
     IoHereDocument, IoRedirect, Pipeline, Program, RedirectList, SeparatorOperator, SimpleCommand,
     SourceLocation as _, SubshellCommand, WhileOrUntilClauseCommand, Word,
 };
-use brush_parser::word::{WordPiece, WordPieceWithSource};
+use brush_parser::word::{BraceExpressionOrText, WordPiece, WordPieceWithSource};
 use brush_parser::{ParserOptions, Token, TokenizerOptions};
 
 use super::super::model::{
@@ -651,7 +651,15 @@ impl ScriptWalker<'_> {
                     span,
                 })
             }
-            IoRedirect::HereDocument(raw_fd, IoHereDocument { here_end, doc, .. }) => {
+            IoRedirect::HereDocument(
+                raw_fd,
+                IoHereDocument {
+                    requires_expansion,
+                    here_end,
+                    doc,
+                    ..
+                },
+            ) => {
                 let fd = raw_fd.and_then(|value| u32::try_from(value).ok());
                 let end_span = self.word_span(here_end);
                 let header_span = self.extend_redirect_span_left(end_span, raw_fd.is_some());
@@ -669,12 +677,15 @@ impl ScriptWalker<'_> {
                     doc_span.map_or(end_span, |body_span| hull_span(end_span, body_span));
                 let span =
                     doc_span.map_or(header_span, |body_span| hull_span(header_span, body_span));
+                let has_expansion = *requires_expansion
+                    && heredoc_body_has_expansion(&doc.value, &self.context.parser_options);
                 Some(CommandRedirect {
                     fd,
                     kind: RedirectKind::HereDoc,
                     target: RedirectTarget::HereDoc {
                         delimiter: here_end.value.clone(),
                         body: doc.value.clone(),
+                        has_expansion,
                         span: target_span,
                     },
                     span,
@@ -691,7 +702,7 @@ impl ScriptWalker<'_> {
         target: &IoFileRedirectTarget,
         sink: &mut NestedSink<'_>,
     ) -> Option<CommandRedirect> {
-        let redirect_kind = match kind {
+        let mut redirect_kind = match kind {
             IoFileRedirectKind::Read => RedirectKind::Read,
             IoFileRedirectKind::Write => RedirectKind::Write,
             IoFileRedirectKind::Append => RedirectKind::Append,
@@ -709,10 +720,15 @@ impl ScriptWalker<'_> {
             IoFileRedirectTarget::Duplicate(word) => {
                 let arg = self.parse_word(word, sink);
                 let span = arg.span;
-                let dup_target = arg
-                    .text
-                    .parse::<u32>()
-                    .map_or(RedirectTarget::File(arg), RedirectTarget::Fd);
+                let dup_target = classify_duplicate_target(arg);
+                // Bare `>&word` (without an explicit fd, fd close, fd move, or numeric dup)
+                // redirects both stdout and stderr in Bash when the target is static.
+                if redirect_kind == RedirectKind::DuplicateOutput
+                    && !has_explicit_fd
+                    && matches!(&dup_target, RedirectTarget::File(file) if !file.is_dynamic())
+                {
+                    redirect_kind = RedirectKind::OutputAndError;
+                }
                 (dup_target, span)
             }
             IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
@@ -746,19 +762,24 @@ impl ScriptWalker<'_> {
         target_span: SourceSpan,
         has_explicit_fd: bool,
     ) -> SourceSpan {
+        // Binary search the pre-trimmed, start-sorted token spans rather than raw `token_spans`:
+        // tokens buffered after `<<EOF` on the header line are emitted out of order with leading
+        // blanks, and sorting after blank trimming keeps binary search aligned with `word_span`.
         let target_token_position = self
             .context
-            .token_spans
+            .sorted_token_spans
             .partition_point(|span| span.start < target_span.start);
         if target_token_position == 0 {
             return target_span;
         }
-        let op_span = self.context.token_spans[target_token_position - 1];
-        let start = if has_explicit_fd
-            && target_token_position >= 2
-            && self.context.token_spans[target_token_position - 2].end == op_span.start
-        {
-            self.context.token_spans[target_token_position - 2].start
+        let op_span = self.context.sorted_token_spans[target_token_position - 1];
+        let start = if has_explicit_fd && target_token_position >= 2 {
+            let fd_span = self.context.sorted_token_spans[target_token_position - 2];
+            if fd_span.end == op_span.start {
+                fd_span.start
+            } else {
+                op_span.start
+            }
         } else {
             op_span.start
         };
@@ -779,13 +800,25 @@ impl ScriptWalker<'_> {
             return CommandArg {
                 text: raw.to_owned(),
                 span,
-                has_expansion: false,
-                static_prefix_len: raw.len(),
+                has_expansion: true,
+                static_prefix_len: 0,
             };
         };
 
+        let brace_raw_offset = first_brace_expansion_offset(raw, &self.context.parser_options);
         let mut builder = WordBuilder::with_capacity(raw.len());
-        Self::collect_word_pieces(&pieces, span.start, raw, &mut builder, sink);
+        Self::collect_word_pieces(
+            &pieces,
+            span.start,
+            raw,
+            false,
+            brace_raw_offset,
+            &mut builder,
+            sink,
+        );
+        if brace_raw_offset.is_some() {
+            builder.mark_expansion_at_start_if_unmarked();
+        }
         builder.finish(span)
     }
 
@@ -793,14 +826,34 @@ impl ScriptWalker<'_> {
         pieces: &[WordPieceWithSource],
         word_byte_start: usize,
         raw_word: &str,
+        in_double_quotes: bool,
+        brace_raw_offset: Option<usize>,
         builder: &mut WordBuilder,
         sink: &mut NestedSink<'_>,
     ) {
         for piece_with_source in pieces {
             match &piece_with_source.piece {
-                WordPiece::Text(text)
-                | WordPiece::SingleQuotedText(text)
-                | WordPiece::AnsiCQuotedText(text) => {
+                WordPiece::Text(text) => {
+                    if in_double_quotes {
+                        builder.push_static(text);
+                    } else {
+                        let glob_offset = text.find(['*', '?', '[']);
+                        let brace_offset = brace_raw_offset
+                            .filter(|raw_off| {
+                                (piece_with_source.start_index..piece_with_source.end_index)
+                                    .contains(raw_off)
+                            })
+                            .map(|raw_off| raw_off - piece_with_source.start_index);
+                        let expansion_offset =
+                            [glob_offset, brace_offset].into_iter().flatten().min();
+                        if let Some(offset) = expansion_offset {
+                            builder.push_static_and_expansion_tail(text, offset);
+                        } else {
+                            builder.push_static(text);
+                        }
+                    }
+                }
+                WordPiece::SingleQuotedText(text) | WordPiece::AnsiCQuotedText(text) => {
                     builder.push_static(text);
                 }
                 WordPiece::EscapeSequence(seq) => {
@@ -808,7 +861,15 @@ impl ScriptWalker<'_> {
                 }
                 WordPiece::DoubleQuotedSequence(inner)
                 | WordPiece::GettextDoubleQuotedSequence(inner) => {
-                    Self::collect_word_pieces(inner, word_byte_start, raw_word, builder, sink);
+                    Self::collect_word_pieces(
+                        inner,
+                        word_byte_start,
+                        raw_word,
+                        true,
+                        None,
+                        builder,
+                        sink,
+                    );
                 }
                 WordPiece::CommandSubstitution(inner_script) => {
                     builder.push_expansion(
@@ -866,7 +927,11 @@ impl ScriptWalker<'_> {
     fn word_span(&self, word: &Word) -> SourceSpan {
         word.location().map_or_else(
             || SourceSpan::new(0, 0),
-            |loc| self.context.char_offsets.map_span(&loc),
+            |loc| {
+                self.context
+                    .char_offsets
+                    .map_trimmed_span(self.context.source, &loc)
+            },
         )
     }
 }
@@ -886,6 +951,18 @@ impl WordBuilder {
 
     fn push_static(&mut self, piece: &str) {
         self.text.push_str(piece);
+    }
+
+    fn push_static_and_expansion_tail(&mut self, text: &str, split_offset: usize) {
+        let prefix = text.get(..split_offset).unwrap_or("");
+        let rest = text.get(split_offset..).unwrap_or(text);
+        self.text.push_str(prefix);
+        self.first_expansion_offset.get_or_insert(self.text.len());
+        self.text.push_str(rest);
+    }
+
+    fn mark_expansion_at_start_if_unmarked(&mut self) {
+        self.first_expansion_offset.get_or_insert(0);
     }
 
     fn push_expansion(&mut self, raw_word: &str, start_index: usize, end_index: usize) {
@@ -913,6 +990,7 @@ struct LoweringContext<'a> {
     tokens: Vec<Token>,
     char_offsets: CharToByteMap,
     token_spans: Vec<SourceSpan>,
+    sorted_token_spans: Vec<SourceSpan>,
     parser_options: ParserOptions,
     array_token_cursor: Cell<usize>,
 }
@@ -925,19 +1003,81 @@ impl<'a> LoweringContext<'a> {
         parser_options: ParserOptions,
     ) -> Self {
         let char_offsets = CharToByteMap::new(source, base_byte_offset);
+        // Strip leading horizontal blanks from every token span once so array-assignment
+        // lookup (`token_spans`) and sorted redirect lookup (`sorted_token_spans`) stay exact
+        // even when `brush-parser` buffers `NextLineIsHereDoc` tokens starting on a blank.
         let token_spans: Vec<SourceSpan> = tokens
             .iter()
-            .map(|token: &Token| char_offsets.map_span(token.location()))
+            .map(|token: &Token| char_offsets.map_trimmed_span(source, token.location()))
             .collect();
+        let mut sorted_token_spans = token_spans.clone();
+        sorted_token_spans.sort_by_key(|span| (span.start, span.end));
         Self {
             source,
             tokens,
             char_offsets,
             token_spans,
+            sorted_token_spans,
             parser_options,
             array_token_cursor: Cell::new(0),
         }
     }
+}
+
+fn heredoc_body_has_expansion(body: &str, parser_options: &ParserOptions) -> bool {
+    let Ok(pieces) = brush_parser::word::parse_heredoc(body, parser_options) else {
+        return true;
+    };
+    pieces.iter().any(|piece| {
+        matches!(
+            piece.piece,
+            WordPiece::ParameterExpansion(_)
+                | WordPiece::ArithmeticExpression(_)
+                | WordPiece::CommandSubstitution(_)
+                | WordPiece::BackquotedCommandSubstitution(_)
+        )
+    })
+}
+
+fn classify_duplicate_target(arg: CommandArg) -> RedirectTarget {
+    if arg.is_dynamic() {
+        return RedirectTarget::File(arg);
+    }
+    if arg.text == "-" {
+        return RedirectTarget::Close;
+    }
+    if let Some(moved_fd) = arg.text.strip_suffix('-').and_then(parse_ascii_fd) {
+        return RedirectTarget::MoveFd(moved_fd);
+    }
+    if let Some(fd) = parse_ascii_fd(&arg.text) {
+        return RedirectTarget::Fd(fd);
+    }
+    RedirectTarget::File(arg)
+}
+
+fn parse_ascii_fd(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
+}
+
+fn first_brace_expansion_offset(raw: &str, options: &ParserOptions) -> Option<usize> {
+    if !raw.contains('{') {
+        return None;
+    }
+    let Ok(maybe_parts) = brush_parser::word::parse_brace_expansions(raw, options) else {
+        return Some(0);
+    };
+    let parts = maybe_parts?;
+    let mut offset = 0usize;
+    for part in parts {
+        match part {
+            BraceExpressionOrText::Text(text) => offset += text.len(),
+            BraceExpressionOrText::Expr(_) => return Some(offset),
+        }
+    }
+    None
 }
 
 struct NestedSink<'a> {

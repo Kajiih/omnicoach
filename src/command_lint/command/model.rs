@@ -77,7 +77,7 @@ pub struct CommandArg {
     /// UTF-8 byte span in [`crate::command_lint::command::ParsedCommand::source`].
     pub span: SourceSpan,
     /// `true` if the word contains dynamic shell expansions (`$VAR`, `$(...)`, `$((...))`, `~`,
-    /// or `<(...)` / `>(...)` process substitutions).
+    /// `<(...)` / `>(...)` process substitutions, unquoted globs, or brace expansions).
     pub has_expansion: bool,
     /// Byte length of the leading prefix of [`Self::text`] that precedes any dynamic expansion.
     pub(super) static_prefix_len: usize,
@@ -85,7 +85,7 @@ pub struct CommandArg {
 
 impl CommandArg {
     /// Returns `true` if this word contains dynamic shell expansions (`$VAR`, `$(...)`, `$((...))`,
-    /// `~`, or `<(...)` / `>(...)` process substitutions).
+    /// `~`, `<(...)` / `>(...)` process substitutions, unquoted globs, or brace expansions).
     #[must_use]
     pub const fn is_dynamic(&self) -> bool {
         self.has_expansion
@@ -171,12 +171,18 @@ pub enum RedirectTarget {
     File(CommandArg),
     /// Numeric file descriptor target (`2>&1`).
     Fd(u32),
+    /// Closing a file descriptor (`>&-` or `<&-`).
+    Close,
+    /// Moving a file descriptor and closing the source (`>&2-` or `<&3-`).
+    MoveFd(u32),
     /// Here-document body and delimiter (`<<EOF ... EOF`).
     HereDoc {
         /// Delimiter word (`EOF`).
         delimiter: String,
         /// Unexpanded body content.
         body: String,
+        /// `true` when the delimiter is unquoted and the body contains dynamic shell expansions.
+        has_expansion: bool,
         /// Span of the delimiter and body.
         span: SourceSpan,
     },

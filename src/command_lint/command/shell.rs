@@ -732,4 +732,348 @@ mod tests {
             .collect();
         assert_eq!(actual, expected, "script: `{script}`");
     }
+
+    #[rstest::rstest]
+    #[case::heredoc_followed_by_output_redirect(
+        indoc::indoc! {r#"
+            cat <<'EOF' > script.py
+            print("hello")
+            EOF"#},
+        0,
+        1,
+        "> script.py",
+        indoc::indoc! {r#"
+            cat <<'EOF' > script.py
+            print("hello")
+            EOF"#},
+    )]
+    #[case::heredoc_followed_by_explicit_fd_redirect(
+        indoc::indoc! {r#"
+            cat <<'EOF' 1> script.py
+            print("hello")
+            EOF"#},
+        0,
+        1,
+        "1> script.py",
+        indoc::indoc! {r#"
+            cat <<'EOF' 1> script.py
+            print("hello")
+            EOF"#},
+    )]
+    #[case::heredoc_then_chained_command_redirect(
+        indoc::indoc! {"
+            cat <<'EOF' && echo hi > out.txt
+            body
+            EOF"},
+        1,
+        0,
+        "> out.txt",
+        "echo hi > out.txt",
+    )]
+    #[case::heredoc_then_tab_chained_command_redirect(
+        indoc::indoc! {"
+            cat <<'EOF'\t&& echo hi > out.txt
+            body
+            EOF"},
+        1,
+        0,
+        "> out.txt",
+        "echo hi > out.txt",
+    )]
+    fn test_redirect_span_stays_exact_with_heredoc_pending_tokens(
+        #[case] script: &str,
+        #[case] cmd_index: usize,
+        #[case] redirect_index: usize,
+        #[case] expected_redirect_slice: &str,
+        #[case] expected_cmd_slice: &str,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let cmd = &parsed.commands()[cmd_index];
+        let redirect = &cmd.redirects[redirect_index];
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(
+            &script[redirect.span.start..redirect.span.end],
+            expected_redirect_slice
+        );
+        assert_eq!(&script[cmd.span.start..cmd.span.end], expected_cmd_slice);
+    }
+
+    #[rstest::rstest]
+    #[case::single_quoted_delimiter_with_var(
+        indoc::indoc! {"
+            cat <<'EOF'
+            $HOME
+            EOF"},
+        false
+    )]
+    #[case::double_quoted_delimiter_with_cmd(
+        indoc::indoc! {r#"
+            cat <<"EOF"
+            $(date)
+            EOF"#},
+        false
+    )]
+    #[case::backslash_quoted_delimiter(
+        indoc::indoc! {r"
+            cat <<\EOF
+            $HOME
+            EOF"},
+        false
+    )]
+    #[case::partially_quoted_delimiter(
+        indoc::indoc! {r#"
+            cat <<E"O"F
+            `pwd`
+            EOF"#},
+        false
+    )]
+    #[case::unquoted_delimiter_without_expansion(
+        indoc::indoc! {"
+            cat <<EOF
+            hello literal
+            EOF"},
+        false
+    )]
+    #[case::unquoted_delimiter_escaped_dollar(
+        indoc::indoc! {r"
+            cat <<EOF
+            price \$HOME \`nope\`
+            EOF"},
+        false
+    )]
+    #[case::unquoted_tab_stripped_literal(
+        indoc::indoc! {"
+            cat <<-EOF
+            \t\thello literal
+            \tEOF"},
+        false
+    )]
+    #[case::unquoted_param_expansion(
+        indoc::indoc! {"
+            cat <<EOF
+            $HOME
+            EOF"},
+        true
+    )]
+    #[case::unquoted_double_quoted_var(
+        indoc::indoc! {r#"
+            cat <<EOF
+            "$HOME"
+            EOF"#},
+        true
+    )]
+    #[case::unquoted_braced_param(
+        indoc::indoc! {"
+            cat <<EOF
+            ${HOME}
+            EOF"},
+        true
+    )]
+    #[case::unquoted_command_sub(
+        indoc::indoc! {"
+            cat <<EOF
+            $(date)
+            EOF"},
+        true
+    )]
+    #[case::unquoted_backtick(
+        indoc::indoc! {"
+            cat <<EOF
+            `date`
+            EOF"},
+        true
+    )]
+    #[case::unquoted_arithmetic(
+        indoc::indoc! {"
+            cat <<EOF
+            $((1 + 1))
+            EOF"},
+        true
+    )]
+    #[case::unquoted_tab_stripped_with_var(
+        indoc::indoc! {"
+            cat <<-EOF
+            \t$HOME
+            EOF"},
+        true
+    )]
+    fn test_heredoc_has_expansion(#[case] script: &str, #[case] expected: bool) {
+        let parsed = ParsedCommand::new(script);
+        let target = parsed
+            .commands()
+            .first()
+            .and_then(|cmd| cmd.redirects.first())
+            .map(|redirect| &redirect.target);
+        assert!(!parsed.has_syntax_error());
+        assert!(matches!(
+            target,
+            Some(RedirectTarget::HereDoc { has_expansion, .. }) if *has_expansion == expected
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::dup_fd(
+        "echo hi 2>&1",
+        Some(2),
+        RedirectKind::DuplicateOutput,
+        RedirectTarget::Fd(1)
+    )]
+    #[case::close_out(
+        "echo hi >&-",
+        None,
+        RedirectKind::DuplicateOutput,
+        RedirectTarget::Close
+    )]
+    #[case::close_in("cat <&-", None, RedirectKind::DuplicateInput, RedirectTarget::Close)]
+    #[case::move_out(
+        "echo hi >&2-",
+        None,
+        RedirectKind::DuplicateOutput,
+        RedirectTarget::MoveFd(2)
+    )]
+    #[case::move_in(
+        "cat 3<&4-",
+        Some(3),
+        RedirectKind::DuplicateInput,
+        RedirectTarget::MoveFd(4)
+    )]
+    fn test_duplicate_descriptor_target_lowering(
+        #[case] script: &str,
+        #[case] expected_fd: Option<u32>,
+        #[case] expected_kind: RedirectKind,
+        #[case] expected_target: RedirectTarget,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let redirect = &parsed.commands()[0].redirects[0];
+        assert_eq!(redirect.fd, expected_fd);
+        assert_eq!(redirect.kind, expected_kind);
+        assert_eq!(redirect.target, expected_target);
+    }
+
+    #[rstest::rstest]
+    #[case::bare_output_and_error(
+        "echo hi >& out.txt",
+        None,
+        RedirectKind::OutputAndError,
+        "out.txt",
+        false
+    )]
+    #[case::plus_fd_is_filename("echo hi >&+1", None, RedirectKind::OutputAndError, "+1", false)]
+    #[case::explicit_fd_to_word(
+        "echo hi 2>&foo",
+        Some(2),
+        RedirectKind::DuplicateOutput,
+        "foo",
+        false
+    )]
+    #[case::bare_input_dup_word("cat <&foo", None, RedirectKind::DuplicateInput, "foo", false)]
+    #[case::bare_dynamic_dup(
+        r#"echo hi >&"$FD""#,
+        None,
+        RedirectKind::DuplicateOutput,
+        "$FD",
+        true
+    )]
+    fn test_duplicate_file_target_lowering(
+        #[case] script: &str,
+        #[case] expected_fd: Option<u32>,
+        #[case] expected_kind: RedirectKind,
+        #[case] expected_text: &str,
+        #[case] expected_dynamic: bool,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let redirect = &parsed.commands()[0].redirects[0];
+        let RedirectTarget::File(arg) = &redirect.target else {
+            panic!("expected file redirect target in `{script}`");
+        };
+        assert_eq!(redirect.fd, expected_fd);
+        assert_eq!(redirect.kind, expected_kind);
+        assert_eq!(arg.text, expected_text);
+        assert_eq!(arg.is_dynamic(), expected_dynamic);
+    }
+
+    #[rstest::rstest]
+    #[case::unquoted_star("echo *.py", true, "")]
+    #[case::unquoted_star_with_prefix("echo src/*.py", true, "src/")]
+    #[case::unquoted_question("echo a?b", true, "a")]
+    #[case::unquoted_bracket("echo [0-9]", true, "")]
+    #[case::unquoted_brace_list("echo {a,b}", true, "")]
+    #[case::unquoted_brace_sequence("echo --id={1..10}", true, "--id=")]
+    #[case::quoted_prefix_before_brace_list(r#"echo ab"x"{1,2}"#, true, "abx")]
+    #[case::quoted_piece_then_literal_before_brace("echo 'a'bc{1,2}", true, "abc")]
+    #[case::unquoted_glob_before_brace("echo a*{1,2}", true, "a")]
+    #[case::unquoted_brace_before_glob("echo a{1,2}*", true, "a")]
+    #[case::double_quoted_glob(r#"echo "*.py""#, false, "*.py")]
+    #[case::single_quoted_glob("echo '*.py'", false, "*.py")]
+    #[case::escaped_glob(r"echo \*.py", false, "*.py")]
+    #[case::double_quoted_brace(r#"echo "{1..10}""#, false, "{1..10}")]
+    #[case::single_quoted_brace("echo '{a,b}'", false, "{a,b}")]
+    #[case::single_element_brace_is_literal("echo {single}", false, "{single}")]
+    fn test_word_glob_and_brace_expansions(
+        #[case] script: &str,
+        #[case] expected_dynamic: bool,
+        #[case] expected_prefix: &str,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let arg = &parsed.commands()[0].arguments[0];
+        assert_eq!(arg.is_dynamic(), expected_dynamic, "script: {script}");
+        assert_eq!(arg.static_prefix(), expected_prefix, "script: {script}");
+    }
+
+    #[rstest::rstest]
+    #[case::heredoc_then_array_command_sub(
+        indoc::indoc! {"
+            cat <<'EOF' && ARR=(foo `jj status`) echo ok
+            body
+            EOF"},
+        1,
+        0,
+        "ARR=(foo `jj status`)",
+        "jj status"
+    )]
+    #[case::heredoc_then_two_assignments_with_array_command_sub(
+        indoc::indoc! {"
+            cat <<'EOF' && X=1 ARR=(`jj status`) echo ok
+            body
+            EOF"},
+        1,
+        1,
+        "ARR=(`jj status`)",
+        "jj status"
+    )]
+    fn test_array_assignment_and_nested_command_spans_after_heredoc(
+        #[case] script: &str,
+        #[case] outer_cmd_index: usize,
+        #[case] assignment_index: usize,
+        #[case] expected_assignment_slice: &str,
+        #[case] expected_nested_cmd_slice: &str,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let assignment = &parsed.commands()[outer_cmd_index].env_assignments[assignment_index];
+        let nested_cmd = &parsed.commands()[outer_cmd_index + 1];
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(
+            &script[assignment.span.start..assignment.span.end],
+            expected_assignment_slice
+        );
+        assert_eq!(
+            &script[nested_cmd.span.start..nested_cmd.span.end],
+            expected_nested_cmd_slice
+        );
+    }
+
+    #[test]
+    fn test_bare_array_assignment_command_sub_span_after_heredoc() {
+        let script = indoc::indoc! {"
+            cat <<'EOF' && ARR=(foo `jj status`)
+            body
+            EOF"};
+        let parsed = ParsedCommand::new(script);
+        let nested_cmd = &parsed.commands()[1];
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(
+            &script[nested_cmd.span.start..nested_cmd.span.end],
+            "jj status"
+        );
+    }
 }
