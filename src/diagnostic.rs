@@ -350,6 +350,12 @@ impl SourceSpan {
     pub const fn contains(self, other: Self) -> bool {
         self.start <= other.start && other.end <= self.end
     }
+
+    /// Smallest span enclosing both `self` and `other`.
+    #[must_use]
+    pub(crate) fn hull(self, other: Self) -> Self {
+        Self::new(self.start.min(other.start), self.end.max(other.end))
+    }
 }
 
 /// A 1-indexed line and column coordinate inside a file.

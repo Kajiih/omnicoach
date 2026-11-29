@@ -32,6 +32,11 @@ pub struct InterceptedCommand {
     pub enclosing_scopes: Vec<ShellScope>,
     /// Working directory state accumulated from preceding in-scope `cd` builtins.
     pub(super) working_dir: WorkingDirState,
+    /// `true` when an enclosing construct (pipeline, substitution, coprocess, function definition,
+    /// or compound-command stdout redirection) diverts or captures this command's inherited stdout.
+    pub(super) stdout_diverted: bool,
+    /// Multi-stage pipeline slot when this simple command is a direct stage of a pipeline.
+    pub(super) pipeline_membership: Option<PipelineMembership>,
 }
 
 impl InterceptedCommand {
@@ -90,6 +95,13 @@ impl InterceptedCommand {
             }
         }
         outcome
+    }
+
+    /// Returns `true` when an enclosing shell construct diverts or captures this command's
+    /// inherited stdout before its own [`Self::redirects`] are applied.
+    #[must_use]
+    pub(in crate::command_lint) const fn is_stdout_diverted(&self) -> bool {
+        self.stdout_diverted
     }
 }
 
@@ -172,6 +184,14 @@ pub struct CommandRedirect {
 }
 
 impl CommandRedirect {
+    /// Returns `true` when this redirection modifies file descriptor `fd` (writes, reads,
+    /// closes, moves, or duplicates onto it; no-op self-duplications such as `1>&1` return
+    /// `false`).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(super) const fn modifies_fd(&self, fd: u32) -> bool {
+        self.effect_on_fd(fd).is_some()
+    }
+
     const fn effect_on_fd(&self, fd: u32) -> Option<FdRedirect<'_>> {
         match self.kind {
             RedirectKind::OutputAndError => {
@@ -248,7 +268,9 @@ impl CommandRedirect {
                     mode: FileWriteMode::Append,
                 }))
             }
-            (RedirectKind::Read, RedirectTarget::File(_)) => Some(FdRedirect::ReadFile),
+            (RedirectKind::Read, RedirectTarget::File(target)) => {
+                Some(FdRedirect::ReadFile(target))
+            }
             (RedirectKind::ReadWrite, RedirectTarget::File(_)) => Some(FdRedirect::ReadWriteFile),
             (RedirectKind::HereDoc, RedirectTarget::HereDoc { has_expansion, .. }) => {
                 Some(FdRedirect::HereDoc {
@@ -311,7 +333,7 @@ pub(in crate::command_lint) enum FdRedirect<'a> {
     /// Redirected to a file for writing (`>`, `>>`, `>|`, `&>`, `&>>`, bare `>&`).
     WriteFile(FileWriteTarget<'a>),
     /// Redirected to a file for reading (`<`).
-    ReadFile,
+    ReadFile(&'a CommandArg),
     /// Opened read-write without truncation (`<>`).
     ReadWriteFile,
     /// Fed from a here-document (`<<` or `<<-`).
@@ -399,6 +421,83 @@ pub enum ShellScope {
     ProcessSubstitution,
 }
 
+/// Multi-stage pipeline identity and stage position for a direct pipeline stage command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PipelineMembership {
+    pub(super) pipeline_index: usize,
+    pub(super) stage_index: usize,
+}
+
+/// Ordered stages of a multi-stage shell pipeline (`a | b | c`).
+///
+/// Each slot holds `Some(command_index)` when that stage is a [`InterceptedCommand`] simple
+/// command, or `None` for compound commands, functions, and redirect-only simple commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommandPipeline {
+    pub(super) stages: Vec<Option<usize>>,
+}
+
+/// A multi-stage shell pipeline whose stages are all simple commands (at least two stages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::command_lint) struct SimplePipeline<'a> {
+    first: &'a InterceptedCommand,
+    middle: Vec<&'a InterceptedCommand>,
+    last: &'a InterceptedCommand,
+}
+
+impl<'a> SimplePipeline<'a> {
+    pub(super) fn from_stages(stages: Vec<&'a InterceptedCommand>) -> Option<Self> {
+        let mut iter = stages.into_iter();
+        let first = iter.next()?;
+        let last = iter.next_back()?;
+        let middle = iter.collect();
+        Some(Self {
+            first,
+            middle,
+            last,
+        })
+    }
+
+    /// First (producer) stage of the pipeline.
+    #[must_use]
+    pub(in crate::command_lint) const fn first(&self) -> &'a InterceptedCommand {
+        self.first
+    }
+
+    /// Downstream stages following [`Self::first`], ending with the final consumer.
+    pub(in crate::command_lint) fn rest(
+        &self,
+    ) -> impl Iterator<Item = &'a InterceptedCommand> + '_ {
+        self.middle
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.last))
+    }
+
+    /// Returns `true` when an enclosing shell construct diverts the pipeline's final stdout.
+    #[must_use]
+    pub(in crate::command_lint) const fn is_stdout_diverted(&self) -> bool {
+        self.last.is_stdout_diverted()
+    }
+
+    /// Smallest UTF-8 byte span enclosing every stage in the pipeline.
+    #[must_use]
+    pub(in crate::command_lint) fn span(&self) -> SourceSpan {
+        self.rest()
+            .fold(self.first.span, |hull, stage| hull.hull(stage.span))
+    }
+}
+
+/// A command execution unit yielded in execution order by
+/// [`crate::command_lint::command::ParsedCommand::execution_units`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::command_lint) enum ExecutionUnit<'a> {
+    /// A simple command that is not a direct stage of a multi-stage pipeline.
+    Standalone(&'a InterceptedCommand),
+    /// A multi-stage pipeline whose stages are all simple commands.
+    SimplePipeline(SimplePipeline<'a>),
+}
+
 /// Statically tracked working-directory offset relative to the session's initial directory, or
 /// `None` when a dynamic or environment-dependent `cd` invalidated tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,7 +543,7 @@ mod tests {
     enum ExpectedFd<'a> {
         None,
         WriteFile(&'a str, FileWriteMode),
-        ReadFile,
+        ReadFile(&'a str),
         ReadWriteFile,
         HereDoc { has_expansion: bool },
         HereString,
@@ -460,7 +559,7 @@ mod tests {
             Some(FdRedirect::WriteFile(found)) => {
                 ExpectedFd::WriteFile(found.target.text.as_str(), found.mode)
             }
-            Some(FdRedirect::ReadFile) => ExpectedFd::ReadFile,
+            Some(FdRedirect::ReadFile(target)) => ExpectedFd::ReadFile(target.text.as_str()),
             Some(FdRedirect::ReadWriteFile) => ExpectedFd::ReadWriteFile,
             Some(FdRedirect::HereDoc { has_expansion }) => ExpectedFd::HereDoc { has_expansion },
             Some(FdRedirect::HereString) => ExpectedFd::HereString,
@@ -676,8 +775,9 @@ mod tests {
             hi
             EOF"},
         0,
-        ExpectedFd::ReadFile
+        ExpectedFd::ReadFile("a.txt")
     )]
+    #[case::later_read_redirect_wins("cat < a.txt < b.txt", 0, ExpectedFd::ReadFile("b.txt"))]
     #[case::heredoc_after_read_overrides_fd0(
         indoc::indoc! {"
             cat < a.txt <<'EOF'

@@ -1,7 +1,7 @@
 //! Shell command-line AST and word-expansion parser (`brush_parser` on host and WASI targets;
 //! zero-import stub on `wasm32-unknown-unknown`).
 
-use super::model::InterceptedCommand;
+use super::model::{CommandPipeline, ExecutionUnit, InterceptedCommand, SimplePipeline};
 use crate::diagnostic::{SourceLocation, SourceSpan, VCS_CONTEXT_NAME};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -15,6 +15,7 @@ pub struct ParsedCommand {
     source: String,
     has_syntax_error: bool,
     commands: Vec<InterceptedCommand>,
+    pipelines: Vec<CommandPipeline>,
 }
 
 impl ParsedCommand {
@@ -30,6 +31,7 @@ impl ParsedCommand {
                 source: raw_command.to_string(),
                 has_syntax_error: lowered.has_syntax_error,
                 commands: lowered.commands,
+                pipelines: lowered.pipelines,
             }
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -38,6 +40,7 @@ impl ParsedCommand {
                 source: raw_command.to_string(),
                 has_syntax_error: true,
                 commands: Vec::new(),
+                pipelines: Vec::new(),
             }
         }
     }
@@ -59,6 +62,37 @@ impl ParsedCommand {
     #[must_use]
     pub fn commands(&self) -> &[InterceptedCommand] {
         &self.commands
+    }
+
+    /// Execution units in source order: standalone simple commands and complete multi-stage
+    /// simple-command pipelines.
+    ///
+    /// Non-initial stages of simple pipelines and simple stages of mixed pipelines containing
+    /// compound, function, or redirect-only stages are omitted from standalone emission so rules
+    /// never mistake a partial pipeline stage for an unpiped command.
+    #[must_use]
+    pub(in crate::command_lint) fn execution_units(&self) -> Vec<ExecutionUnit<'_>> {
+        let mut units = Vec::new();
+        for command in &self.commands {
+            match command.pipeline_membership {
+                None => units.push(ExecutionUnit::Standalone(command)),
+                Some(membership) if membership.stage_index == 0 => {
+                    let Some(pipeline) = self.pipelines.get(membership.pipeline_index) else {
+                        continue;
+                    };
+                    let stages: Option<Vec<&InterceptedCommand>> = pipeline
+                        .stages
+                        .iter()
+                        .map(|stage| stage.and_then(|index| self.commands.get(index)))
+                        .collect();
+                    if let Some(pipeline) = stages.and_then(SimplePipeline::from_stages) {
+                        units.push(ExecutionUnit::SimplePipeline(pipeline));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        units
     }
 
     /// Resolves a byte [`SourceSpan`] within this command line into a [`SourceLocation`].
@@ -1074,6 +1108,188 @@ mod tests {
         assert_eq!(
             &script[nested_cmd.span.start..nested_cmd.span.end],
             "jj status"
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExpectedUnit<'a> {
+        Standalone(&'a str, bool),
+        Pipeline(Vec<&'a str>, &'a str, bool),
+    }
+
+    fn summarize_units(parsed: &ParsedCommand) -> Vec<ExpectedUnit<'_>> {
+        let source = parsed.source();
+        parsed
+            .execution_units()
+            .into_iter()
+            .map(|unit| match unit {
+                ExecutionUnit::Standalone(cmd) => ExpectedUnit::Standalone(
+                    &source[cmd.span.start..cmd.span.end],
+                    cmd.is_stdout_diverted(),
+                ),
+                ExecutionUnit::SimplePipeline(pipeline) => {
+                    let span = pipeline.span();
+                    let stages = std::iter::once(pipeline.first())
+                        .chain(pipeline.rest())
+                        .map(InterceptedCommand::program_name)
+                        .collect();
+                    ExpectedUnit::Pipeline(
+                        stages,
+                        &source[span.start..span.end],
+                        pipeline.is_stdout_diverted(),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::standalone_top_level("cat a.txt", &[("cat", false)])]
+    #[case::chained_commands("cat a.txt && head -n 5 b.txt", &[("cat", false), ("head", false)])]
+    #[case::command_substitution(r#"echo "$(cat a.txt)""#, &[("echo", false), ("cat", true)])]
+    #[case::backtick_substitution("echo `cat a.txt`", &[("echo", false), ("cat", true)])]
+    #[case::process_substitution_arg("diff <(cat a.txt) <(cat b.txt)", &[("diff", false), ("cat", true), ("cat", true)])]
+    #[case::process_substitution_redirect("cat < <(cat a.txt)", &[("cat", false), ("cat", true)])]
+    #[case::coproc_diverts_stdout("coproc cat a.txt", &[("cat", true)])]
+    #[case::function_body_diverts_stdout("f() { cat a.txt; }", &[("cat", true)])]
+    #[case::function_body_pipeline_diverts_stdout("f() { cat a.txt | head -n 5; }", &[("cat", true), ("head", true)])]
+    #[case::function_redirect_diverts_stdout("f() { echo ok; } < <(cat a.txt)", &[("echo", true), ("cat", true)])]
+    #[case::brace_group_stdout_redirect("{ cat a.txt; cat b.txt; } > out.txt", &[("cat", true), ("cat", true)])]
+    #[case::brace_group_pipeline_stdout_redirect("{ cat a.txt | head -n 5; } > out.txt", &[("cat", true), ("head", true)])]
+    #[case::brace_group_stderr_redirect_keeps_stdout("{ cat a.txt; } 2>/dev/null", &[("cat", false)])]
+    #[case::brace_group_self_dup_keeps_stdout("{ cat a.txt; } 1>&1", &[("cat", false)])]
+    #[case::brace_group_quoted_self_dup_keeps_stdout(r#"{ cat a.txt; } 1>&"1""#, &[("cat", false)])]
+    #[case::brace_group_single_quoted_self_dup_keeps_stdout("{ cat a.txt; } 1>&'1'", &[("cat", false)])]
+    #[case::brace_group_ansi_c_self_dup_keeps_stdout("{ cat a.txt; } 1>&$'1'", &[("cat", false)])]
+    #[case::brace_group_escaped_self_dup_keeps_stdout(r"{ cat a.txt; } 1>&\1", &[("cat", false)])]
+    #[case::brace_group_self_move_keeps_stdout("{ cat a.txt; } 1>&1-", &[("cat", false)])]
+    #[case::brace_group_move_stdout_to_stderr_diverts("{ cat a.txt; } 2>&1-", &[("cat", true)])]
+    #[case::brace_group_dup_stdout_to_stderr_diverts("{ cat a.txt; } >&2", &[("cat", true)])]
+    #[case::brace_group_close_stdout_diverts("{ cat a.txt; } >&-", &[("cat", true)])]
+    #[case::brace_group_bare_dup_file_diverts("{ cat a.txt; } >&out.txt", &[("cat", true)])]
+    #[case::brace_group_stderr_dup_word_keeps_stdout("{ cat a.txt; } 2>&foo", &[("cat", false)])]
+    #[case::brace_group_dynamic_dup_stdout_diverts(r#"{ cat a.txt; } >&"$FD""#, &[("cat", true)])]
+    #[case::brace_group_output_and_error_diverts("{ cat a.txt; } &> out.txt", &[("cat", true)])]
+    #[case::brace_group_herestring_on_stdout_diverts("{ cat a.txt; } 1<<< hi", &[("cat", true)])]
+    #[case::brace_group_heredoc_on_stdout_diverts(
+        indoc::indoc! {"
+            { cat a.txt; } 1<<'EOF'
+            hi
+            EOF"},
+        &[("cat", true)]
+    )]
+    #[case::brace_group_redirect_cmd_sub_not_duplicated(r#"{ cat a.txt; } > "$(cat b.txt)""#, &[("cat", true), ("cat", true)])]
+    #[case::brace_group_redirect_proc_sub_keeps_stdout("{ cat a.txt; } < <(cat b.txt)", &[("cat", false), ("cat", true)])]
+    #[case::brace_group_read_write_on_stdout_diverts("{ cat a.txt; } 1<> out.txt", &[("cat", true)])]
+    #[case::brace_group_read_on_stdin_keeps_stdout("{ cat a.txt; } < in.txt", &[("cat", false)])]
+    #[case::brace_group_dup_stdin_from_stdout_keeps_stdout("{ cat a.txt; } <&1", &[("cat", false)])]
+    #[case::brace_group_move_stdout_to_stdin_diverts("{ cat a.txt; } <&1-", &[("cat", true)])]
+    #[case::subshell_stdout_redirect("(cat a.txt) > out.txt", &[("cat", true)])]
+    #[case::if_clause_stdout_redirect("if true; then cat a.txt; fi > out.txt", &[("true", true), ("cat", true)])]
+    #[case::compound_stage_in_pipeline("{ cat a.txt; } | grep foo", &[("cat", true), ("grep", false)])]
+    #[case::simple_pipeline_stages("cat a.txt | head -n 5 | tail -n 2", &[("cat", true), ("head", true), ("tail", false)])]
+    fn test_stdout_diverted_across_enclosing_constructs(
+        #[case] script: &str,
+        #[case] expected: &[(&str, bool)],
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let actual: Vec<(&str, bool)> = parsed
+            .commands()
+            .iter()
+            .map(|cmd| (cmd.program_name(), cmd.is_stdout_diverted()))
+            .collect();
+        assert!(!parsed.has_syntax_error(), "syntax error in: {script}");
+        assert_eq!(actual, expected, "script: {script}");
+    }
+
+    #[test]
+    fn test_execution_units_preserve_order_rebasing_and_mixed_pipelines() {
+        let script = indoc::indoc! {r#"
+            cat a.txt | tail -n +5 | head -n 5 && echo "$(cat b.txt | tail -n 3)"
+            cat c.txt | { head -n 2; }
+            X=$(cat d.txt | head -n 1) | grep ok
+            { cat e.txt; } > out.txt < <(cat f.txt | head -n 4)
+            f() { cat g.txt | head -n 2; }
+            { cat h.txt | head -n 2; } > out.txt"#};
+        let parsed = ParsedCommand::new(script);
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(
+            summarize_units(&parsed),
+            vec![
+                ExpectedUnit::Pipeline(
+                    vec!["cat", "tail", "head"],
+                    "cat a.txt | tail -n +5 | head -n 5",
+                    false
+                ),
+                ExpectedUnit::Standalone(r#"echo "$(cat b.txt | tail -n 3)""#, false),
+                ExpectedUnit::Pipeline(vec!["cat", "tail"], "cat b.txt | tail -n 3", true),
+                ExpectedUnit::Standalone("head -n 2", false),
+                ExpectedUnit::Pipeline(vec!["cat", "head"], "cat d.txt | head -n 1", true),
+                ExpectedUnit::Standalone("cat e.txt", true),
+                ExpectedUnit::Pipeline(vec!["cat", "head"], "cat f.txt | head -n 4", true),
+                ExpectedUnit::Pipeline(vec!["cat", "head"], "cat g.txt | head -n 2", true),
+                ExpectedUnit::Pipeline(vec!["cat", "head"], "cat h.txt | head -n 2", true),
+            ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::static_body_dynamic_redirect(
+        "{ ARR=(a b) cat x.txt; } < <(BAR=($DYN) echo ok)",
+        &[("ARR=(a b)", false), ("BAR=($DYN)", true)]
+    )]
+    #[case::dynamic_body_static_redirect(
+        "{ ARR=($DYN) cat x.txt; } < <(BAR=(a b) echo ok)",
+        &[("ARR=($DYN)", true), ("BAR=(a b)", false)]
+    )]
+    fn test_compound_body_and_redirect_array_assignments_preserve_source_order(
+        #[case] script: &str,
+        #[case] expected: &[(&str, bool)],
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let actual: Vec<(&str, bool)> = parsed
+            .commands()
+            .iter()
+            .flat_map(|cmd| &cmd.env_assignments)
+            .map(|env| {
+                (
+                    &script[env.span.start..env.span.end],
+                    env.value.is_dynamic(),
+                )
+            })
+            .collect();
+        assert!(!parsed.has_syntax_error(), "syntax error in: {script}");
+        assert_eq!(actual, expected, "script: {script}");
+    }
+
+    #[rstest::rstest]
+    #[case::stage_zero_heredoc(
+        indoc::indoc! {"
+            cat a.txt 3<<'EOF' | head -n 5
+            body
+            EOF"},
+        &["cat", "head"]
+    )]
+    #[case::middle_stage_heredoc(
+        indoc::indoc! {"
+            cat a.txt | head -n 5 3<<'EOF' | tail -n 2
+            body
+            EOF"},
+        &["cat", "head", "tail"]
+    )]
+    fn test_pipeline_span_computes_true_hull_with_heredoc(
+        #[case] script: &str,
+        #[case] expected_programs: &[&str],
+    ) {
+        let parsed = ParsedCommand::new(script);
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(
+            summarize_units(&parsed),
+            vec![ExpectedUnit::Pipeline(
+                expected_programs.to_vec(),
+                script,
+                false
+            )]
         );
     }
 }

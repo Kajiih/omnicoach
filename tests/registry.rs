@@ -444,7 +444,7 @@ fn test_rule_files_and_consts_are_named_after_their_rule() {
 }
 
 /// The verbs a suggestion may open with (guide §2.4).
-const SUGGESTION_VERBS: [&str; 25] = [
+const SUGGESTION_VERBS: [&str; 26] = [
     "Wrap",
     "Replace",
     "Rename",
@@ -470,6 +470,7 @@ const SUGGESTION_VERBS: [&str; 25] = [
     "Access",
     "Import",
     "Write",
+    "Read",
 ];
 /// Verbs that describe the fix; a summary states the fact and a rationale explains the harm.
 const FIX_VERBS: [&str; 5] = ["use", "replace", "add", "rename", "remove"];
@@ -479,7 +480,7 @@ const JUDGEMENT_WORDS: [&str; 5] = ["banned", "forbidden", "discouraged", "illeg
 const ABBREVIATIONS: [&str; 2] = ["e.g.", "i.e."];
 /// The placeholders every template draws from (guide §3); a rule may also use the `snake_case`
 /// of its own count option keys.
-const PLACEHOLDERS: [&str; 35] = [
+const PLACEHOLDERS: [&str; 36] = [
     "callee",
     "caller",
     "relation",
@@ -502,6 +503,7 @@ const PLACEHOLDERS: [&str; 35] = [
     "command",
     "program",
     "path",
+    "paths",
     "flag",
     "subcommand",
     "count",

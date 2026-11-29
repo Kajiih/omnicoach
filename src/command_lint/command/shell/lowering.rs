@@ -15,32 +15,35 @@ use brush_parser::word::{BraceExpressionOrText, WordPiece, WordPieceWithSource};
 use brush_parser::{ParserOptions, Token, TokenizerOptions};
 
 use super::super::model::{
-    CommandArg, CommandRedirect, EnvAssignment, InterceptedCommand, RedirectKind, RedirectTarget,
-    ShellScope, WorkingDirState,
+    CommandArg, CommandPipeline, CommandRedirect, EnvAssignment, InterceptedCommand,
+    PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellScope, WorkingDirState,
 };
 use super::super::wrappers::{CdEffect, classify_cd_effect};
-use super::span_projection::{CharToByteMap, hull_span, trim_trailing_newline};
+use super::span_projection::{CharToByteMap, trim_trailing_newline};
 use crate::diagnostic::SourceSpan;
 
 /// Result of tokenizing and lowering a shell script.
 pub(super) struct LoweredScript {
     pub(super) has_syntax_error: bool,
     pub(super) commands: Vec<InterceptedCommand>,
+    pub(super) pipelines: Vec<CommandPipeline>,
 }
 
-/// Tokenizes and parses `source`, returning all extracted [`InterceptedCommand`]s.
+/// Tokenizes and parses `source`, returning all extracted [`InterceptedCommand`]s and pipelines.
 pub(super) fn lower_script(source: &str) -> LoweredScript {
-    let mut commands = Vec::new();
+    let mut sink = LoweredSink::new();
     let has_syntax_error = !parse_script_into(
         source,
         0,
         &mut Vec::new(),
         &WorkingDirState::initial(),
-        &mut commands,
+        false,
+        &mut sink,
     );
     LoweredScript {
         has_syntax_error,
-        commands,
+        commands: sink.commands,
+        pipelines: sink.pipelines,
     }
 }
 
@@ -50,7 +53,8 @@ fn parse_script_into(
     base_byte_offset: usize,
     scopes: &mut Vec<ShellScope>,
     initial_cwd: &WorkingDirState,
-    out: &mut Vec<InterceptedCommand>,
+    stdout_diverted: bool,
+    out: &mut LoweredSink,
 ) -> bool {
     let parser_options = ParserOptions::default();
     let tokenizer_options = TokenizerOptions::default();
@@ -64,8 +68,43 @@ fn parse_script_into(
     let context = LoweringContext::from_tokens(source, base_byte_offset, tokens, parser_options);
     let walker = ScriptWalker { context: &context };
     let mut cwd = initial_cwd.clone();
-    walker.walk_program(&program, scopes, &mut cwd, out);
+    walker.walk_program(&program, scopes, &mut cwd, stdout_diverted, out);
     true
+}
+
+/// Accumulator for lowered commands and multi-stage pipelines that preserves internal indices when
+/// merging buffered sub-trees (such as nested substitutions within a simple command).
+struct LoweredSink {
+    commands: Vec<InterceptedCommand>,
+    pipelines: Vec<CommandPipeline>,
+}
+
+impl LoweredSink {
+    const fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            pipelines: Vec::new(),
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        let base_commands = self.commands.len();
+        let base_pipelines = self.pipelines.len();
+        self.commands
+            .extend(other.commands.into_iter().map(|mut command| {
+                if let Some(membership) = &mut command.pipeline_membership {
+                    membership.pipeline_index += base_pipelines;
+                }
+                command
+            }));
+        self.pipelines
+            .extend(other.pipelines.into_iter().map(|mut pipeline| {
+                for command_index in pipeline.stages.iter_mut().flatten() {
+                    *command_index += base_commands;
+                }
+                pipeline
+            }));
+    }
 }
 
 struct ScriptWalker<'a> {
@@ -78,12 +117,13 @@ impl ScriptWalker<'_> {
         program: &Program,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         let multiple_lines = program.complete_commands.len() > 1;
         let pushed = multiple_lines && push_unique_scope(scopes, ShellScope::ChainedList);
         for list in &program.complete_commands {
-            self.walk_compound_list(list, scopes, cwd, out);
+            self.walk_compound_list(list, scopes, cwd, stdout_diverted, out);
         }
         if pushed {
             scopes.pop();
@@ -95,7 +135,8 @@ impl ScriptWalker<'_> {
         list: &CompoundList,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         let has_multiple_items = list.0.len() > 1;
         for CompoundListItem(and_or, sep) in &list.0 {
@@ -105,9 +146,9 @@ impl ScriptWalker<'_> {
             let pushed_bg = is_async && push_unique_scope(scopes, ShellScope::Background);
             if is_async {
                 let mut bg_cwd = cwd.clone();
-                self.walk_and_or_list(and_or, scopes, &mut bg_cwd, out);
+                self.walk_and_or_list(and_or, scopes, &mut bg_cwd, stdout_diverted, out);
             } else {
-                self.walk_and_or_list(and_or, scopes, cwd, out);
+                self.walk_and_or_list(and_or, scopes, cwd, stdout_diverted, out);
             }
             if pushed_bg {
                 scopes.pop();
@@ -123,21 +164,22 @@ impl ScriptWalker<'_> {
         and_or: &AndOrList,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         let is_chained = !and_or.additional.is_empty();
         let pushed = is_chained && push_unique_scope(scopes, ShellScope::ChainedList);
         let mut before_step = cwd.clone();
-        self.walk_pipeline(&and_or.first, scopes, cwd, out);
+        self.walk_pipeline(&and_or.first, scopes, cwd, stdout_diverted, out);
         for item in &and_or.additional {
             match item {
                 AndOr::And(pipeline) => {
                     before_step = cwd.clone();
-                    self.walk_pipeline(pipeline, scopes, cwd, out);
+                    self.walk_pipeline(pipeline, scopes, cwd, stdout_diverted, out);
                 }
                 AndOr::Or(pipeline) => {
                     let mut or_cwd = before_step.clone();
-                    self.walk_pipeline(pipeline, scopes, &mut or_cwd, out);
+                    self.walk_pipeline(pipeline, scopes, &mut or_cwd, stdout_diverted, out);
                     if or_cwd != before_step {
                         cwd.merge(&or_cwd);
                     }
@@ -154,21 +196,47 @@ impl ScriptWalker<'_> {
         pipeline: &Pipeline,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         let is_pipeline = pipeline.seq.len() > 1;
         let pushed = is_pipeline && push_unique_scope(scopes, ShellScope::Pipeline);
         if is_pipeline {
-            for cmd in &pipeline.seq {
+            let pipeline_index = out.pipelines.len();
+            out.pipelines.push(CommandPipeline { stages: Vec::new() });
+            let mut stages = Vec::with_capacity(pipeline.seq.len());
+            let last_index = pipeline.seq.len() - 1;
+            for (stage_index, cmd) in pipeline.seq.iter().enumerate() {
+                let stage_stdout_diverted = stdout_diverted || stage_index < last_index;
                 let mut stage_cwd = cwd.clone();
-                self.walk_command(cmd, scopes, &mut stage_cwd, out);
+                let stage_cmd_index = if let Command::Simple(simple) = cmd {
+                    let cmd_index = self.walk_simple_command(
+                        simple,
+                        scopes,
+                        &mut stage_cwd,
+                        stage_stdout_diverted,
+                        out,
+                    );
+                    if let Some(index) = cmd_index {
+                        out.commands[index].pipeline_membership = Some(PipelineMembership {
+                            pipeline_index,
+                            stage_index,
+                        });
+                    }
+                    cmd_index
+                } else {
+                    self.walk_command(cmd, scopes, &mut stage_cwd, stage_stdout_diverted, out);
+                    None
+                };
+                stages.push(stage_cmd_index);
             }
+            out.pipelines[pipeline_index].stages = stages;
         } else if let Some(cmd) = pipeline.seq.first() {
             if pipeline.bang {
                 let mut negated_cwd = cwd.clone();
-                self.walk_command(cmd, scopes, &mut negated_cwd, out);
+                self.walk_command(cmd, scopes, &mut negated_cwd, stdout_diverted, out);
             } else {
-                self.walk_command(cmd, scopes, cwd, out);
+                self.walk_command(cmd, scopes, cwd, stdout_diverted, out);
             }
         }
         if pushed {
@@ -181,13 +249,23 @@ impl ScriptWalker<'_> {
         command: &Command,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         match command {
-            Command::Simple(simple) => self.walk_simple_command(simple, scopes, cwd, out),
+            Command::Simple(simple) => {
+                let _ = self.walk_simple_command(simple, scopes, cwd, stdout_diverted, out);
+            }
             Command::Compound(compound, redirects) => {
                 let redirect_cwd = cwd.clone();
-                self.walk_compound_command(compound, scopes, cwd, out);
+                let modifies_stdout = self.redirect_list_modifies_stdout(redirects.as_ref());
+                self.walk_compound_command(
+                    compound,
+                    scopes,
+                    cwd,
+                    stdout_diverted || modifies_stdout,
+                    out,
+                );
                 let mut sink = NestedSink {
                     scopes,
                     cwd: &redirect_cwd,
@@ -202,7 +280,7 @@ impl ScriptWalker<'_> {
                 let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
                 let redirect_cwd = cwd.clone();
                 let mut fn_cwd = cwd.clone();
-                self.walk_compound_command(compound, scopes, &mut fn_cwd, out);
+                self.walk_compound_command(compound, scopes, &mut fn_cwd, true, out);
                 let mut sink = NestedSink {
                     scopes,
                     cwd: &redirect_cwd,
@@ -225,20 +303,21 @@ impl ScriptWalker<'_> {
         compound: &CompoundCommand,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         match compound {
             CompoundCommand::Subshell(SubshellCommand { list, .. }) => {
                 let pushed = push_unique_scope(scopes, ShellScope::Subshell);
                 let mut sub_cwd = cwd.clone();
-                self.walk_compound_list(list, scopes, &mut sub_cwd, out);
+                self.walk_compound_list(list, scopes, &mut sub_cwd, stdout_diverted, out);
                 if pushed {
                     scopes.pop();
                 }
             }
             CompoundCommand::BraceGroup(brace) => {
                 let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
-                self.walk_compound_list(&brace.list, scopes, cwd, out);
+                self.walk_compound_list(&brace.list, scopes, cwd, stdout_diverted, out);
                 if pushed {
                     scopes.pop();
                 }
@@ -252,24 +331,24 @@ impl ScriptWalker<'_> {
                 }
                 let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
                 let mut loop_cwd = cwd.clone();
-                self.walk_compound_list(&body.list, scopes, &mut loop_cwd, out);
+                self.walk_compound_list(&body.list, scopes, &mut loop_cwd, stdout_diverted, out);
                 cwd.merge(&loop_cwd);
                 if pushed {
                     scopes.pop();
                 }
             }
             CompoundCommand::CaseClause(case_clause) => {
-                self.walk_case_clause(case_clause, scopes, cwd, out);
+                self.walk_case_clause(case_clause, scopes, cwd, stdout_diverted, out);
             }
             CompoundCommand::IfClause(if_clause) => {
-                self.walk_if_clause(if_clause, scopes, cwd, out);
+                self.walk_if_clause(if_clause, scopes, cwd, stdout_diverted, out);
             }
             CompoundCommand::WhileClause(WhileOrUntilClauseCommand(cond, body, _))
             | CompoundCommand::UntilClause(WhileOrUntilClauseCommand(cond, body, _)) => {
                 let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
                 let mut loop_cwd = cwd.clone();
-                self.walk_compound_list(cond, scopes, &mut loop_cwd, out);
-                self.walk_compound_list(&body.list, scopes, &mut loop_cwd, out);
+                self.walk_compound_list(cond, scopes, &mut loop_cwd, stdout_diverted, out);
+                self.walk_compound_list(&body.list, scopes, &mut loop_cwd, stdout_diverted, out);
                 cwd.merge(&loop_cwd);
                 if pushed {
                     scopes.pop();
@@ -278,7 +357,13 @@ impl ScriptWalker<'_> {
             CompoundCommand::ArithmeticForClause(arith_for) => {
                 let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
                 let mut loop_cwd = cwd.clone();
-                self.walk_compound_list(&arith_for.body.list, scopes, &mut loop_cwd, out);
+                self.walk_compound_list(
+                    &arith_for.body.list,
+                    scopes,
+                    &mut loop_cwd,
+                    stdout_diverted,
+                    out,
+                );
                 cwd.merge(&loop_cwd);
                 if pushed {
                     scopes.pop();
@@ -286,7 +371,7 @@ impl ScriptWalker<'_> {
             }
             CompoundCommand::Coprocess(coproc) => {
                 let mut coproc_cwd = cwd.clone();
-                self.walk_command(&coproc.body, scopes, &mut coproc_cwd, out);
+                self.walk_command(&coproc.body, scopes, &mut coproc_cwd, true, out);
             }
             CompoundCommand::Arithmetic(_) => {}
         }
@@ -297,7 +382,8 @@ impl ScriptWalker<'_> {
         CaseClauseCommand { value, cases, .. }: &CaseClauseCommand,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         {
             let mut sink = NestedSink { scopes, cwd, out };
@@ -319,7 +405,7 @@ impl ScriptWalker<'_> {
             }
             if let Some(case_commands) = &case_item.cmd {
                 let mut arm_cwd = entry_cwd.clone();
-                self.walk_compound_list(case_commands, scopes, &mut arm_cwd, out);
+                self.walk_compound_list(case_commands, scopes, &mut arm_cwd, stdout_diverted, out);
                 merged_cwd.merge(&arm_cwd);
             }
         }
@@ -339,24 +425,31 @@ impl ScriptWalker<'_> {
         }: &IfClauseCommand,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
     ) {
         let pushed = push_unique_scope(scopes, ShellScope::CompoundBlock);
         let entry_cwd = cwd.clone();
         let mut then_cwd = entry_cwd.clone();
-        self.walk_compound_list(condition, scopes, &mut then_cwd, out);
-        self.walk_compound_list(then, scopes, &mut then_cwd, out);
+        self.walk_compound_list(condition, scopes, &mut then_cwd, stdout_diverted, out);
+        self.walk_compound_list(then, scopes, &mut then_cwd, stdout_diverted, out);
         let mut merged_cwd = then_cwd;
         let mut has_unconditional_else = false;
         if let Some(else_clauses) = elses {
             for else_clause in else_clauses {
                 let mut else_cwd = entry_cwd.clone();
                 if let Some(else_cond) = &else_clause.condition {
-                    self.walk_compound_list(else_cond, scopes, &mut else_cwd, out);
+                    self.walk_compound_list(else_cond, scopes, &mut else_cwd, stdout_diverted, out);
                 } else {
                     has_unconditional_else = true;
                 }
-                self.walk_compound_list(&else_clause.body, scopes, &mut else_cwd, out);
+                self.walk_compound_list(
+                    &else_clause.body,
+                    scopes,
+                    &mut else_cwd,
+                    stdout_diverted,
+                    out,
+                );
                 merged_cwd.merge(&else_cwd);
             }
         }
@@ -369,10 +462,22 @@ impl ScriptWalker<'_> {
         }
     }
 
+    /// Checks whether any redirect in `redirects` modifies `STDOUT_FD` without lowering nested
+    /// substitutions, preserving source-order cursor traversal for compound commands.
+    fn redirect_list_modifies_stdout(&self, redirects: Option<&RedirectList>) -> bool {
+        let Some(RedirectList(list)) = redirects else {
+            return false;
+        };
+        list.iter().any(|redirect| {
+            self.parse_io_redirect(redirect, None)
+                .is_some_and(|lowered| lowered.modifies_fd(STDOUT_FD))
+        })
+    }
+
     fn walk_redirect_list(&self, redirects: Option<&RedirectList>, sink: &mut NestedSink<'_>) {
         if let Some(RedirectList(list)) = redirects {
             for redirect in list {
-                let _ = self.parse_io_redirect(redirect, sink);
+                let _ = self.parse_io_redirect(redirect, Some(sink));
             }
         }
     }
@@ -382,18 +487,19 @@ impl ScriptWalker<'_> {
         simple: &SimpleCommand,
         scopes: &mut Vec<ShellScope>,
         cwd: &mut WorkingDirState,
-        out: &mut Vec<InterceptedCommand>,
-    ) {
+        stdout_diverted: bool,
+        out: &mut LoweredSink,
+    ) -> Option<usize> {
         let mut env_assignments = Vec::new();
         let mut redirects = Vec::new();
         let mut arguments = Vec::new();
-        let mut nested_commands = Vec::new();
+        let mut nested_sink = LoweredSink::new();
 
         let program = {
             let mut sink = NestedSink {
                 scopes,
                 cwd,
-                out: &mut nested_commands,
+                out: &mut nested_sink,
             };
 
             if let Some(prefix) = &simple.prefix {
@@ -428,19 +534,20 @@ impl ScriptWalker<'_> {
             program
         };
 
-        if let Some(program) = program {
+        let command_index = program.map(|program| {
             let cd_effect = classify_cd_effect(&program, &arguments);
             let mut span = program.span;
             for env in &env_assignments {
-                span = hull_span(span, env.span);
+                span = span.hull(env.span);
             }
             for arg in &arguments {
-                span = hull_span(span, arg.span);
+                span = span.hull(arg.span);
             }
             for redirect in &redirects {
-                span = hull_span(span, redirect.span);
+                span = span.hull(redirect.span);
             }
-            out.push(InterceptedCommand {
+            let index = out.commands.len();
+            out.commands.push(InterceptedCommand {
                 span,
                 program,
                 arguments,
@@ -448,15 +555,19 @@ impl ScriptWalker<'_> {
                 redirects,
                 enclosing_scopes: scopes.clone(),
                 working_dir: cwd.clone(),
+                stdout_diverted,
+                pipeline_membership: None,
             });
             match cd_effect {
                 CdEffect::None => {}
                 CdEffect::Static(target) => cwd.apply_static_cd(Path::new(&target)),
                 CdEffect::Unknown => *cwd = WorkingDirState::unknown(),
             }
-        }
+            index
+        });
 
-        out.extend(nested_commands);
+        out.extend(nested_sink);
+        command_index
     }
 
     fn collect_prefix_or_suffix_item(
@@ -506,7 +617,7 @@ impl ScriptWalker<'_> {
                 arguments.push(self.parse_word(word, sink));
             }
             CommandPrefixOrSuffixItem::IoRedirect(io_redirect) => {
-                if let Some(redirect) = self.parse_io_redirect(io_redirect, sink) {
+                if let Some(redirect) = self.parse_io_redirect(io_redirect, Some(sink)) {
                     redirects.push(redirect);
                 }
             }
@@ -520,7 +631,7 @@ impl ScriptWalker<'_> {
                 });
                 let pushed = push_unique_scope(sink.scopes, ShellScope::ProcessSubstitution);
                 let mut proc_cwd = sink.cwd.clone();
-                self.walk_compound_list(&subshell.list, sink.scopes, &mut proc_cwd, sink.out);
+                self.walk_compound_list(&subshell.list, sink.scopes, &mut proc_cwd, true, sink.out);
                 if pushed {
                     sink.scopes.pop();
                 }
@@ -552,7 +663,7 @@ impl ScriptWalker<'_> {
                 let scalar_span = val_word
                     .location()
                     .map_or(value_span, |loc| self.context.char_offsets.map_span(&loc));
-                self.parse_word_at_span(&val_word.value, scalar_span, sink)
+                self.parse_word_at_span(&val_word.value, scalar_span, Some(sink))
             }
             AssignmentValue::Array(_) => {
                 self.parse_array_assignment(&mut full_span, value_span, sink)
@@ -601,7 +712,7 @@ impl ScriptWalker<'_> {
                     }
                     Token::Word(word_text, _) if depth == 1 => {
                         has_expansion |= self
-                            .parse_word_at_span(word_text, token_span, sink)
+                            .parse_word_at_span(word_text, token_span, Some(sink))
                             .is_dynamic();
                     }
                     _ => {}
@@ -619,7 +730,7 @@ impl ScriptWalker<'_> {
     fn parse_io_redirect(
         &self,
         io_redirect: &IoRedirect,
-        sink: &mut NestedSink<'_>,
+        sink: Option<&mut NestedSink<'_>>,
     ) -> Option<CommandRedirect> {
         match io_redirect {
             IoRedirect::File(raw_fd, kind, target) => {
@@ -627,7 +738,7 @@ impl ScriptWalker<'_> {
                 self.parse_file_redirect(fd, raw_fd.is_some(), kind, target, sink)
             }
             IoRedirect::OutputAndError(word, append) => {
-                let arg = self.parse_word(word, sink);
+                let arg = self.parse_word_with_sink(word, sink);
                 let span = self.extend_redirect_span_left(arg.span, false);
                 Some(CommandRedirect {
                     fd: None,
@@ -642,7 +753,7 @@ impl ScriptWalker<'_> {
             }
             IoRedirect::HereString(raw_fd, word) => {
                 let fd = raw_fd.and_then(|value| u32::try_from(value).ok());
-                let arg = self.parse_word(word, sink);
+                let arg = self.parse_word_with_sink(word, sink);
                 let span = self.extend_redirect_span_left(arg.span, raw_fd.is_some());
                 Some(CommandRedirect {
                     fd,
@@ -673,10 +784,8 @@ impl ScriptWalker<'_> {
                         self.context.char_offsets.shift_local_span(local)
                     })
                     .filter(|span| span.end > span.start);
-                let target_span =
-                    doc_span.map_or(end_span, |body_span| hull_span(end_span, body_span));
-                let span =
-                    doc_span.map_or(header_span, |body_span| hull_span(header_span, body_span));
+                let target_span = doc_span.map_or(end_span, |body_span| end_span.hull(body_span));
+                let span = doc_span.map_or(header_span, |body_span| header_span.hull(body_span));
                 let has_expansion = *requires_expansion
                     && heredoc_body_has_expansion(&doc.value, &self.context.parser_options);
                 Some(CommandRedirect {
@@ -700,7 +809,7 @@ impl ScriptWalker<'_> {
         has_explicit_fd: bool,
         kind: &IoFileRedirectKind,
         target: &IoFileRedirectTarget,
-        sink: &mut NestedSink<'_>,
+        sink: Option<&mut NestedSink<'_>>,
     ) -> Option<CommandRedirect> {
         let mut redirect_kind = match kind {
             IoFileRedirectKind::Read => RedirectKind::Read,
@@ -713,12 +822,12 @@ impl ScriptWalker<'_> {
         };
         let (resolved_target, target_span) = match target {
             IoFileRedirectTarget::Filename(word) => {
-                let arg = self.parse_word(word, sink);
+                let arg = self.parse_word_with_sink(word, sink);
                 let span = arg.span;
                 (RedirectTarget::File(arg), span)
             }
             IoFileRedirectTarget::Duplicate(word) => {
-                let arg = self.parse_word(word, sink);
+                let arg = self.parse_word_with_sink(word, sink);
                 let span = arg.span;
                 let dup_target = classify_duplicate_target(arg);
                 // Bare `>&word` (without an explicit fd, fd close, fd move, or numeric dup)
@@ -733,11 +842,19 @@ impl ScriptWalker<'_> {
             }
             IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
                 let sub_span = self.context.char_offsets.map_span(&subshell.loc);
-                let pushed = push_unique_scope(sink.scopes, ShellScope::ProcessSubstitution);
-                let mut proc_cwd = sink.cwd.clone();
-                self.walk_compound_list(&subshell.list, sink.scopes, &mut proc_cwd, sink.out);
-                if pushed {
-                    sink.scopes.pop();
+                if let Some(sink) = sink {
+                    let pushed = push_unique_scope(sink.scopes, ShellScope::ProcessSubstitution);
+                    let mut proc_cwd = sink.cwd.clone();
+                    self.walk_compound_list(
+                        &subshell.list,
+                        sink.scopes,
+                        &mut proc_cwd,
+                        true,
+                        sink.out,
+                    );
+                    if pushed {
+                        sink.scopes.pop();
+                    }
                 }
                 (
                     RedirectTarget::ProcessSubstitution { span: sub_span },
@@ -787,6 +904,10 @@ impl ScriptWalker<'_> {
     }
 
     fn parse_word(&self, word: &Word, sink: &mut NestedSink<'_>) -> CommandArg {
+        self.parse_word_with_sink(word, Some(sink))
+    }
+
+    fn parse_word_with_sink(&self, word: &Word, sink: Option<&mut NestedSink<'_>>) -> CommandArg {
         self.parse_word_at_span(&word.value, self.word_span(word), sink)
     }
 
@@ -794,7 +915,7 @@ impl ScriptWalker<'_> {
         &self,
         raw: &str,
         span: SourceSpan,
-        sink: &mut NestedSink<'_>,
+        sink: Option<&mut NestedSink<'_>>,
     ) -> CommandArg {
         let Ok(pieces) = brush_parser::word::parse(raw, &self.context.parser_options) else {
             return CommandArg {
@@ -829,7 +950,7 @@ impl ScriptWalker<'_> {
         in_double_quotes: bool,
         brace_raw_offset: Option<usize>,
         builder: &mut WordBuilder,
-        sink: &mut NestedSink<'_>,
+        mut sink: Option<&mut NestedSink<'_>>,
     ) {
         for piece_with_source in pieces {
             match &piece_with_source.piece {
@@ -868,7 +989,7 @@ impl ScriptWalker<'_> {
                         true,
                         None,
                         builder,
-                        sink,
+                        sink.as_deref_mut(),
                     );
                 }
                 WordPiece::CommandSubstitution(inner_script) => {
@@ -877,18 +998,22 @@ impl ScriptWalker<'_> {
                         piece_with_source.start_index,
                         piece_with_source.end_index,
                     );
-                    // `$(` is 2 ASCII bytes before `inner_script`.
-                    let inner_base = word_byte_start + piece_with_source.start_index + 2;
-                    let pushed = push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
-                    let _ = parse_script_into(
-                        inner_script,
-                        inner_base,
-                        sink.scopes,
-                        sink.cwd,
-                        sink.out,
-                    );
-                    if pushed {
-                        sink.scopes.pop();
+                    if let Some(sink) = sink.as_deref_mut() {
+                        // `$(` is 2 ASCII bytes before `inner_script`.
+                        let inner_base = word_byte_start + piece_with_source.start_index + 2;
+                        let pushed =
+                            push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
+                        let _ = parse_script_into(
+                            inner_script,
+                            inner_base,
+                            sink.scopes,
+                            sink.cwd,
+                            true,
+                            sink.out,
+                        );
+                        if pushed {
+                            sink.scopes.pop();
+                        }
                     }
                 }
                 WordPiece::BackquotedCommandSubstitution(inner_script) => {
@@ -897,18 +1022,22 @@ impl ScriptWalker<'_> {
                         piece_with_source.start_index,
                         piece_with_source.end_index,
                     );
-                    // `` ` `` is 1 ASCII byte before `inner_script`.
-                    let inner_base = word_byte_start + piece_with_source.start_index + 1;
-                    let pushed = push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
-                    let _ = parse_script_into(
-                        inner_script,
-                        inner_base,
-                        sink.scopes,
-                        sink.cwd,
-                        sink.out,
-                    );
-                    if pushed {
-                        sink.scopes.pop();
+                    if let Some(sink) = sink.as_deref_mut() {
+                        // `` ` `` is 1 ASCII byte before `inner_script`.
+                        let inner_base = word_byte_start + piece_with_source.start_index + 1;
+                        let pushed =
+                            push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
+                        let _ = parse_script_into(
+                            inner_script,
+                            inner_base,
+                            sink.scopes,
+                            sink.cwd,
+                            true,
+                            sink.out,
+                        );
+                        if pushed {
+                            sink.scopes.pop();
+                        }
                     }
                 }
                 WordPiece::ParameterExpansion(_)
@@ -1083,7 +1212,7 @@ fn first_brace_expansion_offset(raw: &str, options: &ParserOptions) -> Option<us
 struct NestedSink<'a> {
     scopes: &'a mut Vec<ShellScope>,
     cwd: &'a WorkingDirState,
-    out: &'a mut Vec<InterceptedCommand>,
+    out: &'a mut LoweredSink,
 }
 
 enum AssignmentSink<'a> {

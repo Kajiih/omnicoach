@@ -72,7 +72,7 @@ The three fields are orthogonal (`rule_design_guide.md` §2). This section fixes
 
 ### 2.4 `suggestion`: the fix
 
-* Imperative mood, starts with a verb from the current list: `Wrap`, `Replace`, `Rename`, `Split`, `Add`, `Remove`, `Move`, `Pass`, `Wait`, `Destructure`, `Unpack`, `Insert`, `Spawn`, `Create`, `Load`, `Narrow`, `Assert`, `Inject`, `Specify`, `Verify`, `Extract`, `Synchronize`, `Access`, `Import`, `Write`. The list grows when a fix needs a verb that is not in it (see the introduction).
+* Imperative mood, starts with a verb from the current list: `Wrap`, `Replace`, `Rename`, `Split`, `Add`, `Remove`, `Move`, `Pass`, `Wait`, `Destructure`, `Unpack`, `Insert`, `Spawn`, `Create`, `Load`, `Narrow`, `Assert`, `Inject`, `Specify`, `Verify`, `Extract`, `Synchronize`, `Access`, `Import`, `Write`, `Read`. The list grows when a fix needs a verb that is not in it (see the introduction).
 * One canonical replacement per language, idiomatic to that language. Per-language variants replace the language-neutral `base` text entirely; a field that has a variant for every language of the rule declares no `base`, since it would never be shown (checked by `tests/registry.rs`).
 * Does not repeat "instead of `<bad construct>`" and does not re-explain the harm.
 * Claims no more certainty than the rule has. When the replacement is inferred heuristically, the summary hedges ("appears to") and the suggestion is conditional on intent ("if `{function}` is not meant to mutate `{name}`"). When the rule cannot know the right replacement, the suggestion states the criterion and names `{replacement}` only as an example ("such as").
@@ -109,6 +109,7 @@ Templates use a fixed vocabulary so the same thing has the same name in every me
 | `{command}` | The flagged shell command invocation, as written in the source | `` `{command}` `` |
 | `{program}` | The invoked executable name as written in the command (preferred over `{command}` when the command span can cover multiple lines, such as a here-document) | `` `{program}` `` |
 | `{path}` | A file or directory path referenced by the flagged construct | `` `{path}` `` |
+| `{paths}` | One or more file or directory paths referenced by the flagged construct, each in backticks, joined in prose (`` `a.toml` and `b.toml` ``) | bare |
 | `{flag}` | A command-line flag or option token | `` `{flag}` `` |
 | `{subcommand}` | A CLI subcommand name | `` `{subcommand}` `` |
 | `{count}` | The observed number | bare |

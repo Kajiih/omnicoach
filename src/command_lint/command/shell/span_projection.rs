@@ -1,4 +1,4 @@
-//! Character-to-UTF-8-byte span projection and span hull arithmetic for shell lowering.
+//! Character-to-UTF-8-byte span projection and newline trimming for shell lowering.
 
 use brush_parser::SourceSpan as BrushSpan;
 
@@ -80,19 +80,4 @@ pub(super) fn trim_trailing_newline(source: &str, span: SourceSpan) -> SourceSpa
         .or_else(|| slice.strip_suffix('\n'))
         .unwrap_or(slice);
     SourceSpan::new(span.start, span.start + trimmed.len())
-}
-
-/// Smallest span enclosing both `left` and `right`.
-pub(super) const fn hull_span(left: SourceSpan, right: SourceSpan) -> SourceSpan {
-    let start = if left.start < right.start {
-        left.start
-    } else {
-        right.start
-    };
-    let end = if left.end > right.end {
-        left.end
-    } else {
-        right.end
-    };
-    SourceSpan::new(start, end)
 }
