@@ -215,7 +215,7 @@ define_architecture! {
     /// The command rule contract: a declaration and a check over a parsed command (`command_lint::contract`).
     CommandLintContract => [CommandLintCommand, CommandLintVcs, RuleDeclaration],
     /// Concrete command safety linting rules (`command_lint::rules`).
-    CommandLintRules    => [CommandLintContract, Paths, RuleDeclaration],
+    CommandLintRules    => [CommandLintContract, RuleDeclaration],
     /// Command linting orchestration and interception runner (`command_lint::runner`).
     CommandLintRunner   => [CommandLintRules, Config],
 

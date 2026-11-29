@@ -4,7 +4,15 @@
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::SourceSpan;
-use crate::paths::{is_rooted_path, lexical_normalize, resolve_against_cwd};
+use crate::paths::{is_rooted_path, lexical_normalize, path_is_within, resolve_against_cwd};
+
+/// Standard input file descriptor (`0`).
+pub(in crate::command_lint) const STDIN_FD: u32 = 0;
+
+/// Standard output file descriptor (`1`).
+pub(in crate::command_lint) const STDOUT_FD: u32 = 1;
+
+const VIRTUAL_DEVICE_ROOTS: &[&str] = &["/dev", "/proc", "/sys"];
 
 /// Representation of a single intercepted CLI command invocation within a
 /// [`crate::command_lint::command::ParsedCommand`].
@@ -115,6 +123,16 @@ impl CommandArg {
             .unwrap_or(&self.text)
     }
 
+    /// Returns `true` if [`Self::text`] lexically resolves to or beneath a Unix kernel virtual
+    /// filesystem root (`/dev`, `/proc`, or `/sys`).
+    #[must_use]
+    pub(in crate::command_lint) fn is_virtual_device_path(&self) -> bool {
+        let candidate = Path::new(&self.text);
+        VIRTUAL_DEVICE_ROOTS
+            .iter()
+            .any(|root| path_is_within(candidate, Path::new(root)))
+    }
+
     /// Base executable file name of [`Self::text`] (e.g. `"jj"` for `"/usr/bin/jj"`).
     #[must_use]
     fn executable_base_name(&self) -> &str {
@@ -170,7 +188,7 @@ impl CommandRedirect {
     }
 
     const fn combined_write_effect(&self, fd: u32, mode: FileWriteMode) -> Option<FdRedirect<'_>> {
-        if fd != 1 && fd != 2 {
+        if fd != STDOUT_FD && fd != 2 {
             return None;
         }
         match &self.target {
@@ -183,8 +201,8 @@ impl CommandRedirect {
 
     const fn duplicate_effect_on_fd(&self, fd: u32) -> Option<FdRedirect<'_>> {
         let target_fd = match self.kind {
-            RedirectKind::DuplicateInput => self.target_fd_or(0),
-            _ => self.target_fd_or(1),
+            RedirectKind::DuplicateInput => self.target_fd_or(STDIN_FD),
+            _ => self.target_fd_or(STDOUT_FD),
         };
         match &self.target {
             RedirectTarget::Fd(source_fd) if target_fd == fd && *source_fd != fd => {
@@ -211,8 +229,8 @@ impl CommandRedirect {
             RedirectKind::Read
             | RedirectKind::ReadWrite
             | RedirectKind::HereDoc
-            | RedirectKind::HereString => 0,
-            _ => 1,
+            | RedirectKind::HereString => STDIN_FD,
+            _ => STDOUT_FD,
         };
         if self.target_fd_or(default_fd) != fd {
             return None;
@@ -469,6 +487,28 @@ mod tests {
         };
         assert_eq!(bare.executable_base_name(), "jj");
         assert_eq!(qualified.executable_base_name(), "jj");
+    }
+
+    #[rstest::rstest]
+    #[case::dev_null("/dev/null", true)]
+    #[case::dev_root("/dev", true)]
+    #[case::proc_stack("/proc/123/stack", true)]
+    #[case::sys_class("/sys/class/leds/x", true)]
+    #[case::normalized_into_dev("/tmp/../dev/null", true)]
+    #[case::dev_prefix_file("/dev_notes.txt", false)]
+    #[case::parent_escape_out_of_dev("/dev/../etc/hosts", false)]
+    #[case::relative_dev("dev/null", false)]
+    fn is_virtual_device_path_classifies_kernel_pseudo_roots(
+        #[case] path: &str,
+        #[case] expected: bool,
+    ) {
+        let arg = CommandArg {
+            text: path.to_owned(),
+            span: SourceSpan::new(0, path.len()),
+            has_expansion: false,
+            static_prefix_len: path.len(),
+        };
+        assert_eq!(arg.is_virtual_device_path(), expected, "path: {path}");
     }
 
     #[rstest::rstest]

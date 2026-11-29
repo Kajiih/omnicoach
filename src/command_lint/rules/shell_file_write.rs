@@ -1,13 +1,11 @@
 //! Coaching checks for shell commands that write fixed file content via redirection.
 
-use std::path::Path;
-
 use crate::command_lint::command::{
     CommandArg, FdRedirect, FileWriteMode, FileWriteTarget, InterceptedCommand, ParsedCommand,
+    STDIN_FD, STDOUT_FD,
 };
 use crate::command_lint::contract::{CommandEnv, CommandRule};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
-use crate::paths::path_is_within;
 use crate::rule_declaration::{
     Classification, CommandExample, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc,
     RuleOptions, Topic,
@@ -22,10 +20,6 @@ const TEMPLATE: ViolationTemplate = violation_template! {
 const OVERWRITE_REPLACEMENT: &str =
     "your file-writing tool (for example `write_file`, `Write`, or `apply_patch`)";
 const APPEND_REPLACEMENT: &str = "your file-editing tool (for example `edit_file`, `Edit`, `replace`, or `apply_patch`) to append without overwriting";
-
-const STDIN_FD: u32 = 0;
-const STDOUT_FD: u32 = 1;
-const VIRTUAL_DEVICE_ROOTS: &[&str] = &["/dev", "/proc", "/sys"];
 
 /// The rule's declaration: flags shell invocations of `cat` (with a non-expanding here-document),
 /// `echo`, and `printf` that write literal content to a static non-device file target.
@@ -138,7 +132,7 @@ fn match_fixed_file_write(cmd: &InterceptedCommand) -> Option<FileWriteTarget<'_
     };
     if write.target.is_dynamic()
         || write.target.text.is_empty()
-        || is_virtual_device(&write.target.text)
+        || write.target.is_virtual_device_path()
     {
         return None;
     }
@@ -150,13 +144,6 @@ fn match_fixed_file_write(cmd: &InterceptedCommand) -> Option<FileWriteTarget<'_
         _ => false,
     };
     is_fixed_producer.then_some(write)
-}
-
-fn is_virtual_device(path: &str) -> bool {
-    let candidate = Path::new(path);
-    VIRTUAL_DEVICE_ROOTS
-        .iter()
-        .any(|root| path_is_within(candidate, Path::new(root)))
 }
 
 // omni:ignore[abbreviated-name] -- `cat` is the POSIX command name being matched
