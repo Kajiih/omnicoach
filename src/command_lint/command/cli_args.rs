@@ -55,184 +55,78 @@ impl CliSpec {
         &self,
         arguments: &'a [CommandArg],
     ) -> Option<ParsedCli<'a>> {
-        let mut positionals = Vec::new();
-        let mut positional_indices = Vec::new();
-        let mut occurrences = Vec::new();
-        let mut double_dash_positional_index = None;
-        let mut iter = arguments.iter().enumerate();
-
-        while let Some((arg_index, argument)) = iter.next() {
-            let static_prefix = argument.static_prefix();
-            let full_text = argument.text.as_str();
-
-            if !argument.is_dynamic() && full_text == OPTION_TERMINATOR {
-                double_dash_positional_index = Some(positionals.len());
-                push_iter_positionals(&mut iter, &mut positionals, &mut positional_indices);
-                break;
-            }
-
-            if let Some(after_dashes) = static_prefix.strip_prefix(OPTION_TERMINATOR) {
-                if after_dashes.is_empty() || after_dashes.starts_with('=') {
-                    if self.order == OptionOrder::StopAtFirstPositional {
-                        push_remaining_positionals(
-                            arg_index,
-                            argument,
-                            &mut iter,
-                            &mut positionals,
-                            &mut positional_indices,
-                        );
-                        break;
-                    }
-                    continue;
-                }
-                if self.parse_long_option(argument, after_dashes, &mut iter, &mut occurrences)?
-                    == CliOptionOutcome::StopAsPositional
-                {
-                    push_remaining_positionals(
-                        arg_index,
-                        argument,
-                        &mut iter,
-                        &mut positionals,
-                        &mut positional_indices,
-                    );
-                    break;
-                }
-                continue;
-            }
-
-            if let Some(short_prefix) = static_prefix.strip_prefix('-')
-                && (!short_prefix.is_empty() || argument.is_dynamic())
-            {
-                if self.parse_short_cluster(argument, short_prefix, &mut iter, &mut occurrences)?
-                    == CliOptionOutcome::StopAsPositional
-                {
-                    push_remaining_positionals(
-                        arg_index,
-                        argument,
-                        &mut iter,
-                        &mut positionals,
-                        &mut positional_indices,
-                    );
-                    break;
-                }
-                continue;
-            }
-
-            if self.order == OptionOrder::StopAtFirstPositional {
-                push_remaining_positionals(
-                    arg_index,
-                    argument,
-                    &mut iter,
-                    &mut positionals,
-                    &mut positional_indices,
-                );
-                break;
-            }
-            positionals.push(argument);
-            positional_indices.push(arg_index);
-        }
-
-        Some(ParsedCli {
-            positionals,
-            positional_indices,
-            occurrences,
-            double_dash_positional_index,
-        })
+        parse_cli(self.as_schema(), arguments, OptionPolicy::Permissive)
     }
 
-    fn parse_long_option<'a>(
+    const fn as_schema(&self) -> OptionSchema {
+        OptionSchema {
+            order: self.order,
+            short_flags: "",
+            short_values: self.short_values,
+            short_equals_values: self.short_equals_values,
+            long_flags: &[],
+            long_values: self.long_values,
+            abort_shorts: self.abort_shorts,
+            abort_longs: self.abort_longs,
+        }
+    }
+}
+
+/// Closed-world declarative option allowlist for POSIX and GNU shell command rules.
+///
+/// Unlike [`CliSpec`], every option encountered before `--` (or before the first positional under
+/// [`OptionOrder::StopAtFirstPositional`]) must appear in the allowlist and carry a static,
+/// well-formed value when required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::command_lint) struct StrictCliSpec {
+    /// Whether option scanning continues past positional arguments (`Permute`) or stops at the
+    /// first positional (`StopAtFirstPositional`).
+    pub(in crate::command_lint) order: OptionOrder,
+    /// Single-character boolean short flags allowed without a value (for example `"LPe@"`).
+    pub(in crate::command_lint) short_flags: &'static str,
+    /// Single-character short options that consume a required value (for example `"ne"`).
+    pub(in crate::command_lint) short_values: &'static str,
+    /// Long boolean flag names without leading `--` allowed without a value (for example
+    /// `&["quiet", "silent"]`).
+    pub(in crate::command_lint) long_flags: &'static [&'static str],
+    /// Long option names without leading `--` that consume a required value (for example
+    /// `&["lines", "expression"]`).
+    pub(in crate::command_lint) long_values: &'static [&'static str],
+}
+
+impl StrictCliSpec {
+    /// Baseline empty `StrictCliSpec` (`Permute`, no allowed options) for `const` struct-update
+    /// literals.
+    pub(in crate::command_lint) const DEFAULT: Self = Self {
+        order: OptionOrder::Permute,
+        short_flags: "",
+        short_values: "",
+        long_flags: &[],
+        long_values: &[],
+    };
+
+    /// Classifies `arguments` under a closed-world allowlist, returning `None` on any unrecognized
+    /// option, `=value` on a boolean long flag, malformed `--=value`, missing or dynamic separate
+    /// required option value, or dynamic token before option scanning ends.
+    #[must_use]
+    pub(in crate::command_lint) fn parse<'a>(
         &self,
-        argument: &'a CommandArg,
-        after_dashes: &'a str,
-        iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
-        occurrences: &mut Vec<OptionOccurrence<'a>>,
-    ) -> Option<CliOptionOutcome> {
-        if let Some((long_name, _)) = after_dashes.split_once('=') {
-            if self.abort_longs.contains(&long_name) {
-                return None;
-            }
-            let value_offset = OPTION_TERMINATOR.len() + long_name.len() + 1;
-            let value_text = &argument.text[value_offset..];
-            occurrences.push(OptionOccurrence {
-                flag: FlagName::Long(long_name),
-                value: Some(OptValue {
-                    text: value_text,
-                    is_dynamic: argument.is_dynamic(),
-                }),
-            });
-            return Some(CliOptionOutcome::Continue);
-        }
-
-        if argument.is_dynamic() {
-            return Some(if self.order == OptionOrder::StopAtFirstPositional {
-                CliOptionOutcome::StopAsPositional
-            } else {
-                CliOptionOutcome::Continue
-            });
-        }
-
-        let long_name = after_dashes;
-        if self.abort_longs.contains(&long_name) {
-            return None;
-        }
-
-        let value = if self.long_values.contains(&long_name) {
-            consume_next_value_token(iter)
-        } else {
-            None
-        };
-        occurrences.push(OptionOccurrence {
-            flag: FlagName::Long(long_name),
-            value,
-        });
-        Some(CliOptionOutcome::Continue)
+        arguments: &'a [CommandArg],
+    ) -> Option<ParsedCli<'a>> {
+        parse_cli(self.as_schema(), arguments, OptionPolicy::Strict)
     }
 
-    fn parse_short_cluster<'a>(
-        &self,
-        argument: &'a CommandArg,
-        short_prefix: &'a str,
-        iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
-        occurrences: &mut Vec<OptionOccurrence<'a>>,
-    ) -> Option<CliOptionOutcome> {
-        let full_text = argument.text.as_str();
-        let initial_len = occurrences.len();
-        for (rel_offset, character) in short_prefix.char_indices() {
-            if self.abort_shorts.contains(character) {
-                return None;
-            }
-            if self.short_values.contains(character) {
-                let byte_after_char = 1 + rel_offset + character.len_utf8();
-                let value = if byte_after_char < full_text.len() {
-                    let raw_attached = &full_text[byte_after_char..];
-                    let value_text = if self.short_equals_values {
-                        raw_attached.strip_prefix('=').unwrap_or(raw_attached)
-                    } else {
-                        raw_attached
-                    };
-                    Some(OptValue {
-                        text: value_text,
-                        is_dynamic: argument.is_dynamic(),
-                    })
-                } else {
-                    consume_next_value_token(iter)
-                };
-                occurrences.push(OptionOccurrence {
-                    flag: FlagName::Short(character),
-                    value,
-                });
-                return Some(CliOptionOutcome::Continue);
-            }
-            occurrences.push(OptionOccurrence {
-                flag: FlagName::Short(character),
-                value: None,
-            });
+    const fn as_schema(&self) -> OptionSchema {
+        OptionSchema {
+            order: self.order,
+            short_flags: self.short_flags,
+            short_values: self.short_values,
+            short_equals_values: false,
+            long_flags: self.long_flags,
+            long_values: self.long_values,
+            abort_shorts: "",
+            abort_longs: &[],
         }
-        if self.order == OptionOrder::StopAtFirstPositional && argument.is_dynamic() {
-            occurrences.truncate(initial_len);
-            return Some(CliOptionOutcome::StopAsPositional);
-        }
-        Some(CliOptionOutcome::Continue)
     }
 }
 
@@ -301,7 +195,8 @@ pub(in crate::command_lint) enum FlagName<'a> {
     Long(&'a str),
 }
 
-/// Borrowed classification of positional operands and option occurrences produced by [`CliSpec`].
+/// Borrowed classification of positional operands and option occurrences produced by
+/// [`CliSpec`] or [`StrictCliSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::command_lint) struct ParsedCli<'a> {
     positionals: Vec<&'a CommandArg>,
@@ -322,13 +217,6 @@ impl<'a> ParsedCli<'a> {
     #[must_use]
     pub(super) fn positional_arg_index(&self, positional_ordinal: usize) -> Option<usize> {
         self.positional_indices.get(positional_ordinal).copied()
-    }
-
-    /// Parsed option occurrences in command-line order.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[must_use]
-    pub(super) fn occurrences(&self) -> &[OptionOccurrence<'a>] {
-        &self.occurrences
     }
 
     /// Returns `true` if `flag` (such as `FlagName::Short('u')` or `FlagName::Long("no-edit")`)
@@ -508,16 +396,262 @@ pub(in crate::command_lint) fn extract_leading_global_flags(
     })
 }
 
+#[derive(Clone, Copy)]
+struct OptionSchema {
+    order: OptionOrder,
+    short_flags: &'static str,
+    short_values: &'static str,
+    short_equals_values: bool,
+    long_flags: &'static [&'static str],
+    long_values: &'static [&'static str],
+    abort_shorts: &'static str,
+    abort_longs: &'static [&'static str],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionPolicy {
+    Permissive,
+    Strict,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct OptionOccurrence<'a> {
-    pub(super) flag: FlagName<'a>,
+struct OptionOccurrence<'a> {
+    flag: FlagName<'a>,
     value: Option<OptValue<'a>>,
+}
+
+fn parse_cli(
+    schema: OptionSchema,
+    arguments: &[CommandArg],
+    policy: OptionPolicy,
+) -> Option<ParsedCli<'_>> {
+    let mut positionals = Vec::new();
+    let mut positional_indices = Vec::new();
+    let mut occurrences = Vec::new();
+    let mut double_dash_positional_index = None;
+    let mut iter = arguments.iter().enumerate();
+
+    while let Some((arg_index, argument)) = iter.next() {
+        let static_prefix = argument.static_prefix();
+        let full_text = argument.text.as_str();
+
+        if !argument.is_dynamic() && full_text == OPTION_TERMINATOR {
+            double_dash_positional_index = Some(positionals.len());
+            push_iter_positionals(&mut iter, &mut positionals, &mut positional_indices);
+            break;
+        }
+
+        if policy == OptionPolicy::Strict && argument.is_dynamic() {
+            return None;
+        }
+
+        if let Some(after_dashes) = static_prefix.strip_prefix(OPTION_TERMINATOR) {
+            if after_dashes.is_empty() || after_dashes.starts_with('=') {
+                if policy == OptionPolicy::Strict && after_dashes.starts_with('=') {
+                    return None;
+                }
+                if schema.order == OptionOrder::StopAtFirstPositional {
+                    push_remaining_positionals(
+                        arg_index,
+                        argument,
+                        &mut iter,
+                        &mut positionals,
+                        &mut positional_indices,
+                    );
+                    break;
+                }
+                continue;
+            }
+            if parse_long_option(
+                schema,
+                policy,
+                argument,
+                after_dashes,
+                &mut iter,
+                &mut occurrences,
+            )? == CliOptionOutcome::StopAsPositional
+            {
+                push_remaining_positionals(
+                    arg_index,
+                    argument,
+                    &mut iter,
+                    &mut positionals,
+                    &mut positional_indices,
+                );
+                break;
+            }
+            continue;
+        }
+
+        if let Some(short_prefix) = static_prefix.strip_prefix('-')
+            && (!short_prefix.is_empty() || argument.is_dynamic())
+        {
+            if parse_short_cluster(
+                schema,
+                policy,
+                argument,
+                short_prefix,
+                &mut iter,
+                &mut occurrences,
+            )? == CliOptionOutcome::StopAsPositional
+            {
+                push_remaining_positionals(
+                    arg_index,
+                    argument,
+                    &mut iter,
+                    &mut positionals,
+                    &mut positional_indices,
+                );
+                break;
+            }
+            continue;
+        }
+
+        if schema.order == OptionOrder::StopAtFirstPositional {
+            push_remaining_positionals(
+                arg_index,
+                argument,
+                &mut iter,
+                &mut positionals,
+                &mut positional_indices,
+            );
+            break;
+        }
+        positionals.push(argument);
+        positional_indices.push(arg_index);
+    }
+
+    Some(ParsedCli {
+        positionals,
+        positional_indices,
+        occurrences,
+        double_dash_positional_index,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CliOptionOutcome {
     Continue,
     StopAsPositional,
+}
+
+fn parse_long_option<'a>(
+    schema: OptionSchema,
+    policy: OptionPolicy,
+    argument: &'a CommandArg,
+    after_dashes: &'a str,
+    iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
+    occurrences: &mut Vec<OptionOccurrence<'a>>,
+) -> Option<CliOptionOutcome> {
+    if let Some((long_name, _)) = after_dashes.split_once('=') {
+        if schema.abort_longs.contains(&long_name) {
+            return None;
+        }
+        if policy == OptionPolicy::Strict && !schema.long_values.contains(&long_name) {
+            return None;
+        }
+        let value_offset = OPTION_TERMINATOR.len() + long_name.len() + 1;
+        let value_text = &argument.text[value_offset..];
+        occurrences.push(OptionOccurrence {
+            flag: FlagName::Long(long_name),
+            value: Some(OptValue {
+                text: value_text,
+                is_dynamic: argument.is_dynamic(),
+            }),
+        });
+        return Some(CliOptionOutcome::Continue);
+    }
+
+    if argument.is_dynamic() {
+        return Some(if schema.order == OptionOrder::StopAtFirstPositional {
+            CliOptionOutcome::StopAsPositional
+        } else {
+            CliOptionOutcome::Continue
+        });
+    }
+
+    let long_name = after_dashes;
+    if schema.abort_longs.contains(&long_name) {
+        return None;
+    }
+
+    let value = if schema.long_values.contains(&long_name) {
+        consume_value_operand(policy, iter)?.into_option()
+    } else if policy == OptionPolicy::Strict && !schema.long_flags.contains(&long_name) {
+        return None;
+    } else {
+        None
+    };
+    occurrences.push(OptionOccurrence {
+        flag: FlagName::Long(long_name),
+        value,
+    });
+    Some(CliOptionOutcome::Continue)
+}
+
+fn parse_short_cluster<'a>(
+    schema: OptionSchema,
+    policy: OptionPolicy,
+    argument: &'a CommandArg,
+    short_prefix: &'a str,
+    iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
+    occurrences: &mut Vec<OptionOccurrence<'a>>,
+) -> Option<CliOptionOutcome> {
+    let full_text = argument.text.as_str();
+    let initial_len = occurrences.len();
+    for (rel_offset, character) in short_prefix.char_indices() {
+        if schema.abort_shorts.contains(character) {
+            return None;
+        }
+        if schema.short_values.contains(character) {
+            let byte_after_char = 1 + rel_offset + character.len_utf8();
+            let value = if byte_after_char < full_text.len() {
+                let raw_attached = &full_text[byte_after_char..];
+                let value_text = if schema.short_equals_values {
+                    raw_attached.strip_prefix('=').unwrap_or(raw_attached)
+                } else {
+                    raw_attached
+                };
+                Some(OptValue {
+                    text: value_text,
+                    is_dynamic: argument.is_dynamic(),
+                })
+            } else {
+                consume_value_operand(policy, iter)?.into_option()
+            };
+            occurrences.push(OptionOccurrence {
+                flag: FlagName::Short(character),
+                value,
+            });
+            return Some(CliOptionOutcome::Continue);
+        }
+        if policy == OptionPolicy::Strict && !schema.short_flags.contains(character) {
+            return None;
+        }
+        occurrences.push(OptionOccurrence {
+            flag: FlagName::Short(character),
+            value: None,
+        });
+    }
+    if schema.order == OptionOrder::StopAtFirstPositional && argument.is_dynamic() {
+        occurrences.truncate(initial_len);
+        return Some(CliOptionOutcome::StopAsPositional);
+    }
+    Some(CliOptionOutcome::Continue)
+}
+
+enum ConsumedValue<'a> {
+    Present(OptValue<'a>),
+    Missing,
+}
+
+impl<'a> ConsumedValue<'a> {
+    const fn into_option(self) -> Option<OptValue<'a>> {
+        match self {
+            Self::Present(val) => Some(val),
+            Self::Missing => None,
+        }
+    }
 }
 
 /// Borrowed value operand consumed by a CLI option, preserving shell-expansion state.
@@ -528,6 +662,18 @@ struct OptValue<'a> {
     /// `true` when the value (or the attached value tail of a partially dynamic flag token)
     /// contains dynamic shell expansions.
     is_dynamic: bool,
+}
+
+fn consume_value_operand<'a>(
+    policy: OptionPolicy,
+    iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
+) -> Option<ConsumedValue<'a>> {
+    match (consume_next_value_token(iter), policy) {
+        (Some(val), OptionPolicy::Strict) if val.is_dynamic => None,
+        (Some(val), _) => Some(ConsumedValue::Present(val)),
+        (None, OptionPolicy::Permissive) => Some(ConsumedValue::Missing),
+        (None, OptionPolicy::Strict) => None,
+    }
 }
 
 fn push_remaining_positionals<'a>(
@@ -1012,5 +1158,87 @@ mod tests {
             Some(expected_positionals),
             "script: `{script}`"
         );
+    }
+
+    const TEST_STRICT_PERMUTE_SPEC: StrictCliSpec = StrictCliSpec {
+        short_flags: "qn",
+        short_values: "e",
+        long_flags: &["quiet"],
+        long_values: &["expression"],
+        ..StrictCliSpec::DEFAULT
+    };
+
+    const TEST_STRICT_STOP_SPEC: StrictCliSpec = StrictCliSpec {
+        order: OptionOrder::StopAtFirstPositional,
+        short_flags: "p",
+        ..StrictCliSpec::DEFAULT
+    };
+
+    #[rstest::rstest]
+    #[case::unknown_short("tool -x file")]
+    #[case::unknown_long("tool --unknown file")]
+    #[case::boolean_long_equals("tool --quiet=1 file")]
+    #[case::malformed_double_dash_equals_permute("tool --=foo file")]
+    #[case::dynamic_short_prefix(r#"tool -"$FLAG" file"#)]
+    #[case::dynamic_short_tail(r#"tool -q"$VAR" file"#)]
+    #[case::dynamic_long_tail(r#"tool --quiet"$VAR" file"#)]
+    #[case::dynamic_long_equals_value(r#"tool --expression="$EXPR" file"#)]
+    #[case::missing_short_value_eof("tool -e")]
+    #[case::missing_short_value_before_terminator("tool -e -- file")]
+    #[case::missing_long_value_eof("tool --expression")]
+    #[case::missing_long_value_before_terminator("tool --expression -- file")]
+    #[case::dynamic_separate_short_value(r#"tool -e "$EXPR" file"#)]
+    #[case::dynamic_separate_long_value(r#"tool --expression "$EXPR" file"#)]
+    #[case::dynamic_positional_before_terminator(r#"tool "$VAR" file"#)]
+    fn test_strict_cli_spec_rejects_unlisted_dynamic_and_malformed_options(#[case] script: &str) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        assert_eq!(TEST_STRICT_PERMUTE_SPEC.parse(&cmd.arguments), None);
+    }
+
+    #[rstest::rstest]
+    #[case::malformed_double_dash_equals_stop("tool --=foo sub")]
+    #[case::dynamic_option_before_positional_stop(r#"tool -p"$VAR" sub"#)]
+    #[case::dynamic_first_positional_stop(r#"tool -p "$VAR""#)]
+    #[case::unknown_flag_before_positional_stop("tool -x sub")]
+    fn test_strict_cli_spec_stop_at_first_positional_rejects_invalid_options(#[case] script: &str) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        assert_eq!(TEST_STRICT_STOP_SPEC.parse(&cmd.arguments), None);
+    }
+
+    #[rstest::rstest]
+    #[case::double_dash_drains_dynamic_positional(
+        OptionOrder::Permute,
+        r#"tool -q -- "$VAR" -x"#,
+        &["$VAR", "-x"],
+        true,
+        FlagName::Short('q')
+    )]
+    #[case::stop_at_first_positional_drains_dynamic_and_flags(
+        OptionOrder::StopAtFirstPositional,
+        r#"tool -p sub "$VAR" --flag"#,
+        &["sub", "$VAR", "--flag"],
+        false,
+        FlagName::Short('p')
+    )]
+    fn test_strict_cli_spec_drains_positionals_after_terminator_or_first_positional(
+        #[case] order: OptionOrder,
+        #[case] script: &str,
+        #[case] expected_positionals: &[&str],
+        #[case] expect_double_dash: bool,
+        #[case] expected_flag: FlagName<'_>,
+    ) {
+        let spec = StrictCliSpec {
+            order,
+            short_flags: "qp",
+            ..StrictCliSpec::DEFAULT
+        };
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        let parsed = spec.parse(&cmd.arguments).unwrap();
+        assert_eq!(positional_texts(&parsed), expected_positionals);
+        assert_eq!(
+            parsed.has_double_dash_before_positional(0),
+            expect_double_dash
+        );
+        assert!(parsed.has_flag(expected_flag));
     }
 }

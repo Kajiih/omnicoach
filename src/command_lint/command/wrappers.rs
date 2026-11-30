@@ -1,29 +1,27 @@
 //! Declarative CLI schemas for shell built-in wrappers and working-directory transitions.
 
-use super::cli_args::{CliSpec, FlagName, OptionOrder};
+use super::cli_args::{OptionOrder, StrictCliSpec};
 use super::model::CommandArg;
 
 const BUILTIN_WRAPPER: &str = "builtin";
 const COMMAND_WRAPPER: &str = "command";
 const SINGLE_DASH: &str = "-";
 
-const BUILTIN_SPEC: CliSpec = CliSpec {
+const BUILTIN_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
-    abort_shorts: "h",
-    abort_longs: &["help"],
-    ..CliSpec::DEFAULT
+    ..StrictCliSpec::DEFAULT
 };
 
-const COMMAND_SPEC: CliSpec = CliSpec {
+const COMMAND_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
-    abort_shorts: "vVh",
-    abort_longs: &["help"],
-    ..CliSpec::DEFAULT
+    short_flags: "p",
+    ..StrictCliSpec::DEFAULT
 };
 
-const CD_SPEC: CliSpec = CliSpec {
+const CD_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
-    ..CliSpec::DEFAULT
+    short_flags: "LPe@",
+    ..StrictCliSpec::DEFAULT
 };
 
 /// Working-directory transition introduced by a shell command (`cd`, `pushd`, or `popd`).
@@ -56,13 +54,6 @@ pub(super) fn classify_cd_effect(program: &CommandArg, arguments: &[CommandArg])
     let Some(parsed) = CD_SPEC.parse(cd_args) else {
         return CdEffect::Unknown;
     };
-    if !parsed
-        .occurrences()
-        .iter()
-        .all(|occ| matches!(occ.flag, FlagName::Short('L' | 'P' | 'e' | '@')))
-    {
-        return CdEffect::Unknown;
-    }
 
     let [chosen] = parsed.positionals() else {
         return CdEffect::Unknown;
@@ -98,19 +89,12 @@ fn peel_shell_builtin_wrappers<'a>(
         if program.text.contains('/') {
             return Some(PeeledBuiltin { program, arguments });
         }
-        let (spec, allowed_short) = match program.text.as_str() {
-            BUILTIN_WRAPPER => (&BUILTIN_SPEC, None),
-            COMMAND_WRAPPER => (&COMMAND_SPEC, Some('p')),
+        let spec = match program.text.as_str() {
+            BUILTIN_WRAPPER => &BUILTIN_SPEC,
+            COMMAND_WRAPPER => &COMMAND_SPEC,
             _ => return Some(PeeledBuiltin { program, arguments }),
         };
         let parsed = spec.parse(arguments)?;
-        let valid_flags = parsed
-            .occurrences()
-            .iter()
-            .all(|occ| allowed_short.is_some_and(|flag| occ.flag == FlagName::Short(flag)));
-        if !valid_flags {
-            return None;
-        }
         let pos_index = parsed.positional_arg_index(0)?;
         let first_pos = &arguments[pos_index];
         if first_pos.text.starts_with('-') && !parsed.has_double_dash_before_positional(0) {
@@ -133,6 +117,7 @@ mod tests {
     #[case::dynamic_short_flag_tail(r#"cd -L"$VAR" dir"#)]
     #[case::unknown_short_flag("cd -x dir")]
     #[case::unknown_long_flag("cd --unknown dir")]
+    #[case::flag_after_directory_target("cd sub -L")]
     #[case::extra_positional_operand("cd dir1 dir2")]
     #[case::bare_cd("cd")]
     #[case::cd_dash("cd -")]
@@ -168,6 +153,28 @@ mod tests {
             .expect("expected `--` to allow dash-prefixed target");
         assert_eq!(peeled.program.text, "-cmd");
         assert_eq!(peeled.arguments, []);
+    }
+
+    #[rstest::rstest]
+    #[case::builtin_preserves_target_flags("builtin echo -x", "echo", &["-x"])]
+    #[case::command_preserves_target_flags("command echo -x", "echo", &["-x"])]
+    #[case::command_p_preserves_target_p_flag("command -p echo -p", "echo", &["-p"])]
+    fn test_peel_shell_builtin_wrappers_stops_option_scanning_at_first_positional(
+        #[case] raw: &str,
+        #[case] expected_program: &str,
+        #[case] expected_args: &[&str],
+    ) {
+        let parsed = ParsedCommand::new(raw);
+        let cmd = &parsed.commands()[0];
+        let peeled = peel_shell_builtin_wrappers(&cmd.program, &cmd.arguments)
+            .expect("expected wrapper peeling to stop scanning options at target program");
+        let actual_args: Vec<&str> = peeled
+            .arguments
+            .iter()
+            .map(|arg| arg.text.as_str())
+            .collect();
+        assert_eq!(peeled.program.text, expected_program);
+        assert_eq!(actual_args, expected_args);
     }
 
     #[rstest::rstest]

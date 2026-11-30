@@ -1,7 +1,8 @@
 //! Coaching checks for shell commands that read statically named files directly to standard output.
 
 use crate::command_lint::command::{
-    CommandArg, ExecutionUnit, FdRedirect, InterceptedCommand, ParsedCommand, STDIN_FD, STDOUT_FD,
+    CommandArg, ExecutionUnit, FdRedirect, FlagName, InterceptedCommand, ParsedCommand, STDIN_FD,
+    STDOUT_FD, StrictCliSpec,
 };
 use crate::command_lint::contract::{CommandEnv, CommandRule};
 use crate::diagnostic::{
@@ -18,8 +19,33 @@ const TEMPLATE: ViolationTemplate = violation_template! {
     suggestion: "Read {paths} with your file-reading tool (for example `read_file` or `Read`), using its line-range parameters for partial reads.",
 };
 
-const LONG_QUIET: &str = "--quiet";
-const LONG_SILENT: &str = "--silent";
+const LONG_QUIET: &str = "quiet";
+const LONG_SILENT: &str = "silent";
+const LONG_LINES: &str = "lines";
+const LONG_EXPRESSION: &str = "expression";
+
+// omni:ignore[abbreviated-name] -- `cat` is the POSIX command name being matched
+const CAT_SPEC: StrictCliSpec = StrictCliSpec {
+    short_flags: "nbu",
+    long_flags: &["number", "number-nonblank"],
+    ..StrictCliSpec::DEFAULT
+};
+
+const HEAD_TAIL_SPEC: StrictCliSpec = StrictCliSpec {
+    short_flags: "qv",
+    short_values: "n",
+    long_flags: &[LONG_QUIET, LONG_SILENT, "verbose"],
+    long_values: &[LONG_LINES],
+    ..StrictCliSpec::DEFAULT
+};
+
+const SED_READ_SPEC: StrictCliSpec = StrictCliSpec {
+    short_flags: "n",
+    short_values: "e",
+    long_flags: &[LONG_QUIET, LONG_SILENT],
+    long_values: &[LONG_EXPRESSION],
+    ..StrictCliSpec::DEFAULT
+};
 
 /// The rule's declaration for direct shell file reads (`cat`, `head`, `tail`, and line-range `sed -n`).
 pub const RULE: CommandRule = CommandRule {
@@ -207,34 +233,8 @@ fn parse_read_utility_operands(cmd: &InterceptedCommand) -> Option<ReadOperands<
 
 // omni:ignore[abbreviated-name] -- `cat` is the POSIX command name being matched
 fn parse_cat_operands(arguments: &[CommandArg]) -> Option<ReadOperands<'_>> {
-    let mut operands = Vec::new();
-    let mut after_double_dash = false;
-    for arg in arguments {
-        if after_double_dash {
-            operands.push(arg);
-            continue;
-        }
-        if arg.text == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if arg.text.starts_with("--") {
-            if !matches!(arg.text.as_str(), "--number" | "--number-nonblank") {
-                return None;
-            }
-            continue;
-        }
-        if let Some(cluster) = arg.text.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            if !cluster.chars().all(|flag| matches!(flag, 'n' | 'b' | 'u')) {
-                return None;
-            }
-            continue;
-        }
-        operands.push(arg);
-    }
-    classify_operands(operands)
+    let parsed = CAT_SPEC.parse(arguments)?;
+    classify_operands(parsed.positionals())
 }
 
 fn parse_head_operands(arguments: &[CommandArg]) -> Option<ReadOperands<'_>> {
@@ -261,47 +261,15 @@ fn parse_line_slice_operands(
         FirstArgAction::RejectObsolete => return None,
         FirstArgAction::ParseNormally => arguments,
     };
-    let mut operands = Vec::new();
-    let mut after_double_dash = false;
-    let mut iter = remaining.iter();
-
-    while let Some(arg) = iter.next() {
-        if after_double_dash {
-            operands.push(arg);
-            continue;
-        }
-        if arg.text == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if arg.text.starts_with("--") {
-            match arg.text.as_str() {
-                LONG_QUIET | LONG_SILENT | "--verbose" => continue,
-                "--lines" => {
-                    let value = iter.next()?;
-                    if !is_valid_line_count(&value.text) {
-                        return None;
-                    }
-                    continue;
-                }
-                other => {
-                    let value = other.strip_prefix("--lines=")?;
-                    if !is_valid_line_count(value) {
-                        return None;
-                    }
-                    continue;
-                }
-            }
-        }
-        if let Some(cluster) = arg.text.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            parse_line_slice_short_cluster(cluster, &mut iter, is_valid_line_count)?;
-            continue;
-        }
-        operands.push(arg);
+    let parsed = HEAD_TAIL_SPEC.parse(remaining)?;
+    if !parsed
+        .values(&[FlagName::Short('n'), FlagName::Long(LONG_LINES)])
+        .into_iter()
+        .all(is_valid_line_count)
+    {
+        return None;
     }
-    classify_operands(operands)
+    classify_operands(parsed.positionals())
 }
 
 fn classify_head_first_arg(arguments: &[CommandArg]) -> FirstArgAction {
@@ -344,78 +312,23 @@ fn classify_tail_first_arg(arguments: &[CommandArg]) -> FirstArgAction {
     }
 }
 
-fn parse_line_slice_short_cluster(
-    cluster: &str,
-    iter: &mut std::slice::Iter<'_, CommandArg>,
-    is_valid_line_count: fn(&str) -> bool,
-) -> Option<()> {
-    for (offset, flag) in cluster.char_indices() {
-        match flag {
-            'q' | 'v' => {}
-            'n' => {
-                let rest = &cluster[offset + flag.len_utf8()..];
-                let value = if rest.is_empty() {
-                    iter.next()?.text.as_str()
-                } else {
-                    rest
-                };
-                return is_valid_line_count(value).then_some(());
-            }
-            _ => return None,
-        }
-    }
-    Some(())
-}
-
 fn parse_sed_operands(arguments: &[CommandArg]) -> Option<ReadOperands<'_>> {
-    let mut quiet = false;
-    let mut expressions = Vec::new();
-    let mut positionals = Vec::new();
-    let mut after_double_dash = false;
-    let mut iter = arguments.iter();
-
-    while let Some(arg) = iter.next() {
-        if after_double_dash {
-            positionals.push(arg);
-            continue;
-        }
-        if arg.text == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if arg.text.starts_with("--") {
-            match arg.text.as_str() {
-                LONG_QUIET | LONG_SILENT => {
-                    quiet = true;
-                    continue;
-                }
-                "--expression" => {
-                    expressions.push(iter.next()?.text.as_str());
-                    continue;
-                }
-                other => {
-                    expressions.push(other.strip_prefix("--expression=")?);
-                    continue;
-                }
-            }
-        }
-        if let Some(cluster) = arg.text.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            parse_sed_short_cluster(cluster, &mut iter, &mut quiet, &mut expressions)?;
-            continue;
-        }
-        positionals.push(arg);
-    }
-
+    let parsed = SED_READ_SPEC.parse(arguments)?;
+    let quiet = parsed.has_any_flag(&[
+        FlagName::Short('n'),
+        FlagName::Long(LONG_QUIET),
+        FlagName::Long(LONG_SILENT),
+    ]);
     if !quiet {
         return None;
     }
+    let expressions = parsed.values(&[FlagName::Short('e'), FlagName::Long(LONG_EXPRESSION)]);
+    let positionals = parsed.positionals();
     let (scripts, file_operands) = if expressions.is_empty() {
-        let [script, files @ ..] = positionals.as_slice() else {
+        let [script, files @ ..] = positionals else {
             return None;
         };
-        (vec![script.text.as_str()], files.to_vec())
+        (vec![script.text.as_str()], files)
     } else {
         (expressions, positionals)
     };
@@ -423,31 +336,6 @@ fn parse_sed_operands(arguments: &[CommandArg]) -> Option<ReadOperands<'_>> {
         return None;
     }
     classify_operands(file_operands)
-}
-
-fn parse_sed_short_cluster<'a>(
-    cluster: &'a str,
-    iter: &mut std::slice::Iter<'a, CommandArg>,
-    quiet: &mut bool,
-    expressions: &mut Vec<&'a str>,
-) -> Option<()> {
-    for (offset, flag) in cluster.char_indices() {
-        match flag {
-            'n' => *quiet = true,
-            'e' => {
-                let rest = &cluster[offset + flag.len_utf8()..];
-                let script = if rest.is_empty() {
-                    iter.next()?.text.as_str()
-                } else {
-                    rest
-                };
-                expressions.push(script);
-                return Some(());
-            }
-            _ => return None,
-        }
-    }
-    Some(())
 }
 
 fn is_pure_line_range_sed_scripts(scripts: &[&str]) -> bool {
@@ -495,12 +383,12 @@ fn is_sed_line_address(text: &str) -> bool {
     text == "$" || is_positive_ascii_uint(text)
 }
 
-fn classify_operands(operands: Vec<&CommandArg>) -> Option<ReadOperands<'_>> {
-    match operands.as_slice() {
+fn classify_operands<'a>(operands: &[&'a CommandArg]) -> Option<ReadOperands<'a>> {
+    match operands {
         [] => Some(ReadOperands::Stdin),
         [only] if only.text == "-" => Some(ReadOperands::Stdin),
         _ if operands.iter().any(|operand| operand.text == "-") => None,
-        _ => Some(ReadOperands::Files(operands)),
+        _ => Some(ReadOperands::Files(operands.to_vec())),
     }
 }
 
@@ -595,6 +483,7 @@ crate::test_utils::command_rule_test!(RULE, {
         head_bytes_long_flag => "head --bytes=64 video.mp4",
         head_bytes_after_operand => "head survey.out -c 100",
         head_negative_line_count => "head -n -5 file.txt",
+        head_invalid_then_valid_line_count => "head -n bad -n 5 file.txt",
         head_zero_line_count => "head -n 0 file.txt",
         head_obsolete_zero_count => "head -0 file.txt",
         head_size_suffix_count => "head -n 1K file.txt",
