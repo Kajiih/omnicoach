@@ -58,7 +58,8 @@ pub const RULE: ProjectCodeRule<(), &'static [Example]> = ProjectCodeRule {
                 attribute is used."},
             when_to_allow: Some(indoc::indoc! {r"
                 Public dataclass or class attributes whose external callers or serialization schemas
-                require a concrete `list`, `dict`, or `set`; suppress that attribute with
+                require a concrete `list`, `dict`, or `set`, or whose callers hash the attribute
+                value directly via `tuple` or `frozenset`; suppress that attribute with
                 `# omni:ignore[concrete-collection-attribute]` and a reason."}),
             known_problems: Some(indoc::indoc! {r"
                 Type aliases such as `Names: TypeAlias = list[str]` are not expanded, so annotations
