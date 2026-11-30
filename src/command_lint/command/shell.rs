@@ -2,12 +2,14 @@
 //! zero-import stub on `wasm32-unknown-unknown`).
 
 use super::model::{CommandPipeline, ExecutionUnit, InterceptedCommand, SimplePipeline};
-use crate::diagnostic::{SourceLocation, SourceSpan, VCS_CONTEXT_NAME};
+use crate::diagnostic::{SourceLocation, SourceSpan};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod lowering;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod span_projection;
+
+const COMMAND_CONTEXT_NAME: &str = "<command>";
 
 /// A parsed shell command line (single command, pipeline, or compound script).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,10 +97,11 @@ impl ParsedCommand {
         units
     }
 
-    /// Resolves a byte [`SourceSpan`] within this command line into a [`SourceLocation`].
+    /// Resolves a byte [`SourceSpan`] within this command line into a [`SourceLocation`]
+    /// under the `<command>` virtual context.
     #[must_use]
     pub fn to_source_location(&self, span: SourceSpan) -> SourceLocation {
-        SourceLocation::virtual_span(VCS_CONTEXT_NAME, &self.source, span)
+        SourceLocation::virtual_span(COMMAND_CONTEXT_NAME, &self.source, span)
     }
 }
 
@@ -1291,5 +1294,12 @@ mod tests {
                 false
             )]
         );
+    }
+
+    #[test]
+    fn test_to_source_location_uses_command_virtual_context() {
+        let parsed = ParsedCommand::new("echo ok\ncat a.txt");
+        let loc = parsed.to_source_location(SourceSpan::new(8, 17));
+        assert_eq!(loc.format_header(), "<command>:2:1");
     }
 }

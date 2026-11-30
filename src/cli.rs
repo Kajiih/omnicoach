@@ -479,8 +479,7 @@ mod tests {
     use clap::error::ErrorKind as ClapErrorKind;
 
     use crate::diagnostic::{
-        Diagnostic, LineColumn, OutputFormat, RuleName, SourceLocation, SourceSpan,
-        ViolationMessage,
+        Diagnostic, OutputFormat, RuleName, SourceLocation, SourceSpan, ViolationMessage,
     };
 
     use super::{
@@ -588,11 +587,7 @@ mod tests {
         let sample = [Diagnostic::new(
             RuleName("edit-of-described-commit"),
             ViolationMessage::new("Summary", "Rationale", "Suggestion"),
-            SourceLocation::file_span(
-                "VCS_Context",
-                SourceSpan::new(0, 9),
-                LineColumn { line: 1, column: 1 },
-            ),
+            SourceLocation::virtual_span("<command>", "jj edit @", SourceSpan::new(0, 9)),
         )];
         let slice = &sample[..usize::from(has_violation)];
 

@@ -294,15 +294,12 @@ macro_rules! violation_template {
 
 pub(crate) use violation_template;
 
-/// The default virtual location context name for VCS changes.
-pub const VCS_CONTEXT_NAME: &str = "VCS_Context";
-
 /// Represents the file or environment context of a diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LocationContext {
     /// A physical file on disk.
     File(PathBuf),
-    /// A virtual execution context (e.g., `VCS_Context`).
+    /// A virtual execution context (for example `<command>` or `<stdin>`).
     Virtual(String),
 }
 
@@ -666,20 +663,20 @@ mod tests {
     #[test]
     fn test_source_location_virtual_span() {
         let virtual_loc = SourceLocation::virtual_span(
-            VCS_CONTEXT_NAME,
+            "<command>",
             "echo ok\njj edit main",
             SourceSpan::new(8, 20),
         );
         assert_eq!(
             virtual_loc,
             SourceLocation {
-                context: LocationContext::Virtual(VCS_CONTEXT_NAME.to_string()),
+                context: LocationContext::Virtual("<command>".to_string()),
                 span: SourceSpan::new(8, 20),
                 line: 2,
                 column: 1,
             }
         );
-        assert_eq!(virtual_loc.format_header(), "VCS_Context:2:1");
+        assert_eq!(virtual_loc.format_header(), "<command>:2:1");
     }
 
     #[rstest::rstest]
