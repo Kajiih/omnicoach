@@ -30,6 +30,8 @@ const TYPING_EXTENSIONS_PREFIX: &str = "typing_extensions.";
 const TYPE_ANNOTATED: &str = "Annotated";
 const TYPE_FINAL: &str = "Final";
 const TYPE_ALIAS: &str = "TypeAlias";
+const FINAL_PATHS: &[&str] = &["Final", "typing.Final", "typing_extensions.Final"];
+const INIT_VAR_PATHS: &[&str] = &["InitVar", "dataclasses.InitVar"];
 const TYPE_COROUTINE: &str = "Coroutine";
 const TYPE_MAPPING: &str = "Mapping";
 const LIST_CONSTRUCTOR: &str = "list";
@@ -186,14 +188,16 @@ impl PythonCollectionType {
     }
 }
 
-/// True if `type_expr` is `Final` or `Final[T]` (qualified or not, optionally wrapped in `Annotated`).
+/// True if `type_expr` is `Final` or `Final[T]` from `typing` / `typing_extensions` (or bare
+/// `Final`, optionally wrapped in `Annotated`).
 pub(super) fn has_final_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
-    let unwrapped = unwrap_annotated_expr(type_expr, file);
-    let candidate =
-        extract_generic_base_and_args(unwrapped).map_or(unwrapped, |generic| generic.base);
-    written_name(candidate, &file.source)
-        .resolve(file)
-        .is_some_and(|name| is_std_type_constructor(&name.path, &name.terminal, &[TYPE_FINAL]))
+    has_annotation_qualifier_in(type_expr, file, FINAL_PATHS)
+}
+
+/// True if `type_expr` is `InitVar` or `InitVar[T]` from `dataclasses` (or bare `InitVar`,
+/// optionally wrapped in `Annotated`).
+pub(super) fn has_init_var_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
+    has_annotation_qualifier_in(type_expr, file, INIT_VAR_PATHS)
 }
 
 /// True if `type_expr` resolves to `TypeAlias` (`typing.TypeAlias` or `typing_extensions.TypeAlias`,
@@ -215,7 +219,7 @@ pub(super) fn is_bare_final_annotation_expr(type_expr: &Expr, file: &ParsedFile)
     }
     written_name(unwrapped, &file.source)
         .resolve(file)
-        .is_some_and(|name| is_std_type_constructor(&name.path, &name.terminal, &[TYPE_FINAL]))
+        .is_some_and(|name| FINAL_PATHS.contains(&name.path.as_str()))
 }
 
 /// Returns the runtime value expressions embedded as metadata (`args[1..]`) inside any
@@ -902,6 +906,21 @@ fn is_bool_or_callable_type_expr(expr: &Expr, file: &ParsedFile) -> bool {
                 &[BOOL_CONSTRUCTOR, TYPE_CALLABLE],
             )
         })
+}
+
+/// True if `type_expr` (after unwrapping `Annotated` and any generic subscript) resolves to a path
+/// in `allowed_paths`.
+fn has_annotation_qualifier_in(
+    type_expr: &Expr,
+    file: &ParsedFile,
+    allowed_paths: &[&str],
+) -> bool {
+    let unwrapped = unwrap_annotated_expr(type_expr, file);
+    let candidate =
+        extract_generic_base_and_args(unwrapped).map_or(unwrapped, |generic| generic.base);
+    written_name(candidate, &file.source)
+        .resolve(file)
+        .is_some_and(|name| allowed_paths.contains(&name.path.as_str()))
 }
 
 /// Unwraps outer `Annotated[T, ...]` wrappers from `type_expr`.
@@ -1627,6 +1646,89 @@ mod tests {
             .map(|expr| &file.source[expr.range()])
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::bare_final("x: Final = 1", true, true, false)]
+    #[case::typing_final("from typing import Final\nx: Final[int] = 1", true, false, false)]
+    #[case::typing_extensions_final(
+        "from typing_extensions import Final\nx: Final[int] = 1",
+        true,
+        false,
+        false
+    )]
+    #[case::annotated_final(
+        "from typing import Annotated, Final\nx: Annotated[Final[int], 'meta'] = 1",
+        true,
+        false,
+        false
+    )]
+    #[case::annotated_bare_final(
+        "from typing import Annotated, Final\nx: Annotated[Final, 'meta'] = 1",
+        true,
+        true,
+        false
+    )]
+    #[case::wrong_module_final(
+        "from dataclasses import Final\nx: Final[int] = 1",
+        false,
+        false,
+        false
+    )]
+    #[case::wrong_module_bare_final(
+        "from dataclasses import Final\nx: Final = 1",
+        false,
+        false,
+        false
+    )]
+    #[case::bare_init_var("x: InitVar = 1", false, false, true)]
+    #[case::dataclasses_init_var(
+        "from dataclasses import InitVar\nx: InitVar[int] = 1",
+        false,
+        false,
+        true
+    )]
+    #[case::qualified_init_var(
+        "import dataclasses\nx: dataclasses.InitVar[int]",
+        false,
+        false,
+        true
+    )]
+    #[case::annotated_init_var(
+        indoc::indoc! {"
+            from dataclasses import InitVar
+            from typing import Annotated
+            x: Annotated[InitVar[int], 'meta']
+        "},
+        false,
+        false,
+        true
+    )]
+    #[case::wrong_module_init_var(
+        "from typing import InitVar\nx: InitVar[int]",
+        false,
+        false,
+        false
+    )]
+    #[case::local_shadow_init_var("class InitVar: pass\nx: InitVar = 1", false, false, false)]
+    #[case::plain_int("x: int = 1", false, false, false)]
+    fn test_qualifier_annotation_exprs(
+        #[case] source: &str,
+        #[case] expected_final: bool,
+        #[case] expected_bare_final: bool,
+        #[case] expected_init_var: bool,
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let annotation = last_assignment_annotation(&file);
+        assert_eq!(has_final_annotation_expr(annotation, &file), expected_final);
+        assert_eq!(
+            is_bare_final_annotation_expr(annotation, &file),
+            expected_bare_final,
+        );
+        assert_eq!(
+            has_init_var_annotation_expr(annotation, &file),
+            expected_init_var,
+        );
     }
 
     fn last_assignment_annotation(file: &ParsedFile) -> &Expr {

@@ -1,7 +1,7 @@
 //! Python class model: the class declaration (name, bases, decorators, docstring, and the kinds
 //! they declare), its members and hierarchy, and a function's role in its enclosing class.
 
-use super::annotations::is_bare_final_annotation_expr;
+use super::annotations::{has_init_var_annotation_expr, is_bare_final_annotation_expr};
 use super::decorators::{DecoratorInfo, extract_decorators_from_slice};
 use super::docstrings::{OwnedDocstring, PythonDocstring, docstring_of};
 use super::effects::in_place_mutated_receiver_expr;
@@ -26,7 +26,6 @@ const INITIALIZER_METHODS: &[&str] = &[
     "__attrs_post_init__",
     "model_post_init",
 ];
-const INIT_VAR_PATHS: &[&str] = &["InitVar", "dataclasses.InitVar"];
 const DATACLASS_DECORATOR_PATHS: &[&str] = &["dataclass", "dataclasses.dataclass"];
 const PROTOCOL_PATHS: &[&str] = &["Protocol", "typing.Protocol", "typing_extensions.Protocol"];
 const ABC_PATHS: &[&str] = &["ABC", "abc.ABC"];
@@ -840,7 +839,7 @@ impl AttributeCollector<'_> {
             }),
             is_in_class_body,
             is_init_var: annotation
-                .is_some_and(|annotation| is_init_var_annotation(annotation, file)),
+                .is_some_and(|annotation| has_init_var_annotation_expr(annotation, file)),
         });
     }
 }
@@ -953,18 +952,6 @@ fn unchanged_self_copies(
         })
         .map(str::to_owned)
         .collect()
-}
-
-/// Returns true if `annotation` is `InitVar` or `InitVar[...]` from `dataclasses`.
-fn is_init_var_annotation(annotation: &Expr, file: &ParsedFile) -> bool {
-    let base = if let Expr::Subscript(subscript) = annotation {
-        subscript.value.as_ref()
-    } else {
-        annotation
-    };
-    written_name(base, &file.source)
-        .resolve(file)
-        .is_some_and(|name| INIT_VAR_PATHS.contains(&name.path.as_str()))
 }
 
 /// Resolves the canonical path of a base class expression `base`, unwrapping generic subscripts
