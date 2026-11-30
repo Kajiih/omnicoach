@@ -570,6 +570,21 @@ pub fn format_plain(diagnostics: &[Diagnostic]) -> String {
     output
 }
 
+/// Formats file paths as a human-readable list (`` `a` ``, `` `a` and `b` ``, `` `a`, `b`, and
+/// `c` ``, or `` `a`, `b`, and N more files ``).
+#[must_use]
+pub(crate) fn format_paths(paths: &[&str]) -> String {
+    match paths {
+        [only] => format!("`{only}`"),
+        [first, second] => format!("`{first}` and `{second}`"),
+        [first, second, third] => format!("`{first}`, `{second}`, and `{third}`"),
+        [first, second, rest @ ..] => {
+            format!("`{first}`, `{second}`, and {} more files", rest.len())
+        }
+        [] => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +833,16 @@ mod tests {
             self.flushed = true;
             Err(io::Error::new(self.kind, "simulated flush failure"))
         }
+    }
+
+    #[rstest::rstest]
+    #[case::empty(&[], "")]
+    #[case::single(&["src/lib.rs"], "`src/lib.rs`")]
+    #[case::pair(&["a.rs", "b.rs"], "`a.rs` and `b.rs`")]
+    #[case::triple(&["a.rs", "b.rs", "c.rs"], "`a.rs`, `b.rs`, and `c.rs`")]
+    #[case::four(&["a.rs", "b.rs", "c.rs", "d.rs"], "`a.rs`, `b.rs`, and 2 more files")]
+    #[case::five(&["a", "b", "c", "d", "e"], "`a`, `b`, and 3 more files")]
+    fn test_format_paths(#[case] paths: &[&str], #[case] expected: &str) {
+        assert_eq!(format_paths(paths), expected);
     }
 }

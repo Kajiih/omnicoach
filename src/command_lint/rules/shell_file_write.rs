@@ -1,8 +1,8 @@
 //! Coaching checks for shell commands that write fixed file content via redirection.
 
 use crate::command_lint::command::{
-    CommandArg, FdRedirect, FileWriteMode, FileWriteTarget, InterceptedCommand, ParsedCommand,
-    STDIN_FD, STDOUT_FD,
+    FdRedirect, FileWriteMode, FileWriteTarget, InterceptedCommand, ParsedCommand, STDIN_FD,
+    STDOUT_FD,
 };
 use crate::command_lint::contract::{CommandEnv, CommandRule};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
@@ -117,23 +117,14 @@ fn check_command(
 }
 
 fn match_fixed_file_write(cmd: &InterceptedCommand) -> Option<FileWriteTarget<'_>> {
-    if cmd.program.is_dynamic()
-        || cmd.arguments.iter().any(CommandArg::is_dynamic)
-        || cmd
-            .env_assignments
-            .iter()
-            .any(|assignment| assignment.value.is_dynamic())
-    {
+    if cmd.has_dynamic_word() {
         return None;
     }
 
     let Some(FdRedirect::WriteFile(write)) = cmd.fd_redirect(STDOUT_FD) else {
         return None;
     };
-    if write.target.is_dynamic()
-        || write.target.text.is_empty()
-        || write.target.is_virtual_device_path()
-    {
+    if !write.target.is_static_file_path() {
         return None;
     }
 

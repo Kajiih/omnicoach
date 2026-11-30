@@ -4,7 +4,9 @@ use crate::command_lint::command::{
     CommandArg, ExecutionUnit, FdRedirect, InterceptedCommand, ParsedCommand, STDIN_FD, STDOUT_FD,
 };
 use crate::command_lint::contract::{CommandEnv, CommandRule};
-use crate::diagnostic::{Diagnostic, RuleName, SourceSpan, ViolationTemplate, violation_template};
+use crate::diagnostic::{
+    Diagnostic, RuleName, SourceSpan, ViolationTemplate, format_paths, violation_template,
+};
 use crate::rule_declaration::{
     Classification, CommandExample, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc,
     RuleOptions, Topic,
@@ -170,9 +172,7 @@ fn match_file_read(cmd: &InterceptedCommand) -> Vec<&str> {
         },
         ReadOperands::Files(files) => files,
     };
-    if targets.iter().any(|target| {
-        target.is_dynamic() || target.text.is_empty() || target.is_virtual_device_path()
-    }) {
+    if targets.iter().any(|target| !target.is_static_file_path()) {
         return Vec::new();
     }
     targets
@@ -192,14 +192,7 @@ enum ReadOperands<'a> {
 }
 
 fn parse_read_utility_operands(cmd: &InterceptedCommand) -> Option<ReadOperands<'_>> {
-    if cmd.program.is_dynamic()
-        || cmd.arguments.iter().any(CommandArg::is_dynamic)
-        || cmd
-            .env_assignments
-            .iter()
-            .any(|assignment| assignment.value.is_dynamic())
-        || cmd.fd_redirect(STDOUT_FD).is_some()
-    {
+    if cmd.has_dynamic_word() || cmd.fd_redirect(STDOUT_FD).is_some() {
         return None;
     }
 
@@ -536,18 +529,6 @@ fn is_ascii_uint(text: &str) -> bool {
 
 fn trim_ascii_blanks(text: &str) -> &str {
     text.trim_matches([' ', '\t'])
-}
-
-fn format_paths(targets: &[&str]) -> String {
-    match targets {
-        [only] => format!("`{only}`"),
-        [first, second] => format!("`{first}` and `{second}`"),
-        [first, second, third] => format!("`{first}`, `{second}`, and `{third}`"),
-        [first, second, rest @ ..] => {
-            format!("`{first}`, `{second}`, and {} more files", rest.len())
-        }
-        [] => String::new(),
-    }
 }
 
 #[cfg(test)]

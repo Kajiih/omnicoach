@@ -103,6 +103,18 @@ impl InterceptedCommand {
     pub(in crate::command_lint) const fn is_stdout_diverted(&self) -> bool {
         self.stdout_diverted
     }
+
+    /// Returns `true` when the program word, any CLI argument, or any leading environment
+    /// assignment value contains dynamic shell expansions (excluding [`Self::redirects`]).
+    #[must_use]
+    pub(in crate::command_lint) fn has_dynamic_word(&self) -> bool {
+        self.program.is_dynamic()
+            || self.arguments.iter().any(CommandArg::is_dynamic)
+            || self
+                .env_assignments
+                .iter()
+                .any(|assignment| assignment.value.is_dynamic())
+    }
 }
 
 /// A single shell word (program name or CLI argument) with unquoted text and span.
@@ -135,10 +147,17 @@ impl CommandArg {
             .unwrap_or(&self.text)
     }
 
+    /// Returns `true` when this argument names a non-empty static file path outside Unix kernel
+    /// virtual filesystems (`/dev`, `/proc`, or `/sys`).
+    #[must_use]
+    pub(in crate::command_lint) fn is_static_file_path(&self) -> bool {
+        !self.is_dynamic() && !self.text.is_empty() && !self.is_virtual_device_path()
+    }
+
     /// Returns `true` if [`Self::text`] lexically resolves to or beneath a Unix kernel virtual
     /// filesystem root (`/dev`, `/proc`, or `/sys`).
     #[must_use]
-    pub(in crate::command_lint) fn is_virtual_device_path(&self) -> bool {
+    fn is_virtual_device_path(&self) -> bool {
         let candidate = Path::new(&self.text);
         VIRTUAL_DEVICE_ROOTS
             .iter()
@@ -608,6 +627,43 @@ mod tests {
             static_prefix_len: path.len(),
         };
         assert_eq!(arg.is_virtual_device_path(), expected, "path: {path}");
+    }
+
+    #[rstest::rstest]
+    #[case::static_command("FOO=bar sed -i 's/a/b/' file.rs", false)]
+    #[case::dynamic_program(r#""/bin/$DIR/sed" -i 's/a/b/' file.rs"#, true)]
+    #[case::dynamic_argument(r#"sed -i "$EXPR" file.rs"#, true)]
+    #[case::dynamic_env_value("X=$(date) sed -i 's/a/b/' file.rs", true)]
+    #[case::dynamic_redirect_excluded(r#"cat a.txt > "$OUT""#, false)]
+    fn has_dynamic_word_inspects_program_arguments_and_env(
+        #[case] script: &str,
+        #[case] expected: bool,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        assert_eq!(parsed.commands()[0].has_dynamic_word(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::regular_file("src/lib.rs", false, 10, true)]
+    #[case::empty_path("", false, 0, false)]
+    #[case::dynamic_expansion("$HOME/notes.txt", true, 0, false)]
+    #[case::dev_null("/dev/null", false, 9, false)]
+    #[case::proc_fd("/proc/self/fd/0", false, 15, false)]
+    #[case::sys_node("/sys/class/leds/x", false, 17, false)]
+    #[case::escaped_dev("/dev/../etc/hosts", false, 17, true)]
+    fn is_static_file_path_filters_dynamic_empty_and_virtual_devices(
+        #[case] text: &str,
+        #[case] has_expansion: bool,
+        #[case] static_prefix_len: usize,
+        #[case] expected: bool,
+    ) {
+        let arg = CommandArg {
+            text: text.to_owned(),
+            span: SourceSpan::new(0, text.len()),
+            has_expansion,
+            static_prefix_len,
+        };
+        assert_eq!(arg.is_static_file_path(), expected, "text: {text}");
     }
 
     #[rstest::rstest]
