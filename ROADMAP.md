@@ -26,6 +26,7 @@ Items here represent design areas and technical directions to evaluate rather th
 
 - > omnicoach/.github/dependabot.yml tracks github-actions only (without cargo section),
   - Should we address this?
+- Single-source per-commit verification gate script in `scripts/` (linked from [AGENTS.md](AGENTS.md)) matching the local checks in [ci.yml](.github/workflows/ci.yml) (`fmt`, workspace and `wasm32` `clippy`, workspace and Python tests, `RUSTDOCFLAGS="-D warnings"` `cargo doc`) plus `omnicoach code .` self-lint, skipping Rust gates on docs-only commits so it can run standalone or plug into a cross-repo stack runner.
 
 ## Prioritized Next Steps
 
