@@ -45,7 +45,10 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
                 trivial values such as `0`, `1` or `", "` are ignored. When a constant already
                 holds the value, every inline use is flagged, otherwise every use after the first.
                 Literals the language requires (such as `Literal[...]` values, `TypeVar` names,
-                dictionary keys declared by an in-file `TypedDict` class, or Rust attributes),
+                dictionary keys declared by an in-file `TypedDict` class, declared field names of
+                a `@dataclass(frozen=True)` (or an undecorated in-file subclass) or its in-file
+                ancestor dataclasses in `object.__setattr__` inside `__init__`/`__post_init__`, or
+                Rust attributes),
                 interpolated Python f-strings (outside their `{...}` expressions), arguments of
                 formatting and assertion macros (`format!`, `assert_eq!`), external crate names in
                 `define_architecture!` and Rust `#[cfg(test)]` code are not checked."#},
@@ -73,7 +76,11 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
                 - Keys of a Python `TypedDict` imported from another module or defined with the
                   functional `TypedDict('Name', {...})` call syntax are not resolved, so repeating
                   them as inline string literal subscript keys (`frame["key"]`, which PEP 589
-                  requires to remain string literals rather than variables) is still flagged."#}),
+                  requires to remain string literals rather than variables) is still flagged.
+                - Fields inherited from a `@dataclass(frozen=True)` defined in another module are
+                  not resolved in single-file analysis, so repeating an imported base field name in
+                  `object.__setattr__` inside a subclass's `__init__` or `__post_init__` is still
+                  flagged."#}),
             references: &[
                 Reference {
                     title: "SonarSource RSPEC-1192: String literals should not be duplicated",
@@ -292,8 +299,87 @@ crate::test_utils::rule_test!(
                     log(f"user {name} logged in")
                     log(f"user {name} logged in")
                 "#,
+                repeated_frozen_dataclass_field_names_in_object_setattr => r#"
+                    from collections.abc import Sequence
+                    from dataclasses import dataclass
+
+                    @dataclass(frozen=True)
+                    class BuyOrder:
+                        legs: Sequence[str]
+
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "legs", tuple(self.legs))
+
+                    @dataclass(frozen=True)
+                    class SellOrder:
+                        legs: Sequence[str]
+
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "legs", tuple(self.legs))
+                "#,
+                frozen_dataclass_field_name_matching_constant_skipped => r#"
+                    from collections.abc import Sequence
+                    from dataclasses import dataclass
+
+                    LEGS_KEY = "legs"
+
+                    @dataclass(frozen=True)
+                    class Order:
+                        legs: Sequence[str]
+
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "legs", tuple(self.legs))
+                "#,
+                frozen_dataclass_field_name_equal_to_single_value_literal => r#"
+                    from dataclasses import dataclass
+
+                    @dataclass(frozen=True)
+                    class Order:
+                        status: str
+
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "status", "status")
+                "#,
+                undecorated_frozen_subclass_field_name_skipped => r#"
+                    from dataclasses import dataclass
+
+                    @dataclass(frozen=True)
+                    class BaseOrder:
+                        legs: tuple[str, ...]
+
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "legs", tuple(self.legs))
+
+                    class ChildOrder(BaseOrder):
+                        def __post_init__(self) -> None:
+                            object.__setattr__(self, "legs", ())
+                "#,
             ],
             fail: [
+                repeated_frozen_dataclass_value_literal_matching_field_name_still_flagged => r#"
+                    from dataclasses import dataclass
+
+                    @dataclass(frozen=True)
+                    class Order:
+                        status: str
+
+                        def __post_init__(self) -> None:
+                            if self.status == 'status':
+                                object.__setattr__(self, "status", 'status')
+                "# => "'status'",
+                non_frozen_dataclass_repeated_object_setattr_field_name_flagged => r#"
+                    from dataclasses import dataclass
+
+                    @dataclass(frozen=False)
+                    class Order:
+                        legs: tuple[str, ...]
+
+                        def __post_init__(self) -> None:
+                            if not self.legs:
+                                object.__setattr__(self, "legs", ())
+                            else:
+                                object.__setattr__(self, "legs", tuple(self.legs))
+                "# => r#""legs""#,
                 negative_numbers_in_mapping_and_keyword_patterns => r#"
                     match response:
                         case {-404: _}:

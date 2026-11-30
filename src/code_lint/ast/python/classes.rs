@@ -619,17 +619,16 @@ pub fn extract_classes(file: &ParsedFile) -> Vec<PythonClassInfo<'_>> {
     visitor.classes
 }
 
-/// The field names declared by `TypedDict` classes in `file`, including subclasses of an
+/// The field names declared by `TypedDict` classes in `classes`, including subclasses of an
 /// in-file `TypedDict`.
 #[must_use]
-pub(super) fn typed_dict_keys(file: &ParsedFile) -> HashSet<String> {
-    let classes = extract_classes(file);
+pub(super) fn typed_dict_keys(classes: &[PythonClassInfo<'_>]) -> HashSet<String> {
     classes
         .iter()
         .enumerate()
         .filter(|&(index, class)| {
             class.is_typed_dict()
-                || local_ancestors(&classes, index)
+                || local_ancestors(classes, index)
                     .into_iter()
                     .any(|ancestor| classes[ancestor].is_typed_dict())
         })
@@ -640,6 +639,17 @@ pub(super) fn typed_dict_keys(file: &ParsedFile) -> HashSet<String> {
                 .map(|attribute| attribute.name)
         })
         .collect()
+}
+
+/// An `object.__setattr__(self, "<field>", <value>)` field initialization directly inside
+/// `__init__` or `__post_init__` of a frozen dataclass (or an undecorated in-file subclass that
+/// inherits frozen assignment), from [`frozen_dataclass_field_inits_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PythonFrozenFieldInit {
+    /// Byte span of the full `object.__setattr__(...)` call expression.
+    pub(super) call_span: SourceSpan,
+    /// Byte span of the second-argument string literal naming the initialized field.
+    pub(super) field_name_span: SourceSpan,
 }
 
 /// Collects byte spans of `object.__setattr__(<receiver>, "<field>", <value>)` calls directly
@@ -655,21 +665,33 @@ pub(super) fn typed_dict_keys(file: &ParsedFile) -> HashSet<String> {
 pub(in crate::code_lint) fn collect_frozen_dataclass_field_init_spans(
     file: &ParsedFile,
 ) -> Vec<SourceSpan> {
-    let classes = extract_classes(file);
+    frozen_dataclass_field_inits_in(&extract_classes(file))
+        .into_iter()
+        .map(|init| init.call_span)
+        .collect()
+}
+
+/// Collects [`PythonFrozenFieldInit`] records across `classes` using an already-extracted class
+/// slice (symmetric with [`typed_dict_keys`]).
+#[must_use]
+pub(super) fn frozen_dataclass_field_inits_in(
+    classes: &[PythonClassInfo<'_>],
+) -> Vec<PythonFrozenFieldInit> {
     let mut inits = Vec::new();
     for (index, class) in classes.iter().enumerate() {
-        if !is_frozen_class(&classes, index) {
+        if !is_frozen_class(classes, index) {
             continue;
         }
         let mut seen = HashSet::new();
         let mut fields = HashSet::new();
         class.collect_dataclass_fields(&mut seen, &mut fields);
-        for ancestor in local_ancestors(&classes, index) {
+        for ancestor in local_ancestors(classes, index) {
             classes[ancestor].collect_dataclass_fields(&mut seen, &mut fields);
         }
         if fields.is_empty() {
             continue;
         }
+        let file = class.name_node.file;
         for function_def in direct_function_definitions(&class.definition.body) {
             if function_def.is_async
                 || !matches!(
@@ -713,19 +735,19 @@ fn is_frozen_class(classes: &[PythonClassInfo<'_>], index: usize) -> bool {
 
 /// Walks statements and expressions inside a frozen dataclass initializer body (stopping at
 /// nested `def`, `class`, `lambda`, and generator-expression boundaries) and records
-/// `object.__setattr__(<receiver>, "<field>", <value>)` call spans targeting a field in `fields`.
+/// `object.__setattr__(<receiver>, "<field>", <value>)` calls targeting a field in `fields`.
 fn collect_object_setattr_field_inits(
     body: &[Stmt],
     file: &ParsedFile,
     receiver: &str,
     fields: &HashSet<&str>,
-    out: &mut Vec<SourceSpan>,
+    out: &mut Vec<PythonFrozenFieldInit>,
 ) {
     struct FieldInitVisitor<'a, 'b> {
         file: &'a ParsedFile,
         receiver: &'a str,
         fields: &'b HashSet<&'a str>,
-        out: &'b mut Vec<SourceSpan>,
+        out: &'b mut Vec<PythonFrozenFieldInit>,
     }
 
     impl<'a> SourceOrderVisitor<'a> for FieldInitVisitor<'a, '_> {
@@ -739,15 +761,15 @@ fn collect_object_setattr_field_inits(
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
                 Expr::Lambda(_) | Expr::Generator(_) => return,
-                Expr::Call(call)
-                    if is_object_setattr_field_init(
-                        call,
-                        self.file,
-                        self.receiver,
-                        self.fields,
-                    ) =>
-                {
-                    self.out.push(span_from_ruff_range(call.range()));
+                Expr::Call(call) => {
+                    if let Some(field_name_span) =
+                        object_setattr_field_name_span(call, self.file, self.receiver, self.fields)
+                    {
+                        self.out.push(PythonFrozenFieldInit {
+                            call_span: span_from_ruff_range(call.range()),
+                            field_name_span,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -764,38 +786,40 @@ fn collect_object_setattr_field_inits(
     visitor.visit_body(body);
 }
 
-/// Returns true if `call` is `object.__setattr__(<receiver>, "<field>", <value>)` with three
-/// positional non-starred arguments, no keyword arguments, and `"<field>"` in `fields`.
-fn is_object_setattr_field_init(
+/// Returns the byte span of the field-name string literal when `call` is
+/// `object.__setattr__(<receiver>, "<field>", <value>)` with three positional non-starred
+/// arguments, no keyword arguments, and `"<field>"` in `fields`.
+fn object_setattr_field_name_span(
     call: &ruff_python_ast::ExprCall,
     file: &ParsedFile,
     receiver: &str,
     fields: &HashSet<&str>,
-) -> bool {
+) -> Option<SourceSpan> {
     if !call.arguments.keywords.is_empty() {
-        return false;
+        return None;
     }
     let [target, field_name, value] = call.arguments.args.as_ref() else {
-        return false;
+        return None;
     };
     if matches!(value, Expr::Starred(_)) {
-        return false;
+        return None;
     }
     let Expr::Name(target_name) = target else {
-        return false;
+        return None;
     };
     if target_name.id != receiver {
-        return false;
+        return None;
     }
     let Expr::StringLiteral(field_literal) = field_name else {
-        return false;
+        return None;
     };
     if !fields.contains(field_literal.value.to_str()) {
-        return false;
+        return None;
     }
     written_name(&call.func, &file.source)
         .resolve(file)
-        .is_some_and(|name| OBJECT_SETATTR_PATHS.contains(&name.path.as_str()))
+        .filter(|name| OBJECT_SETATTR_PATHS.contains(&name.path.as_str()))
+        .map(|_| span_from_ruff_range(field_literal.range()))
 }
 
 /// The first definition of a Python class attribute, from
@@ -1719,7 +1743,7 @@ mod tests {
         "};
         let file = ParsedFile::new(source, Language::Python);
         assert_eq!(
-            typed_dict_keys(&file),
+            typed_dict_keys(&extract_classes(&file)),
             HashSet::from(["symbol".to_owned(), "price".to_owned()])
         );
     }
@@ -1851,7 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_frozen_dataclass_field_init_spans_extracts_call_spans() {
+    fn test_collect_frozen_dataclass_field_inits_extracts_call_and_field_name_spans() {
         let source = indoc::indoc! {r#"
             from dataclasses import dataclass
             import builtins
@@ -1860,8 +1884,14 @@ mod tests {
             class Base:
                 legs: tuple[str, ...]
 
+                def __post_init__(self) -> None:
+                    pass
+
             class Mixin(Base):
                 extra: int
+
+                def __post_init__(self) -> None:
+                    object.__setattr__(self, "legs", ())
 
             @dataclass(frozen=False)
             class Mutable:
@@ -1889,15 +1919,27 @@ mod tests {
                     object.__setattr__(self, "legs", (), "extra")
         "#};
         let file = ParsedFile::new(source, Language::Python);
-        let texts: Vec<&str> = collect_frozen_dataclass_field_init_spans(&file)
+        let pairs: Vec<(&str, &str)> = frozen_dataclass_field_inits_in(&extract_classes(&file))
             .into_iter()
-            .map(|span| &source[span.start..span.end])
+            .map(|init| {
+                (
+                    &source[init.call_span.start..init.call_span.end],
+                    &source[init.field_name_span.start..init.field_name_span.end],
+                )
+            })
             .collect();
         assert_eq!(
-            texts,
+            pairs,
             vec![
-                r#"object.__setattr__(self, "legs", tuple(self.legs))"#,
-                r#"builtins.object.__setattr__(self, "label", self.label.strip())"#,
+                (r#"object.__setattr__(self, "legs", ())"#, r#""legs""#,),
+                (
+                    r#"object.__setattr__(self, "legs", tuple(self.legs))"#,
+                    r#""legs""#,
+                ),
+                (
+                    r#"builtins.object.__setattr__(self, "label", self.label.strip())"#,
+                    r#""label""#,
+                ),
             ]
         );
     }

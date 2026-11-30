@@ -1,12 +1,13 @@
 //! Python literal occurrences.
 
 use super::bindings::constant_assignment_value;
-use super::classes::typed_dict_keys;
+use super::classes::{extract_classes, frozen_dataclass_field_inits_in, typed_dict_keys};
 use super::names::written_name;
 use crate::code_lint::ast::literals::{
     LiteralOccurrence, LiteralRole, LiteralValue, parse_float_literal, parse_integer_literal,
 };
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_ruff_range};
+use crate::diagnostic::SourceSpan;
 use ruff_python_ast::visitor::source_order::{
     SourceOrderVisitor, walk_expr, walk_pattern, walk_stmt,
 };
@@ -34,9 +35,15 @@ pub fn collect_literal_occurrences(file: &ParsedFile) -> Vec<LiteralOccurrence<'
     let Some(parsed) = file.py_module() else {
         return Vec::new();
     };
+    let classes = extract_classes(file);
+    let frozen_dataclass_field_name_spans = frozen_dataclass_field_inits_in(&classes)
+        .into_iter()
+        .map(|init| init.field_name_span)
+        .collect();
     let mut collector = LiteralOccurrenceCollector {
         file,
-        typed_dict_keys: typed_dict_keys(file),
+        typed_dict_keys: typed_dict_keys(&classes),
+        frozen_dataclass_field_name_spans,
         in_constant_scope: true,
         out: Vec::new(),
     };
@@ -47,6 +54,7 @@ pub fn collect_literal_occurrences(file: &ParsedFile) -> Vec<LiteralOccurrence<'
 struct LiteralOccurrenceCollector<'a> {
     file: &'a ParsedFile,
     typed_dict_keys: HashSet<String>,
+    frozen_dataclass_field_name_spans: HashSet<SourceSpan>,
     in_constant_scope: bool,
     out: Vec<LiteralOccurrence<'a>>,
 }
@@ -269,6 +277,12 @@ impl<'a> SourceOrderVisitor<'a> for LiteralOccurrenceCollector<'a> {
                 return;
             }
             Expr::StringLiteral(str_lit) => {
+                if self
+                    .frozen_dataclass_field_name_spans
+                    .contains(&span_from_ruff_range(str_lit.range()))
+                {
+                    return;
+                }
                 for part in str_lit.value.as_slice() {
                     self.out.push(LiteralOccurrence {
                         node: AstNode::from_span(self.file, span_from_ruff_range(part.range())),
@@ -480,6 +494,19 @@ mod tests {
         ]
     )]
     #[case::interpolated_fstring_walked("print(f\"{row['st']} and\", f'plain')", &[("'st'", Inline), ("f'plain'", Inline)])]
+    #[case::frozen_dataclass_field_name_skipped_only_at_field_arg(
+        indoc::indoc! {r#"
+            from dataclasses import dataclass
+
+            @dataclass(frozen=True)
+            class Order:
+                status: str
+
+                def __post_init__(self) -> None:
+                    object.__setattr__(self, "status", 'status')
+        "#},
+        &[("'status'", Inline)],
+    )]
     #[case::imaginary_skipped("z = 2j", &[])]
     fn test_collect_literal_occurrences_python(
         #[case] source: &str,
