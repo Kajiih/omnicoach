@@ -1,7 +1,9 @@
 //! Python class model: the class declaration (name, bases, decorators, docstring, and the kinds
 //! they declare), its members and hierarchy, and a function's role in its enclosing class.
 
-use super::annotations::{has_init_var_annotation_expr, is_bare_final_annotation_expr};
+use super::annotations::{
+    has_class_var_annotation_expr, has_init_var_annotation_expr, is_bare_final_annotation_expr,
+};
 use super::decorators::{DecoratorInfo, extract_decorators_from_slice};
 use super::docstrings::{OwnedDocstring, PythonDocstring, docstring_of};
 use super::effects::in_place_mutated_receiver_expr;
@@ -13,20 +15,24 @@ use super::names::written_name;
 use super::tree::direct_function_definitions;
 use crate::code_lint::ast::call_clusters::PlacementAnchor;
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_ruff_range};
+use crate::diagnostic::SourceSpan;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt, StmtAnnAssign, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::Ranged as _;
 use std::collections::{HashMap, HashSet};
 
 const INIT_METHOD: &str = "__init__";
+const POST_INIT_METHOD: &str = "__post_init__";
+const SETATTR_METHOD: &str = "__setattr__";
 /// Methods whose `self.<name>` assignments create instance attributes.
 const INITIALIZER_METHODS: &[&str] = &[
     INIT_METHOD,
-    "__post_init__",
+    POST_INIT_METHOD,
     "__attrs_post_init__",
     "model_post_init",
 ];
 const DATACLASS_DECORATOR_PATHS: &[&str] = &["dataclass", "dataclasses.dataclass"];
+const OBJECT_SETATTR_PATHS: &[&str] = &["object.__setattr__", "builtins.object.__setattr__"];
 const PROTOCOL_PATHS: &[&str] = &["Protocol", "typing.Protocol", "typing_extensions.Protocol"];
 const ABC_PATHS: &[&str] = &["ABC", "abc.ABC"];
 const ABC_METACLASS_PATHS: &[&str] = &["ABCMeta", "abc.ABCMeta"];
@@ -489,6 +495,53 @@ impl<'a> PythonClassInfo<'a> {
         })
     }
 
+    /// Inserts dataclass field names declared directly in this class body into `fields`, skipping
+    /// names already recorded in `seen` (from a later declaration in the same body or a more derived
+    /// subclass).
+    ///
+    /// A `ClassVar` or `InitVar` pseudo-field (PEP 557) still records its name in `seen` without
+    /// adding it to `fields`, so it shadows any earlier or inherited field of the same name. Does
+    /// nothing when the class is not decorated with `@dataclass`.
+    fn collect_dataclass_fields(&self, seen: &mut HashSet<&'a str>, fields: &mut HashSet<&'a str>) {
+        if !self.is_dataclass() {
+            return;
+        }
+        let file = self.name_node.file;
+        for statement in self.definition.body.iter().rev() {
+            let Stmt::AnnAssign(annotated) = statement else {
+                continue;
+            };
+            let Expr::Name(target) = annotated.target.as_ref() else {
+                continue;
+            };
+            let name = target.id.as_str();
+            if !seen.insert(name) {
+                continue;
+            }
+            let annotation = annotated.annotation.as_ref();
+            if has_class_var_annotation_expr(annotation, file)
+                || has_init_var_annotation_expr(annotation, file)
+            {
+                continue;
+            }
+            fields.insert(name);
+        }
+    }
+
+    /// Returns true if the class carries a `@dataclass` or `@dataclasses.dataclass` decorator
+    /// with an explicit `frozen=True` keyword argument.
+    #[must_use]
+    fn is_frozen_dataclass(&self) -> bool {
+        self.dataclass_decorator()
+            .is_some_and(|decorator| decorator.bool_arg("frozen") == Some(true))
+    }
+
+    /// Returns true if the class carries a `@dataclass` or `@dataclasses.dataclass` decorator.
+    #[must_use]
+    fn is_dataclass(&self) -> bool {
+        self.dataclass_decorator().is_some()
+    }
+
     /// The `@dataclass` or `@dataclasses.dataclass` decorator, resolved through the file's
     /// imports, if the class carries one.
     fn dataclass_decorator(&self) -> Option<&DecoratorInfo> {
@@ -589,44 +642,160 @@ pub(super) fn typed_dict_keys(file: &ParsedFile) -> HashSet<String> {
         .collect()
 }
 
-/// The indexes of the in-file ancestors of `classes[index]`, depth-first and left to right.
+/// Collects byte spans of `object.__setattr__(<receiver>, "<field>", <value>)` calls directly
+/// inside `__init__` or `__post_init__` of a `@dataclass(frozen=True)` (or an undecorated in-file
+/// subclass that inherits frozen assignment without defining `__setattr__`) that target a
+/// declared dataclass field of that class or its in-file ancestor dataclasses.
 ///
-/// Each class of [`local_base_classes`], transitively, appears once: an approximation of the
-/// method resolution order as far as the file shows it.
+/// Calls inside nested functions, classes, lambdas, or generator expressions are excluded, as are
+/// `ClassVar` and `InitVar` pseudo-fields (including when they shadow an earlier or inherited
+/// field), unannotated class attributes, non-literal attribute names, keyword or starred
+/// arguments, async methods, and calls targeting a receiver other than `self`.
 #[must_use]
-fn local_ancestors(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
-    let mut ancestors = Vec::new();
-    let mut pending: Vec<usize> = local_base_classes(classes, index)
-        .into_iter()
-        .rev()
-        .collect();
-    while let Some(next) = pending.pop() {
-        if !ancestors.contains(&next) {
-            ancestors.push(next);
-            pending.extend(local_base_classes(classes, next).into_iter().rev());
+pub(in crate::code_lint) fn collect_frozen_dataclass_field_init_spans(
+    file: &ParsedFile,
+) -> Vec<SourceSpan> {
+    let classes = extract_classes(file);
+    let mut inits = Vec::new();
+    for (index, class) in classes.iter().enumerate() {
+        if !is_frozen_class(&classes, index) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut fields = HashSet::new();
+        class.collect_dataclass_fields(&mut seen, &mut fields);
+        for ancestor in local_ancestors(&classes, index) {
+            classes[ancestor].collect_dataclass_fields(&mut seen, &mut fields);
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        for function_def in direct_function_definitions(&class.definition.body) {
+            if function_def.is_async
+                || !matches!(
+                    function_def.name.id.as_str(),
+                    INIT_METHOD | POST_INIT_METHOD
+                )
+            {
+                continue;
+            }
+            let Some(receiver) = method_receiver_name_ast(function_def, false, file) else {
+                continue;
+            };
+            collect_object_setattr_field_inits(
+                &function_def.body,
+                file,
+                &receiver,
+                &fields,
+                &mut inits,
+            );
         }
     }
-    ancestors
+    inits
 }
 
-/// The indexes in `classes` of the classes that the bases of `classes[index]` name, in base
-/// order. `classes` is in source order, as [`extract_classes`] returns it.
-///
-/// As at runtime, a base written as a simple name (optionally subscripted, `Base[T]`) refers to
-/// the last class of that name defined before the subclass. Dotted bases (`module.Base`),
-/// imported names and classes defined after the subclass are not resolved.
-#[must_use]
-fn local_base_classes(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
-    classes[index]
-        .bases
-        .iter()
-        .filter_map(|base| {
-            let name = base.unsubscripted_name();
-            classes[..index].iter().rposition(|candidate| {
-                candidate.name == name && candidate.is_visible_at(&classes[index])
-            })
-        })
-        .collect()
+/// Returns true if `classes[index]` inherits `@dataclass(frozen=True)` attribute protection: it
+/// is decorated `@dataclass(frozen=True)`, or it is an undecorated class that does not define
+/// `__setattr__` and has a frozen in-file base class (`local_base_classes` always has `base <
+/// index`, so recursion terminates).
+fn is_frozen_class(classes: &[PythonClassInfo<'_>], index: usize) -> bool {
+    let class = &classes[index];
+    if class.is_frozen_dataclass() {
+        return true;
+    }
+    if class.is_dataclass() || class.defines_function(SETATTR_METHOD) {
+        return false;
+    }
+    local_base_classes(classes, index)
+        .into_iter()
+        .any(|base| is_frozen_class(classes, base))
+}
+
+/// Walks statements and expressions inside a frozen dataclass initializer body (stopping at
+/// nested `def`, `class`, `lambda`, and generator-expression boundaries) and records
+/// `object.__setattr__(<receiver>, "<field>", <value>)` call spans targeting a field in `fields`.
+fn collect_object_setattr_field_inits(
+    body: &[Stmt],
+    file: &ParsedFile,
+    receiver: &str,
+    fields: &HashSet<&str>,
+    out: &mut Vec<SourceSpan>,
+) {
+    struct FieldInitVisitor<'a, 'b> {
+        file: &'a ParsedFile,
+        receiver: &'a str,
+        fields: &'b HashSet<&'a str>,
+        out: &'b mut Vec<SourceSpan>,
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for FieldInitVisitor<'a, '_> {
+        fn visit_stmt(&mut self, statement: &'a Stmt) {
+            if matches!(statement, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                return;
+            }
+            walk_stmt(self, statement);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Lambda(_) | Expr::Generator(_) => return,
+                Expr::Call(call)
+                    if is_object_setattr_field_init(
+                        call,
+                        self.file,
+                        self.receiver,
+                        self.fields,
+                    ) =>
+                {
+                    self.out.push(span_from_ruff_range(call.range()));
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut visitor = FieldInitVisitor {
+        file,
+        receiver,
+        fields,
+        out,
+    };
+    visitor.visit_body(body);
+}
+
+/// Returns true if `call` is `object.__setattr__(<receiver>, "<field>", <value>)` with three
+/// positional non-starred arguments, no keyword arguments, and `"<field>"` in `fields`.
+fn is_object_setattr_field_init(
+    call: &ruff_python_ast::ExprCall,
+    file: &ParsedFile,
+    receiver: &str,
+    fields: &HashSet<&str>,
+) -> bool {
+    if !call.arguments.keywords.is_empty() {
+        return false;
+    }
+    let [target, field_name, value] = call.arguments.args.as_ref() else {
+        return false;
+    };
+    if matches!(value, Expr::Starred(_)) {
+        return false;
+    }
+    let Expr::Name(target_name) = target else {
+        return false;
+    };
+    if target_name.id != receiver {
+        return false;
+    }
+    let Expr::StringLiteral(field_literal) = field_name else {
+        return false;
+    };
+    if !fields.contains(field_literal.value.to_str()) {
+        return false;
+    }
+    written_name(&call.func, &file.source)
+        .resolve(file)
+        .is_some_and(|name| OBJECT_SETATTR_PATHS.contains(&name.path.as_str()))
 }
 
 /// The first definition of a Python class attribute, from
@@ -703,9 +872,49 @@ enum EnclosingScope {
     /// Module scope (top level or inside module-level `if` / `try` / `with` / `for` / `match`).
     Module,
     /// Directly inside the `def` / `async def` body at this byte span.
-    Function(crate::diagnostic::SourceSpan),
+    Function(SourceSpan),
     /// Directly inside the `class` body at this byte span.
-    Class(crate::diagnostic::SourceSpan),
+    Class(SourceSpan),
+}
+
+/// The indexes of the in-file ancestors of `classes[index]`, depth-first and left to right.
+///
+/// Each class of [`local_base_classes`], transitively, appears once: an approximation of the
+/// method resolution order as far as the file shows it.
+#[must_use]
+fn local_ancestors(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut pending: Vec<usize> = local_base_classes(classes, index)
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(next) = pending.pop() {
+        if !ancestors.contains(&next) {
+            ancestors.push(next);
+            pending.extend(local_base_classes(classes, next).into_iter().rev());
+        }
+    }
+    ancestors
+}
+
+/// The indexes in `classes` of the classes that the bases of `classes[index]` name, in base
+/// order. `classes` is in source order, as [`extract_classes`] returns it.
+///
+/// As at runtime, a base written as a simple name (optionally subscripted, `Base[T]`) refers to
+/// the last class of that name defined before the subclass. Dotted bases (`module.Base`),
+/// imported names and classes defined after the subclass are not resolved.
+#[must_use]
+fn local_base_classes(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
+    classes[index]
+        .bases
+        .iter()
+        .filter_map(|base| {
+            let name = base.unsubscripted_name();
+            classes[..index].iter().rposition(|candidate| {
+                candidate.name == name && candidate.is_visible_at(&classes[index])
+            })
+        })
+        .collect()
 }
 
 /// Walks `body` (without entering nested `Stmt::ClassDef`s) and records attribute names
@@ -1512,6 +1721,184 @@ mod tests {
         assert_eq!(
             typed_dict_keys(&file),
             HashSet::from(["symbol".to_owned(), "price".to_owned()])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::frozen_dataclass(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            @dataclass(frozen=True, slots=True)
+            class Item:
+                name: str
+        "},
+        true,
+        true,
+        &["name"],
+    )]
+    #[case::mutable_dataclass_default(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            @dataclass
+            class Item:
+                name: str
+        "},
+        true,
+        false,
+        &["name"],
+    )]
+    #[case::explicit_unfrozen_dataclass(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            @dataclass(frozen=False)
+            class Item:
+                name: str
+        "},
+        true,
+        false,
+        &["name"],
+    )]
+    #[case::dynamic_frozen_arg(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            @dataclass(frozen=is_frozen)
+            class Item:
+                name: str
+        "},
+        true,
+        false,
+        &["name"],
+    )]
+    #[case::excludes_class_var_init_var_and_unannotated(
+        indoc::indoc! {r"
+            from dataclasses import InitVar, dataclass, field
+            from typing import ClassVar, Final
+            @dataclass(frozen=True)
+            class Item:
+                name: str
+                derived: int = field(init=False)
+                tag: Final[str] = 'v1'
+                shared: ClassVar[int] = 0
+                raw: InitVar[str] = ''
+                unannotated = 1
+        "},
+        true,
+        true,
+        &["name", "derived", "tag"],
+    )]
+    #[case::same_class_class_var_shadows_earlier_field(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            from typing import ClassVar
+            @dataclass(frozen=True)
+            class Item:
+                name: str
+                name: ClassVar[str] = 'fixed'
+        "},
+        true,
+        true,
+        &[],
+    )]
+    #[case::same_class_init_var_shadows_earlier_field(
+        indoc::indoc! {r"
+            from dataclasses import InitVar, dataclass
+            @dataclass(frozen=True)
+            class Item:
+                name: str
+                name: InitVar[str]
+        "},
+        true,
+        true,
+        &[],
+    )]
+    #[case::same_class_field_replaces_earlier_class_var(
+        indoc::indoc! {r"
+            from dataclasses import dataclass
+            from typing import ClassVar
+            @dataclass(frozen=True)
+            class Item:
+                name: ClassVar[str] = 'fixed'
+                name: str
+        "},
+        true,
+        true,
+        &["name"],
+    )]
+    #[case::plain_class_not_dataclass(
+        indoc::indoc! {r"
+            class Plain:
+                name: str
+        "},
+        false,
+        false,
+        &[],
+    )]
+    fn test_dataclass_facts(
+        #[case] source: &str,
+        #[case] expected_dataclass: bool,
+        #[case] expected_frozen: bool,
+        #[case] expected_fields: &[&str],
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let class = &extract_classes(&file)[0];
+        let mut seen = HashSet::new();
+        let mut fields = HashSet::new();
+        class.collect_dataclass_fields(&mut seen, &mut fields);
+        let expected: HashSet<&str> = expected_fields.iter().copied().collect();
+        assert_eq!(class.is_dataclass(), expected_dataclass);
+        assert_eq!(class.is_frozen_dataclass(), expected_frozen);
+        assert_eq!(fields, expected);
+    }
+
+    #[test]
+    fn test_collect_frozen_dataclass_field_init_spans_extracts_call_spans() {
+        let source = indoc::indoc! {r#"
+            from dataclasses import dataclass
+            import builtins
+
+            @dataclass(frozen=True)
+            class Base:
+                legs: tuple[str, ...]
+
+            class Mixin(Base):
+                extra: int
+
+            @dataclass(frozen=False)
+            class Mutable:
+                legs: tuple[str, ...]
+
+                def __post_init__(self) -> None:
+                    object.__setattr__(self, "legs", ())
+
+            @dataclass(frozen=True)
+            class EmptyFrozen:
+                def __post_init__(self) -> None:
+                    object.__setattr__(self, "legs", ())
+
+            @dataclass(frozen=True)
+            class Sub(Mixin):
+                label: str
+
+                def __post_init__(self) -> None:
+                    object.__setattr__(self, "legs", tuple(self.legs))
+                    builtins.object.__setattr__(self, "label", self.label.strip())
+                    object.__setattr__(self, "extra", 1)
+                    object.__setattr__(self, "legs", *vals)
+                    object.__setattr__(self, "legs", (), extra=1)
+                    object.__setattr__(self, "legs")
+                    object.__setattr__(self, "legs", (), "extra")
+        "#};
+        let file = ParsedFile::new(source, Language::Python);
+        let texts: Vec<&str> = collect_frozen_dataclass_field_init_spans(&file)
+            .into_iter()
+            .map(|span| &source[span.start..span.end])
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                r#"object.__setattr__(self, "legs", tuple(self.legs))"#,
+                r#"builtins.object.__setattr__(self, "label", self.label.strip())"#,
+            ]
         );
     }
 }

@@ -15,15 +15,25 @@ pub(super) struct DecoratorInfo {
     /// Canonical path resolved through [`crate::code_lint::ast::resolve_name`], or `None` when the
     /// first segment is a module-level definition in the file.
     resolved_path: Option<String>,
-    /// Keyword argument names if invoked as a call.
-    keyword_args: Vec<String>,
+    /// Keyword arguments if invoked as a call.
+    keyword_args: Vec<DecoratorKeywordArg>,
 }
 
 impl DecoratorInfo {
     /// Returns true if a keyword argument with `key` was explicitly passed.
     #[must_use]
     pub(super) fn has_arg(&self, key: &str) -> bool {
-        self.keyword_args.iter().any(|arg| arg == key)
+        self.keyword_args.iter().any(|arg| arg.name == key)
+    }
+
+    /// Returns the boolean literal value (`True` or `False`) of keyword argument `key`, or `None`
+    /// if `key` was omitted or passed a non-literal expression.
+    #[must_use]
+    pub(super) fn bool_arg(&self, key: &str) -> Option<bool> {
+        self.keyword_args
+            .iter()
+            .find(|arg| arg.name == key)
+            .and_then(|arg| arg.bool_value)
     }
 
     /// Returns true if the import-resolved decorator path equals one of `candidates`,
@@ -55,7 +65,14 @@ pub(super) fn extract_decorators_from_slice(
                 .arguments
                 .keywords
                 .iter()
-                .filter_map(|kw| Some(kw.arg.as_ref()?.id.to_string()))
+                .filter_map(|kw| {
+                    let name = kw.arg.as_ref()?.id.to_string();
+                    let bool_value = match &kw.value {
+                        Expr::BooleanLiteral(boolean) => Some(boolean.value),
+                        _ => None,
+                    };
+                    Some(DecoratorKeywordArg { name, bool_value })
+                })
                 .collect();
             (call.func.as_ref(), kwargs)
         } else {
@@ -72,6 +89,13 @@ pub(super) fn extract_decorators_from_slice(
         });
     }
     out
+}
+
+/// A keyword argument passed to a decorator call, recording its boolean literal value when static.
+#[derive(Clone)]
+struct DecoratorKeywordArg {
+    name: String,
+    bool_value: Option<bool>,
 }
 
 #[cfg(test)]
@@ -123,6 +147,30 @@ mod tests {
         assert!(dec0.has_arg("frozen"));
         assert!(dec0.has_arg("slots"));
         assert!(!dec0.has_arg("unknown"));
+    }
+
+    #[rstest::rstest]
+    #[case::true_literal("@dataclass(frozen=True, slots=False)", "frozen", Some(true))]
+    #[case::false_literal("@dataclass(frozen=True, slots=False)", "slots", Some(false))]
+    #[case::missing_key("@dataclass(frozen=True)", "slots", None)]
+    #[case::dynamic_name("@dataclass(frozen=flag)", "frozen", None)]
+    #[case::non_bool_literal("@dataclass(frozen=1)", "frozen", None)]
+    #[case::starred_kwargs("@dataclass(**extra)", "frozen", None)]
+    #[case::bare_decorator("@dataclass", "frozen", None)]
+    fn test_extract_decorator_bool_arg(
+        #[case] decorator: &str,
+        #[case] key: &str,
+        #[case] expected: Option<bool>,
+    ) {
+        let source = indoc::formatdoc! {"
+            {decorator}
+            def foo():
+                pass
+        "};
+        let file = ParsedFile::new(&source, Language::Python);
+        let decorators = first_function_decorators(&file);
+
+        assert_eq!(decorators[0].bool_arg(key), expected);
     }
 
     #[test]

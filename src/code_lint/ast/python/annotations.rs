@@ -31,6 +31,7 @@ const TYPE_ANNOTATED: &str = "Annotated";
 const TYPE_FINAL: &str = "Final";
 const TYPE_ALIAS: &str = "TypeAlias";
 const FINAL_PATHS: &[&str] = &["Final", "typing.Final", "typing_extensions.Final"];
+const CLASS_VAR_PATHS: &[&str] = &["ClassVar", "typing.ClassVar", "typing_extensions.ClassVar"];
 const INIT_VAR_PATHS: &[&str] = &["InitVar", "dataclasses.InitVar"];
 const TYPE_COROUTINE: &str = "Coroutine";
 const TYPE_MAPPING: &str = "Mapping";
@@ -192,6 +193,12 @@ impl PythonCollectionType {
 /// `Final`, optionally wrapped in `Annotated`).
 pub(super) fn has_final_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
     has_annotation_qualifier_in(type_expr, file, FINAL_PATHS)
+}
+
+/// True if `type_expr` is `ClassVar` or `ClassVar[T]` from `typing` / `typing_extensions` (or
+/// bare `ClassVar`, optionally wrapped in `Annotated`).
+pub(super) fn has_class_var_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
+    has_annotation_qualifier_in(type_expr, file, CLASS_VAR_PATHS)
 }
 
 /// True if `type_expr` is `InitVar` or `InitVar[T]` from `dataclasses` (or bare `InitVar`,
@@ -1649,11 +1656,18 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::bare_final("x: Final = 1", true, true, false)]
-    #[case::typing_final("from typing import Final\nx: Final[int] = 1", true, false, false)]
+    #[case::bare_final("x: Final = 1", true, true, false, false)]
+    #[case::typing_final(
+        "from typing import Final\nx: Final[int] = 1",
+        true,
+        false,
+        false,
+        false
+    )]
     #[case::typing_extensions_final(
         "from typing_extensions import Final\nx: Final[int] = 1",
         true,
+        false,
         false,
         false
     )]
@@ -1661,16 +1675,19 @@ mod tests {
         "from typing import Annotated, Final\nx: Annotated[Final[int], 'meta'] = 1",
         true,
         false,
+        false,
         false
     )]
     #[case::annotated_bare_final(
         "from typing import Annotated, Final\nx: Annotated[Final, 'meta'] = 1",
         true,
         true,
+        false,
         false
     )]
     #[case::wrong_module_final(
         "from dataclasses import Final\nx: Final[int] = 1",
+        false,
         false,
         false,
         false
@@ -1679,17 +1696,63 @@ mod tests {
         "from dataclasses import Final\nx: Final = 1",
         false,
         false,
+        false,
         false
     )]
-    #[case::bare_init_var("x: InitVar = 1", false, false, true)]
+    #[case::bare_class_var("x: ClassVar = 1", false, false, true, false)]
+    #[case::typing_class_var(
+        "from typing import ClassVar\nx: ClassVar[int] = 1",
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::typing_extensions_class_var(
+        "from typing_extensions import ClassVar\nx: ClassVar[int] = 1",
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::aliased_class_var(
+        "from typing import ClassVar as CV\nx: CV[int] = 1",
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::annotated_class_var(
+        "from typing import Annotated, ClassVar\nx: Annotated[ClassVar[int], 'meta'] = 1",
+        false,
+        false,
+        true,
+        false
+    )]
+    #[case::custom_class_var(
+        "from custom import ClassVar\nx: ClassVar[int] = 1",
+        false,
+        false,
+        false,
+        false
+    )]
+    #[case::local_shadow_class_var(
+        "class ClassVar: pass\nx: ClassVar = 1",
+        false,
+        false,
+        false,
+        false
+    )]
+    #[case::bare_init_var("x: InitVar = 1", false, false, false, true)]
     #[case::dataclasses_init_var(
         "from dataclasses import InitVar\nx: InitVar[int] = 1",
+        false,
         false,
         false,
         true
     )]
     #[case::qualified_init_var(
         "import dataclasses\nx: dataclasses.InitVar[int]",
+        false,
         false,
         false,
         true
@@ -1702,20 +1765,29 @@ mod tests {
         "},
         false,
         false,
+        false,
         true
     )]
     #[case::wrong_module_init_var(
         "from typing import InitVar\nx: InitVar[int]",
         false,
         false,
+        false,
         false
     )]
-    #[case::local_shadow_init_var("class InitVar: pass\nx: InitVar = 1", false, false, false)]
-    #[case::plain_int("x: int = 1", false, false, false)]
+    #[case::local_shadow_init_var(
+        "class InitVar: pass\nx: InitVar = 1",
+        false,
+        false,
+        false,
+        false
+    )]
+    #[case::plain_int("x: int = 1", false, false, false, false)]
     fn test_qualifier_annotation_exprs(
         #[case] source: &str,
         #[case] expected_final: bool,
         #[case] expected_bare_final: bool,
+        #[case] expected_class_var: bool,
         #[case] expected_init_var: bool,
     ) {
         let file = ParsedFile::new(source, Language::Python);
@@ -1724,6 +1796,10 @@ mod tests {
         assert_eq!(
             is_bare_final_annotation_expr(annotation, &file),
             expected_bare_final,
+        );
+        assert_eq!(
+            has_class_var_annotation_expr(annotation, &file),
+            expected_class_var,
         );
         assert_eq!(
             has_init_var_annotation_expr(annotation, &file),
