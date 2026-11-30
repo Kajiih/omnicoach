@@ -43,7 +43,8 @@ pub const RULE: CommandRule = CommandRule {
                 literally in the command: `cat` with no flags or file operands reading a
                 non-expanding here-document on stdin, `echo` with static arguments, and `printf`
                 with static arguments, no option flags (such as `-v`), and no `%(...)T` time
-                format specifier."},
+                format specifier. In-place stream-editor edits (`sed -i`, `gsed --in-place`) are
+                left to `shell-file-edit`."},
             why_is_this_bad: indoc::indoc! {r"
                 Writing files through a shell command bypasses interactive file-change diffs,
                 permission review, and hook checks that inspect dedicated file edits. Multi-line

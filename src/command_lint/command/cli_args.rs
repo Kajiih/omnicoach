@@ -63,9 +63,11 @@ impl CliSpec {
             order: self.order,
             short_flags: "",
             short_values: self.short_values,
+            short_optional_values: "",
             short_equals_values: self.short_equals_values,
             long_flags: &[],
             long_values: self.long_values,
+            long_optional_values: &[],
             abort_shorts: self.abort_shorts,
             abort_longs: self.abort_longs,
         }
@@ -86,12 +88,18 @@ pub(in crate::command_lint) struct StrictCliSpec {
     pub(in crate::command_lint) short_flags: &'static str,
     /// Single-character short options that consume a required value (for example `"ne"`).
     pub(in crate::command_lint) short_values: &'static str,
+    /// Single-character short options that accept an optional attached suffix in the same token
+    /// (for example `"i"` for `sed -i[SUFFIX]`), never consuming a following separate token.
+    pub(in crate::command_lint) short_optional_values: &'static str,
     /// Long boolean flag names without leading `--` allowed without a value (for example
     /// `&["quiet", "silent"]`).
     pub(in crate::command_lint) long_flags: &'static [&'static str],
     /// Long option names without leading `--` that consume a required value (for example
     /// `&["lines", "expression"]`).
     pub(in crate::command_lint) long_values: &'static [&'static str],
+    /// Long option names without leading `--` that accept an optional `=SUFFIX` value (for example
+    /// `&["in-place"]` for `sed --in-place[=SUFFIX]`).
+    pub(in crate::command_lint) long_optional_values: &'static [&'static str],
 }
 
 impl StrictCliSpec {
@@ -101,8 +109,10 @@ impl StrictCliSpec {
         order: OptionOrder::Permute,
         short_flags: "",
         short_values: "",
+        short_optional_values: "",
         long_flags: &[],
         long_values: &[],
+        long_optional_values: &[],
     };
 
     /// Classifies `arguments` under a closed-world allowlist, returning `None` on any unrecognized
@@ -121,9 +131,11 @@ impl StrictCliSpec {
             order: self.order,
             short_flags: self.short_flags,
             short_values: self.short_values,
+            short_optional_values: self.short_optional_values,
             short_equals_values: false,
             long_flags: self.long_flags,
             long_values: self.long_values,
+            long_optional_values: self.long_optional_values,
             abort_shorts: "",
             abort_longs: &[],
         }
@@ -215,8 +227,26 @@ impl<'a> ParsedCli<'a> {
     /// Original index into the input `arguments` slice for the `positional_ordinal`-th positional
     /// operand, if present.
     #[must_use]
-    pub(super) fn positional_arg_index(&self, positional_ordinal: usize) -> Option<usize> {
+    pub(in crate::command_lint) fn positional_arg_index(
+        &self,
+        positional_ordinal: usize,
+    ) -> Option<usize> {
         self.positional_indices.get(positional_ordinal).copied()
+    }
+
+    /// Returns `true` if `arguments[arg_index]` ended with `flag` as a standalone or
+    /// cluster-terminating bare flag (with no attached or separate value operand).
+    #[must_use]
+    pub(in crate::command_lint) fn ends_with_bare_flag_at(
+        &self,
+        flag: FlagName<'_>,
+        arg_index: usize,
+    ) -> bool {
+        self.occurrences
+            .iter()
+            .rev()
+            .find(|entry| entry.arg_index == arg_index)
+            .is_some_and(|entry| entry.flag == flag && entry.value.is_none())
     }
 
     /// Returns `true` if `flag` (such as `FlagName::Short('u')` or `FlagName::Long("no-edit")`)
@@ -401,9 +431,11 @@ struct OptionSchema {
     order: OptionOrder,
     short_flags: &'static str,
     short_values: &'static str,
+    short_optional_values: &'static str,
     short_equals_values: bool,
     long_flags: &'static [&'static str],
     long_values: &'static [&'static str],
+    long_optional_values: &'static [&'static str],
     abort_shorts: &'static str,
     abort_longs: &'static [&'static str],
 }
@@ -417,6 +449,7 @@ enum OptionPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OptionOccurrence<'a> {
     flag: FlagName<'a>,
+    arg_index: usize,
     value: Option<OptValue<'a>>,
 }
 
@@ -465,6 +498,7 @@ fn parse_cli(
             if parse_long_option(
                 schema,
                 policy,
+                arg_index,
                 argument,
                 after_dashes,
                 &mut iter,
@@ -489,6 +523,7 @@ fn parse_cli(
             if parse_short_cluster(
                 schema,
                 policy,
+                arg_index,
                 argument,
                 short_prefix,
                 &mut iter,
@@ -538,6 +573,7 @@ enum CliOptionOutcome {
 fn parse_long_option<'a>(
     schema: OptionSchema,
     policy: OptionPolicy,
+    arg_index: usize,
     argument: &'a CommandArg,
     after_dashes: &'a str,
     iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
@@ -547,13 +583,17 @@ fn parse_long_option<'a>(
         if schema.abort_longs.contains(&long_name) {
             return None;
         }
-        if policy == OptionPolicy::Strict && !schema.long_values.contains(&long_name) {
+        if policy == OptionPolicy::Strict
+            && !schema.long_values.contains(&long_name)
+            && !schema.long_optional_values.contains(&long_name)
+        {
             return None;
         }
         let value_offset = OPTION_TERMINATOR.len() + long_name.len() + 1;
         let value_text = &argument.text[value_offset..];
         occurrences.push(OptionOccurrence {
             flag: FlagName::Long(long_name),
+            arg_index,
             value: Some(OptValue {
                 text: value_text,
                 is_dynamic: argument.is_dynamic(),
@@ -577,6 +617,8 @@ fn parse_long_option<'a>(
 
     let value = if schema.long_values.contains(&long_name) {
         consume_value_operand(policy, iter)?.into_option()
+    } else if schema.long_optional_values.contains(&long_name) {
+        None
     } else if policy == OptionPolicy::Strict && !schema.long_flags.contains(&long_name) {
         return None;
     } else {
@@ -584,6 +626,7 @@ fn parse_long_option<'a>(
     };
     occurrences.push(OptionOccurrence {
         flag: FlagName::Long(long_name),
+        arg_index,
         value,
     });
     Some(CliOptionOutcome::Continue)
@@ -592,6 +635,7 @@ fn parse_long_option<'a>(
 fn parse_short_cluster<'a>(
     schema: OptionSchema,
     policy: OptionPolicy,
+    arg_index: usize,
     argument: &'a CommandArg,
     short_prefix: &'a str,
     iter: &mut std::iter::Enumerate<std::slice::Iter<'a, CommandArg>>,
@@ -603,7 +647,9 @@ fn parse_short_cluster<'a>(
         if schema.abort_shorts.contains(character) {
             return None;
         }
-        if schema.short_values.contains(character) {
+        let takes_required = schema.short_values.contains(character);
+        let takes_optional = schema.short_optional_values.contains(character);
+        if takes_required || takes_optional {
             let byte_after_char = 1 + rel_offset + character.len_utf8();
             let value = if byte_after_char < full_text.len() {
                 let raw_attached = &full_text[byte_after_char..];
@@ -616,11 +662,14 @@ fn parse_short_cluster<'a>(
                     text: value_text,
                     is_dynamic: argument.is_dynamic(),
                 })
-            } else {
+            } else if takes_required {
                 consume_value_operand(policy, iter)?.into_option()
+            } else {
+                None
             };
             occurrences.push(OptionOccurrence {
                 flag: FlagName::Short(character),
+                arg_index,
                 value,
             });
             return Some(CliOptionOutcome::Continue);
@@ -630,6 +679,7 @@ fn parse_short_cluster<'a>(
         }
         occurrences.push(OptionOccurrence {
             flag: FlagName::Short(character),
+            arg_index,
             value: None,
         });
     }
@@ -837,18 +887,22 @@ mod tests {
             vec![
                 OptionOccurrence {
                     flag: FlagName::Short('a'),
+                    arg_index: 1,
                     value: None,
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('m'),
+                    arg_index: 1,
                     value: None,
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('q'),
+                    arg_index: 2,
                     value: None,
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('C'),
+                    arg_index: 2,
                     value: Some(OptValue {
                         text: "/ws",
                         is_dynamic: false,
@@ -856,10 +910,12 @@ mod tests {
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('v'),
+                    arg_index: 4,
                     value: None,
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('C'),
+                    arg_index: 4,
                     value: Some(OptValue {
                         text: "/alt",
                         is_dynamic: false,
@@ -867,10 +923,12 @@ mod tests {
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('q'),
+                    arg_index: 5,
                     value: None,
                 },
                 OptionOccurrence {
                     flag: FlagName::Short('r'),
+                    arg_index: 5,
                     value: Some(OptValue {
                         text: "abc123",
                         is_dynamic: false,
@@ -1240,5 +1298,112 @@ mod tests {
             expect_double_dash
         );
         assert!(parsed.has_flag(expected_flag));
+    }
+
+    const TEST_STRICT_OPTIONAL_SPEC: StrictCliSpec = StrictCliSpec {
+        short_flags: "En",
+        short_values: "e",
+        short_optional_values: "i",
+        long_flags: &["quiet"],
+        long_values: &["expression"],
+        long_optional_values: &["in-place"],
+        ..StrictCliSpec::DEFAULT
+    };
+
+    #[rstest::rstest]
+    #[case::clustered_bare_in_place(
+        "sed -Ei '' 's/a/b/' f",
+        FlagName::Short('i'),
+        FlagName::Short('E'),
+        true,
+        &[],
+        &["", "s/a/b/", "f"]
+    )]
+    #[case::short_optional_suffix_consumes_letter_e(
+        "sed -iE 's/a/b/' f",
+        FlagName::Short('i'),
+        FlagName::Short('E'),
+        false,
+        &["E"],
+        &["s/a/b/", "f"]
+    )]
+    #[case::long_bare_in_place(
+        "sed --in-place 's/a/b/' f",
+        FlagName::Long("in-place"),
+        FlagName::Short('E'),
+        false,
+        &[],
+        &["s/a/b/", "f"]
+    )]
+    #[case::long_equals_suffix_and_empty_suffix(
+        "sed --in-place=.bak --in-place= 's/a/b/' f",
+        FlagName::Long("in-place"),
+        FlagName::Short('E'),
+        false,
+        &[".bak", ""],
+        &["s/a/b/", "f"]
+    )]
+    fn test_strict_cli_spec_optional_values(
+        #[case] script: &str,
+        #[case] queried_flag: FlagName<'_>,
+        #[case] secondary_flag: FlagName<'_>,
+        #[case] expect_secondary_flag: bool,
+        #[case] expected_values: &[&str],
+        #[case] expected_positionals: &[&str],
+    ) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        let parsed = TEST_STRICT_OPTIONAL_SPEC.parse(&cmd.arguments).unwrap();
+        assert_eq!(parsed.has_flag(secondary_flag), expect_secondary_flag);
+        assert_eq!(parsed.values(&[queried_flag]), expected_values);
+        assert_eq!(positional_texts(&parsed), expected_positionals);
+    }
+
+    #[rstest::rstest]
+    #[case::clustered_non_trailing_flag("sed -Ei '' 's/a/b/' f", FlagName::Short('E'), 0, false)]
+    #[case::clustered_trailing_bare_in_place(
+        "sed -Ei '' 's/a/b/' f",
+        FlagName::Short('i'),
+        0,
+        true
+    )]
+    #[case::multi_token_first_flag_isolated(
+        "sed -E -i '' 's/a/b/' f",
+        FlagName::Short('E'),
+        0,
+        true
+    )]
+    #[case::multi_token_second_flag_isolated(
+        "sed -E -i '' 's/a/b/' f",
+        FlagName::Short('i'),
+        1,
+        true
+    )]
+    #[case::wrong_arg_index("sed -Ei '' 's/a/b/' f", FlagName::Short('i'), 1, false)]
+    #[case::absent_flag_at_same_index("sed -Ei '' 's/a/b/' f", FlagName::Short('n'), 0, false)]
+    #[case::attached_short_suffix_not_bare("sed -iE 's/a/b/' f", FlagName::Short('i'), 0, false)]
+    #[case::bare_long_optional("sed --in-place 's/a/b/' f", FlagName::Long("in-place"), 0, true)]
+    #[case::attached_long_suffix_not_bare(
+        "sed --in-place=.bak 's/a/b/' f",
+        FlagName::Long("in-place"),
+        0,
+        false
+    )]
+    #[case::empty_equals_long_not_bare(
+        "sed --in-place= 's/a/b/' f",
+        FlagName::Long("in-place"),
+        0,
+        false
+    )]
+    #[case::double_dash_preserves_flag_index("sed -i -- ''", FlagName::Short('i'), 0, true)]
+    #[case::double_dash_index_itself_false("sed -i -- ''", FlagName::Short('i'), 1, false)]
+    fn test_ends_with_bare_flag_at(
+        #[case] script: &str,
+        #[case] flag: FlagName<'_>,
+        #[case] arg_index: usize,
+        #[case] expected: bool,
+    ) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        let parsed = TEST_STRICT_OPTIONAL_SPEC.parse(&cmd.arguments).unwrap();
+        assert_eq!(parsed.ends_with_bare_flag_at(flag, arg_index), expected);
     }
 }

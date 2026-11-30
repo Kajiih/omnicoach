@@ -67,7 +67,8 @@ pub const RULE: CommandRule = CommandRule {
                 search or transformation command. Flags standalone reads of statically named files
                 outside `/dev`, `/proc`, and `/sys` (via file operands or `< file` input
                 redirection) as well as pure read-slice pipelines such as `cat -n file | sed -n
-                '20,60p'` or `cat file | head -n 80`."},
+                '20,60p'` or `cat file | head -n 80`. In-place edits (`sed -i`) are left to
+                `shell-file-edit`."},
             why_is_this_bad: indoc::indoc! {r"
                 Reading files through a shell command triggers terminal approval prompts, dumps
                 unbounded or unnumbered text to stdout, and bypasses harness read-before-edit
