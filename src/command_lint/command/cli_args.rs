@@ -23,6 +23,10 @@ pub(in crate::command_lint) struct CliSpec {
     pub(in crate::command_lint) order: OptionOrder,
     /// Single-character short options that consume a required value (for example `"Rm"`).
     pub(in crate::command_lint) short_values: &'static str,
+    /// Single-character short options that consume a required value and immediately end option
+    /// scanning so all subsequent tokens become positionals (for example `"cm"` for Python `-c`
+    /// and `-m`).
+    pub(in crate::command_lint) short_terminating_values: &'static str,
     /// Whether attached short option values strip a leading `=` (`-r=main` -> `"main"`), as in
     /// `clap`-based CLIs (`jj`, `cargo`, `uv`). POSIX tools (`sed -e=`) set this to `false`.
     pub(in crate::command_lint) short_equals_values: bool,
@@ -42,6 +46,7 @@ impl CliSpec {
     pub(in crate::command_lint) const DEFAULT: Self = Self {
         order: OptionOrder::Permute,
         short_values: "",
+        short_terminating_values: "",
         short_equals_values: false,
         long_values: &[],
         abort_shorts: "",
@@ -63,6 +68,7 @@ impl CliSpec {
             order: self.order,
             short_flags: "",
             short_values: self.short_values,
+            short_terminating_values: self.short_terminating_values,
             short_optional_values: "",
             short_equals_values: self.short_equals_values,
             long_flags: &[],
@@ -131,6 +137,7 @@ impl StrictCliSpec {
             order: self.order,
             short_flags: self.short_flags,
             short_values: self.short_values,
+            short_terminating_values: "",
             short_optional_values: self.short_optional_values,
             short_equals_values: false,
             long_flags: self.long_flags,
@@ -310,7 +317,10 @@ impl<'a> ParsedCli<'a> {
 
     /// Returns `true` if `--` preceded or appeared at the `positional_ordinal`-th positional operand.
     #[must_use]
-    pub(super) fn has_double_dash_before_positional(&self, positional_ordinal: usize) -> bool {
+    pub(in crate::command_lint) fn has_double_dash_before_positional(
+        &self,
+        positional_ordinal: usize,
+    ) -> bool {
         self.double_dash_positional_index
             .is_some_and(|dd| positional_ordinal >= dd)
     }
@@ -431,6 +441,7 @@ struct OptionSchema {
     order: OptionOrder,
     short_flags: &'static str,
     short_values: &'static str,
+    short_terminating_values: &'static str,
     short_optional_values: &'static str,
     short_equals_values: bool,
     long_flags: &'static [&'static str],
@@ -478,49 +489,31 @@ fn parse_cli(
             return None;
         }
 
-        if let Some(after_dashes) = static_prefix.strip_prefix(OPTION_TERMINATOR) {
+        let outcome = if let Some(after_dashes) = static_prefix.strip_prefix(OPTION_TERMINATOR) {
             if after_dashes.is_empty() || after_dashes.starts_with('=') {
                 if policy == OptionPolicy::Strict && after_dashes.starts_with('=') {
                     return None;
                 }
                 if schema.order == OptionOrder::StopAtFirstPositional {
-                    push_remaining_positionals(
-                        arg_index,
-                        argument,
-                        &mut iter,
-                        &mut positionals,
-                        &mut positional_indices,
-                    );
-                    break;
+                    CliOptionOutcome::StopAsPositional
+                } else {
+                    CliOptionOutcome::Continue
                 }
-                continue;
-            }
-            if parse_long_option(
-                schema,
-                policy,
-                arg_index,
-                argument,
-                after_dashes,
-                &mut iter,
-                &mut occurrences,
-            )? == CliOptionOutcome::StopAsPositional
-            {
-                push_remaining_positionals(
+            } else {
+                parse_long_option(
+                    schema,
+                    policy,
                     arg_index,
                     argument,
+                    after_dashes,
                     &mut iter,
-                    &mut positionals,
-                    &mut positional_indices,
-                );
-                break;
+                    &mut occurrences,
+                )?
             }
-            continue;
-        }
-
-        if let Some(short_prefix) = static_prefix.strip_prefix('-')
+        } else if let Some(short_prefix) = static_prefix.strip_prefix('-')
             && (!short_prefix.is_empty() || argument.is_dynamic())
         {
-            if parse_short_cluster(
+            parse_short_cluster(
                 schema,
                 policy,
                 arg_index,
@@ -528,8 +521,18 @@ fn parse_cli(
                 short_prefix,
                 &mut iter,
                 &mut occurrences,
-            )? == CliOptionOutcome::StopAsPositional
-            {
+            )?
+        } else if schema.order == OptionOrder::StopAtFirstPositional {
+            CliOptionOutcome::StopAsPositional
+        } else {
+            positionals.push(argument);
+            positional_indices.push(arg_index);
+            CliOptionOutcome::Continue
+        };
+
+        match outcome {
+            CliOptionOutcome::Continue => {}
+            CliOptionOutcome::StopAsPositional => {
                 push_remaining_positionals(
                     arg_index,
                     argument,
@@ -539,21 +542,11 @@ fn parse_cli(
                 );
                 break;
             }
-            continue;
+            CliOptionOutcome::StopAfterOption => {
+                push_iter_positionals(&mut iter, &mut positionals, &mut positional_indices);
+                break;
+            }
         }
-
-        if schema.order == OptionOrder::StopAtFirstPositional {
-            push_remaining_positionals(
-                arg_index,
-                argument,
-                &mut iter,
-                &mut positionals,
-                &mut positional_indices,
-            );
-            break;
-        }
-        positionals.push(argument);
-        positional_indices.push(arg_index);
     }
 
     Some(ParsedCli {
@@ -568,6 +561,7 @@ fn parse_cli(
 enum CliOptionOutcome {
     Continue,
     StopAsPositional,
+    StopAfterOption,
 }
 
 fn parse_long_option<'a>(
@@ -647,7 +641,8 @@ fn parse_short_cluster<'a>(
         if schema.abort_shorts.contains(character) {
             return None;
         }
-        let takes_required = schema.short_values.contains(character);
+        let takes_terminating = schema.short_terminating_values.contains(character);
+        let takes_required = takes_terminating || schema.short_values.contains(character);
         let takes_optional = schema.short_optional_values.contains(character);
         if takes_required || takes_optional {
             let byte_after_char = 1 + rel_offset + character.len_utf8();
@@ -672,7 +667,11 @@ fn parse_short_cluster<'a>(
                 arg_index,
                 value,
             });
-            return Some(CliOptionOutcome::Continue);
+            return Some(if takes_terminating {
+                CliOptionOutcome::StopAfterOption
+            } else {
+                CliOptionOutcome::Continue
+            });
         }
         if policy == OptionPolicy::Strict && !schema.short_flags.contains(character) {
             return None;
@@ -1405,5 +1404,75 @@ mod tests {
         let cmd = InterceptedCommand::parse_all(script).remove(0);
         let parsed = TEST_STRICT_OPTIONAL_SPEC.parse(&cmd.arguments).unwrap();
         assert_eq!(parsed.ends_with_bare_flag_at(flag, arg_index), expected);
+    }
+
+    const TEST_TERMINATING_SPEC: CliSpec = CliSpec {
+        order: OptionOrder::StopAtFirstPositional,
+        short_values: "W",
+        short_terminating_values: "cm",
+        abort_shorts: "hV",
+        abort_longs: &["help", "version"],
+        ..CliSpec::DEFAULT
+    };
+
+    #[rstest::rstest]
+    #[case::separate_value_drains_trailing_abort_and_dynamic_args(
+        r#"python3 -c 'print(1)' --flag -V "$FILE""#,
+        FlagName::Short('c'),
+        LastOptionValue::Value { text: "print(1)", is_dynamic: false },
+        &["--flag", "-V", "$FILE"]
+    )]
+    #[case::attached_value_drains_trailing_abort_flag(
+        "python3 -c'print(1)' --help",
+        FlagName::Short('c'),
+        LastOptionValue::Value { text: "print(1)", is_dynamic: false },
+        &["--help"]
+    )]
+    #[case::clustered_short_flags_end_at_terminating_option(
+        "python3 -Bc 'print(1)' -V",
+        FlagName::Short('c'),
+        LastOptionValue::Value { text: "print(1)", is_dynamic: false },
+        &["-V"]
+    )]
+    #[case::second_terminating_option_becomes_positional(
+        "python3 -m http.server -c 'print(1)'",
+        FlagName::Short('m'),
+        LastOptionValue::Value { text: "http.server", is_dynamic: false },
+        &["-c", "print(1)"]
+    )]
+    #[case::dynamic_value_operand_preserved_and_terminates(
+        r#"python3 -c "print('$FILE')" -V"#,
+        FlagName::Short('c'),
+        LastOptionValue::Value { text: "print('$FILE')", is_dynamic: true },
+        &["-V"]
+    )]
+    #[case::dangling_terminating_option_at_eof(
+        "python3 -c",
+        FlagName::Short('c'),
+        LastOptionValue::MissingValue,
+        &[]
+    )]
+    #[case::dangling_terminating_option_before_double_dash(
+        "python3 -c -- arg",
+        FlagName::Short('c'),
+        LastOptionValue::MissingValue,
+        &["--", "arg"]
+    )]
+    fn test_cli_spec_short_terminating_values(
+        #[case] script: &str,
+        #[case] flag: FlagName<'_>,
+        #[case] expected_value: LastOptionValue<'_>,
+        #[case] expected_positionals: &[&str],
+    ) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        let parsed = TEST_TERMINATING_SPEC.parse(&cmd.arguments).unwrap();
+        assert_eq!(parsed.last_option_value(&[flag]), expected_value);
+        assert_eq!(positional_texts(&parsed), expected_positionals);
+    }
+
+    #[test]
+    fn test_cli_spec_abort_flag_before_terminating_option_still_aborts() {
+        let cmd = InterceptedCommand::parse_all("python3 -V -c 'print(1)'").remove(0);
+        assert_eq!(TEST_TERMINATING_SPEC.parse(&cmd.arguments), None);
     }
 }
