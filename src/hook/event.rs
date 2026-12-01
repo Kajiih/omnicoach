@@ -6,6 +6,8 @@
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
+use crate::command_lint::contract::SandboxMode;
+
 /// The agent is about to run a tool call, which the hook may deny.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PreToolUseEvent {
@@ -22,6 +24,7 @@ pub(super) enum ToolCallPayload {
     RunCommand {
         command_line: String,
         cwd: Option<PathBuf>,
+        sandbox_mode: SandboxMode,
     },
     FileEdit {
         path: PathBuf,

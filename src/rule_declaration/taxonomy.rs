@@ -369,10 +369,11 @@ impl Topic {
     pub(crate) const COMMAND_LINE: Self = Self::root(
         "command-line",
         TopicDoc {
-            description: "Command-line flag, argument and subcommand structure.",
-            scope_note: "How command-line programs, subcommands and flags are passed in shell \
-                         invocations. Not version-control workflow semantics (see `vcs`) or \
-                         choosing dedicated agent tools over shell commands (see `tool-choice`).",
+            description: "Command-line flag, argument, subcommand and pipeline structure.",
+            scope_note: "How command-line programs, subcommands, flags and shell pipelines are \
+                         structured in shell invocations. Not version-control workflow semantics \
+                         (see `vcs`) or choosing dedicated agent tools over shell commands (see \
+                         `tool-choice`).",
         },
     )
     .aliases(&["cli"]);
@@ -382,7 +383,7 @@ impl Topic {
         TopicDoc {
             description: "Choosing dedicated agent tools versus shell commands.",
             scope_note: "Using shell commands where a dedicated agent tool exists (file writing, \
-                         editing, or reading). Not command-line flag structure (see \
+                         editing, or reading). Not command-line structure (see \
                          `command-line`) or version-control workflows (see `vcs`).",
         },
     );

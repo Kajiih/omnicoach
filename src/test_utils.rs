@@ -10,7 +10,7 @@ use crate::code_lint::policy::is_trivial_literal;
 use crate::code_lint::project::{
     CONFIG_FILE_NAME, MemoryFileSource, ProjectConfig, ProjectContext, ProjectIndex, ProjectLayout,
 };
-use crate::command_lint::contract::{CommandContext, CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandContext, CommandEnv, CommandRule, SandboxMode};
 use crate::command_lint::vcs::JjClient;
 use crate::diagnostic::{Diagnostic, Language};
 use crate::rule_declaration::{
@@ -586,6 +586,7 @@ pub fn assert_rule_fail_input<R: TestableCodeRule>(
 
 const DOCUMENTED_EXAMPLE_CASE: &str = "documented example";
 const DOCUMENTED_FIX_CASE: &str = "documented fix";
+const DOCUMENTED_SANDBOXED_CONTROL_CASE: &str = "documented example (sandboxed control)";
 
 /// Asserts each of the rule's documented examples (`Example` or `ProjectExample`) exactly like a
 /// `rule_test!` case.
@@ -807,6 +808,10 @@ pub fn assert_command_rule_fail(
 /// Asserts each of the command rule's documented [`crate::rule_declaration::CommandExample`]s
 /// against `client` in `context`.
 ///
+/// When `context.sandbox_mode()` is [`SandboxMode::Bypassed`], each flagged example is also checked
+/// against a sandboxed clone of `context` and must pass so the rule's `sandbox_mode()` guard stays
+/// exercised.
+///
 /// # Panics
 /// Panics as [`assert_command_rule_fail`] and [`assert_command_rule_pass`] do.
 #[track_caller]
@@ -828,6 +833,16 @@ pub fn assert_command_documented_examples(
             client,
         );
         assert_command_rule_pass(rule, DOCUMENTED_FIX_CASE, example.fixed, context, client);
+        if context.sandbox_mode() == SandboxMode::Bypassed {
+            let sandboxed_context = context.clone().with_sandbox_mode(SandboxMode::Sandboxed);
+            assert_command_rule_pass(
+                rule,
+                DOCUMENTED_SANDBOXED_CONTROL_CASE,
+                example.flagged,
+                &sandboxed_context,
+                client,
+            );
+        }
     }
 }
 
@@ -1657,8 +1672,11 @@ pub(crate) use rule_test;
 
 /// Declarative test-suite generator for [`CommandRule`]s.
 ///
-/// Supports both purely syntactic command rules (omitting `jj: [...]`) and repository-aware
-/// command rules (providing `jj: [ "rev" => CommitSummary { ... }, ... ]`).
+/// Supports optional header fields in any order before `{ pass: [...], fail: [...] }`:
+/// - `jj: [ "rev" => CommitSummary { ... }, ... ]` for repository-aware command rules;
+/// - `sandbox: Bypassed` (or `sandbox: Sandboxed`, defaulting to `Sandboxed`) for rules gated on
+///   execution sandbox mode (when `Bypassed`, also asserts every documented `flagged` example
+///   passes under `SandboxMode::Sandboxed`).
 ///
 /// Each `fail` case accepts an optional expectation after `=>`:
 /// - omitted: asserts the flagged span equals the trimmed command line;
@@ -1682,12 +1700,52 @@ macro_rules! command_rule_test {
             ..$crate::test_utils::CommandFailExpectation::EMPTY
         }
     };
-    ($rule:ident, { $($body:tt)* } $(,)?) => {
-        $crate::test_utils::command_rule_test!($rule, jj: [], { $($body)* });
+    (
+        @parse $rule:ident,
+        jj: (),
+        sandbox: $sandbox:tt,
+        jj: [ $( $rev:expr => $commit_info:expr ),* $(,)? ],
+        $($rest:tt)*
+    ) => {
+        $crate::test_utils::command_rule_test!(
+            @parse $rule,
+            jj: [ $( $rev => $commit_info ),* ],
+            sandbox: $sandbox,
+            $($rest)*
+        );
     };
     (
-        $rule:ident,
-        jj: [ $( $rev:expr => $commit_info:expr ),* $(,)? ],
+        @parse $rule:ident,
+        jj: $jj:tt,
+        sandbox: (),
+        sandbox: $mode:ident,
+        $($rest:tt)*
+    ) => {
+        $crate::test_utils::command_rule_test!(
+            @parse $rule,
+            jj: $jj,
+            sandbox: $mode,
+            $($rest)*
+        );
+    };
+    (@make_fake_jj_client ()) => {
+        $crate::test_utils::FakeJjClient::from_entries(&[])
+    };
+    (@make_fake_jj_client [ $( $rev:expr => $commit_info:expr ),* ]) => {
+        $crate::test_utils::FakeJjClient::from_entries(&[
+            $( ($rev, $commit_info) ),*
+        ])
+    };
+    (@sandbox_mode ()) => {
+        $crate::command_lint::contract::SandboxMode::Sandboxed
+    };
+    (@sandbox_mode $mode:ident) => {
+        $crate::command_lint::contract::SandboxMode::$mode
+    };
+    (
+        @parse $rule:ident,
+        jj: $jj:tt,
+        sandbox: $sandbox:tt,
         {
             pass: [ $( $pass_name:ident => $pass_cmd:literal ),+ $(,)? ],
             fail: [ $( $fail_name:ident => $fail_cmd:literal $( => $fail_expect:tt )? ),+ $(,)? ] $(,)?
@@ -1697,13 +1755,12 @@ macro_rules! command_rule_test {
             use super::*;
 
             fn fake_jj_client() -> $crate::test_utils::FakeJjClient {
-                $crate::test_utils::FakeJjClient::from_entries(&[
-                    $( ($rev, $commit_info) ),*
-                ])
+                $crate::test_utils::command_rule_test!(@make_fake_jj_client $jj)
             }
 
             fn command_context() -> $crate::command_lint::contract::CommandContext {
                 $crate::command_lint::contract::CommandContext::new(".")
+                    .with_sandbox_mode($crate::test_utils::command_rule_test!(@sandbox_mode $sandbox))
             }
 
             #[test]
@@ -1757,6 +1814,14 @@ macro_rules! command_rule_test {
                 );
             }
         }
+    };
+    ($rule:ident, $($rest:tt)+) => {
+        $crate::test_utils::command_rule_test!(
+            @parse $rule,
+            jj: (),
+            sandbox: (),
+            $($rest)+
+        );
     };
 }
 pub(crate) use command_rule_test;
@@ -2151,5 +2216,13 @@ mod tests {
             &context,
             &client,
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "documented example (sandboxed control)")]
+    fn test_assert_command_documented_examples_rejects_bypass_rule_firing_when_sandboxed() {
+        let context = CommandContext::new(".").with_sandbox_mode(SandboxMode::Bypassed);
+        let client = FakeJjClient::from_entries(&[]);
+        assert_command_documented_examples(&DUMMY_COMMAND_RULE, &context, &client);
     }
 }

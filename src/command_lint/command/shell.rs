@@ -1,9 +1,11 @@
 //! Shell command-line AST and word-expansion parser (`brush_parser` on host and WASI targets;
 //! zero-import stub on `wasm32-unknown-unknown`).
 
-use super::model::{CommandPipeline, ExecutionUnit, InterceptedCommand, SimplePipeline};
+use super::model::{CommandPipeline, ExecutionUnit, InterceptedCommand, ShellPipeline};
 use crate::diagnostic::{SourceLocation, SourceSpan};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod ast_spans;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod lowering;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -66,6 +68,13 @@ impl ParsedCommand {
         &self.commands
     }
 
+    /// All multi-stage shell pipelines (`a | b`, `a |& b`) extracted in execution order.
+    pub(in crate::command_lint) fn pipelines(&self) -> impl Iterator<Item = ShellPipeline<'_>> {
+        self.pipelines
+            .iter()
+            .map(|pipeline| ShellPipeline::new(pipeline, &self.commands))
+    }
+
     /// Execution units in source order: standalone simple commands and complete multi-stage
     /// simple-command pipelines.
     ///
@@ -79,16 +88,14 @@ impl ParsedCommand {
             match command.pipeline_membership {
                 None => units.push(ExecutionUnit::Standalone(command)),
                 Some(membership) if membership.stage_index == 0 => {
-                    let Some(pipeline) = self.pipelines.get(membership.pipeline_index) else {
-                        continue;
-                    };
-                    let stages: Option<Vec<&InterceptedCommand>> = pipeline
-                        .stages
-                        .iter()
-                        .map(|stage| stage.and_then(|index| self.commands.get(index)))
-                        .collect();
-                    if let Some(pipeline) = stages.and_then(SimplePipeline::from_stages) {
-                        units.push(ExecutionUnit::SimplePipeline(pipeline));
+                    if let Some(simple_pipeline) = self
+                        .pipelines
+                        .get(membership.pipeline_index)
+                        .and_then(|pipeline| {
+                            ShellPipeline::new(pipeline, &self.commands).as_simple()
+                        })
+                    {
+                        units.push(ExecutionUnit::SimplePipeline(simple_pipeline));
                     }
                 }
                 Some(_) => {}
@@ -1301,5 +1308,421 @@ mod tests {
         let parsed = ParsedCommand::new("echo ok\ncat a.txt");
         let loc = parsed.to_source_location(SourceSpan::new(8, 17));
         assert_eq!(loc.format_header(), "<command>:2:1");
+    }
+
+    #[rstest::rstest]
+    #[case::negated_pipeline(
+        "! jj status | grep -q foo",
+        &["! jj status | grep -q foo"]
+    )]
+    #[case::double_negated_pipeline(
+        "! ! jj status | head -n 5",
+        &["! ! jj status | head -n 5"]
+    )]
+    #[case::negated_timed_pipeline(
+        "! time jj status | head -n 5",
+        &["! time jj status | head -n 5"]
+    )]
+    #[case::timed_negated_pipeline(
+        "time ! jj status | head -n 5",
+        &["time ! jj status | head -n 5"]
+    )]
+    #[case::negated_preceding_line_not_swallowed(
+        "!\njj status | head -n 5",
+        &["jj status | head -n 5"]
+    )]
+    #[case::array_assignment_first_and_last_stage(
+        "ARR=(1 2) env | ARR=(3 4) cat",
+        &["ARR=(1 2) env | ARR=(3 4) cat"]
+    )]
+    #[case::trailing_bare_array_assignment_stage(
+        "echo a | ARR=(1 2)",
+        &["echo a | ARR=(1 2)"]
+    )]
+    #[case::array_assignment_after_arithmetic_nested_pipeline(
+        "(( x=(1) )) && ARR=(a $(jj diff | head -n 5))",
+        &["jj diff | head -n 5"]
+    )]
+    #[case::process_substitution_redirect_pipeline(
+        "cat < <(echo hi) | head",
+        &["cat < <(echo hi) | head"]
+    )]
+    #[case::process_substitution_explicit_fd_pipeline(
+        "0< <(echo hi) | head",
+        &["0< <(echo hi) | head"]
+    )]
+    #[case::negated_process_substitution_redirect_pipeline(
+        "! < <(echo hi) | head",
+        &["! < <(echo hi) | head"]
+    )]
+    #[case::negated_process_substitution_arg_pipeline(
+        "! diff <(jj diff) file.txt | head",
+        &["! diff <(jj diff) file.txt | head"]
+    )]
+    #[case::process_substitution_arg_with_trailing_heredoc(
+        indoc::indoc! {"
+            echo a | diff - <(cat <<'EOF')
+            hi
+            EOF"},
+        &[indoc::indoc! {"
+            echo a | diff - <(cat <<'EOF')
+            hi
+            EOF"}]
+    )]
+    #[case::process_substitution_redirect_with_trailing_heredoc(
+        indoc::indoc! {"
+            echo a | cat < <(cat <<'EOF')
+            hi
+            EOF"},
+        &[indoc::indoc! {"
+            echo a | cat < <(cat <<'EOF')
+            hi
+            EOF"}]
+    )]
+    #[case::function_keyword_pipeline(
+        "function f { echo hi; } | head -n 1",
+        &["function f { echo hi; } | head -n 1"]
+    )]
+    #[case::function_keyword_multiline_pipeline(
+        "function f\n{ echo hi; } | head -n 1",
+        &["function f\n{ echo hi; } | head -n 1"]
+    )]
+    #[case::function_parens_multiline_pipeline(
+        "function f()\n{ echo hi; } | head -n 1",
+        &["function f()\n{ echo hi; } | head -n 1"]
+    )]
+    #[case::function_with_if_body_pipeline(
+        "jj status | f() if true; then echo hi; fi",
+        &["jj status | f() if true; then echo hi; fi"]
+    )]
+    #[case::if_last_stage_with_redirect_after_fi(
+        "echo a | if true; then echo b; fi > /tmp/out",
+        &["echo a | if true; then echo b; fi > /tmp/out"]
+    )]
+    #[case::if_body_with_fi_argument(
+        "jj status | if true; then echo fi; fi",
+        &["jj status | if true; then echo fi; fi"]
+    )]
+    #[case::if_body_bare_bang(
+        "echo a | if true; then !; fi",
+        &["echo a | if true; then !; fi"]
+    )]
+    #[case::if_body_double_bang(
+        "echo a | if true; then ! !; fi",
+        &["echo a | if true; then ! !; fi"]
+    )]
+    #[case::if_body_timed_bang(
+        "echo a | if true; then time !; fi",
+        &["echo a | if true; then time !; fi"]
+    )]
+    #[case::if_body_timed_posix_bang(
+        "echo a | if true; then time -p !; fi",
+        &["echo a | if true; then time -p !; fi"]
+    )]
+    #[case::if_cond_and_body_bare_bang(
+        "echo a | if !; then !; fi",
+        &["echo a | if !; then !; fi"]
+    )]
+    #[case::if_elif_bare_bang(
+        "echo a | if true; then echo b; elif !; then !; fi",
+        &["echo a | if true; then echo b; elif !; then !; fi"]
+    )]
+    #[case::if_else_bare_bang(
+        "echo a | if true; then echo b; else !; fi",
+        &["echo a | if true; then echo b; else !; fi"]
+    )]
+    #[case::if_and_or_bare_bang(
+        "echo a | if true; then echo b && !; fi",
+        &["echo a | if true; then echo b && !; fi"]
+    )]
+    #[case::if_empty_delimiter_heredoc_inline(
+        "echo a | if true; then cat <<''; fi\n\n",
+        &["echo a | if true; then cat <<''; fi"]
+    )]
+    #[case::if_zero_width_eof_heredoc(
+        "echo a | if true; then cat <<''; fi\n",
+        &["echo a | if true; then cat <<''; fi"]
+    )]
+    #[case::if_zero_width_eof_heredoc_and_or(
+        "echo a | if true; then cat <<'' && echo ok; fi\n",
+        &["echo a | if true; then cat <<'' && echo ok; fi"]
+    )]
+    #[case::if_empty_delimiter_heredoc_before_fi(
+        indoc::indoc! {"
+            echo a | if true; then
+            cat <<''
+
+            fi"},
+        &[indoc::indoc! {"
+            echo a | if true; then
+            cat <<''
+
+            fi"}]
+    )]
+    #[case::if_clause_heredoc_before_fi(
+        indoc::indoc! {"
+            jj status | if true; then
+            cat <<'EOF'
+            hi
+            EOF
+            fi"},
+        &[indoc::indoc! {"
+            jj status | if true; then
+            cat <<'EOF'
+            hi
+            EOF
+            fi"}]
+    )]
+    #[case::inner_if_heredoc_past_fi_does_not_swallow_outer_fi(
+        indoc::indoc! {"
+            if true; then
+                if true; then cat <<'EOF'; fi | head
+            hello
+            EOF
+            fi"},
+        &[indoc::indoc! {"
+            if true; then cat <<'EOF'; fi | head
+            hello
+            EOF"}]
+    )]
+    #[case::nested_if_last_stage(
+        "echo a | if true; then if true; then echo b; fi; fi",
+        &["echo a | if true; then if true; then echo b; fi; fi"]
+    )]
+    #[case::heredoc_if_followed_by_next_command(
+        indoc::indoc! {"
+            echo a | if true; then cat <<'EOF'; fi
+            hi
+            EOF
+            echo done"},
+        &[indoc::indoc! {"
+            echo a | if true; then cat <<'EOF'; fi
+            hi
+            EOF"}]
+    )]
+    #[case::heredoc_if_in_subshell_inside_outer_if(
+        indoc::indoc! {"
+            if true; then
+                (echo a | if true; then cat <<'EOF'; fi
+            hi
+            EOF
+            )
+            fi"},
+        &[indoc::indoc! {"
+            echo a | if true; then cat <<'EOF'; fi
+            hi
+            EOF"}]
+    )]
+    #[case::sibling_pipelines(
+        "jj status | head -n 1 && jj log -n 5 | tail -n 1",
+        &["jj status | head -n 1", "jj log -n 5 | tail -n 1"]
+    )]
+    fn test_outermost_pipeline_spans_cover_compound_and_heredoc_constructs(
+        #[case] script: &str,
+        #[case] expected: &[&str],
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let actual: Vec<&str> = parsed
+            .pipelines()
+            .filter(|pipeline| !pipeline.enclosing_scopes().contains(&ShellScope::Pipeline))
+            .map(|pipeline| &script[pipeline.span().start..pipeline.span().end])
+            .collect();
+        assert!(!parsed.has_syntax_error(), "syntax error in: {script}");
+        assert_eq!(actual, expected, "script: {script}");
+    }
+
+    #[rstest::rstest]
+    #[case::nested_subshell_pipeline(
+        "(jj status | grep M) | head -n 5",
+        &[
+            ("(jj status | grep M) | head -n 5", &[][..]),
+            ("jj status | grep M", &[ShellScope::Pipeline, ShellScope::Subshell][..]),
+        ]
+    )]
+    #[case::nested_command_substitution_pipeline(
+        r#"echo "$(jj status | head -n 1)" | wc -l"#,
+        &[
+            (r#"echo "$(jj status | head -n 1)" | wc -l"#, &[][..]),
+            (
+                "jj status | head -n 1",
+                &[ShellScope::Pipeline, ShellScope::CommandSubstitution][..],
+            ),
+        ]
+    )]
+    fn test_pipelines_expose_nested_enclosing_scopes(
+        #[case] script: &str,
+        #[case] expected: &[(&str, &[ShellScope])],
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let actual: Vec<(&str, &[ShellScope])> = parsed
+            .pipelines()
+            .map(|pipeline| {
+                let span = pipeline.span();
+                (&script[span.start..span.end], pipeline.enclosing_scopes())
+            })
+            .collect();
+        assert!(!parsed.has_syntax_error(), "syntax error in: {script}");
+        assert_eq!(actual, expected, "script: {script}");
+    }
+
+    #[rstest::rstest]
+    #[case::timed_simple_pipeline("time cat a.txt | head -n 5")]
+    #[case::negated_simple_pipeline("! cat a.txt | head -n 5")]
+    fn test_simple_pipeline_span_matches_shell_pipeline_span_with_prefixes(#[case] script: &str) {
+        let parsed = ParsedCommand::new(script);
+        let shell_pipeline = parsed.pipelines().next().expect("expected pipeline");
+        let unit_spans: Vec<SourceSpan> = parsed
+            .execution_units()
+            .into_iter()
+            .filter_map(|unit| match unit {
+                ExecutionUnit::SimplePipeline(pipeline) => Some(pipeline.span()),
+                ExecutionUnit::Standalone(_) => None,
+            })
+            .collect();
+        assert!(!parsed.has_syntax_error(), "syntax error in: {script}");
+        assert_eq!(unit_spans, vec![shell_pipeline.span()]);
+    }
+
+    #[test]
+    fn test_pipelines_empty_on_syntax_error() {
+        let parsed = ParsedCommand::new("jj status |");
+        assert!(parsed.has_syntax_error());
+        assert_eq!(parsed.pipelines().count(), 0);
+    }
+
+    #[test]
+    fn test_process_substitution_argument_span_includes_prefix() {
+        let script = "diff <(jj diff) file.txt";
+        let parsed = ParsedCommand::new(script);
+        let arg_span = parsed.commands()[0].arguments[0].span;
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(&script[arg_span.start..arg_span.end], "<(jj diff)");
+    }
+
+    #[rstest::rstest]
+    #[case::plain_redirect("cat < <(echo hi)", "< <(echo hi)", "<(echo hi)")]
+    #[case::explicit_fd_redirect("cat 0< <(echo hi)", "0< <(echo hi)", "<(echo hi)")]
+    fn test_process_substitution_redirect_spans_include_outer_redirect_and_fd(
+        #[case] script: &str,
+        #[case] expected_redirect: &str,
+        #[case] expected_target: &str,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let redirect = &parsed.commands()[0].redirects[0];
+        let RedirectTarget::ProcessSubstitution { span: target_span } = redirect.target else {
+            panic!("expected process substitution redirect");
+        };
+        let actual = (
+            &script[redirect.span.start..redirect.span.end],
+            &script[target_span.start..target_span.end],
+        );
+        assert!(!parsed.has_syntax_error());
+        assert_eq!(actual, (expected_redirect, expected_target));
+    }
+
+    #[rstest::rstest]
+    #[case::after_arithmetic_construct(
+        "(( x=(1) )) && ARR=(a $(jj diff | head -n 5)) env",
+        "ARR=(a $(jj diff | head -n 5))",
+        "(a $(jj diff | head -n 5))",
+        &["jj diff | head -n 5"]
+    )]
+    #[case::multiline_array_elements(
+        indoc::indoc! {r"
+            ARR=(
+              a
+              $(jj diff | head -n 5)
+            ) env"},
+        indoc::indoc! {r"
+            ARR=(
+              a
+              $(jj diff | head -n 5)
+            )"},
+        indoc::indoc! {r"
+            (
+              a
+              $(jj diff | head -n 5)
+            )"},
+        &["jj diff | head -n 5"]
+    )]
+    fn test_array_assignment_spans(
+        #[case] script: &str,
+        #[case] expected_full: &str,
+        #[case] expected_value: &str,
+        #[case] expected_pipelines: &[&str],
+    ) {
+        #[derive(Debug, PartialEq, Eq)]
+        struct ArraySpanSummary<'a> {
+            has_syntax_error: bool,
+            full: &'a str,
+            value: &'a str,
+            pipelines: Vec<&'a str>,
+        }
+
+        let parsed = ParsedCommand::new(script);
+        let env_command = parsed
+            .commands()
+            .iter()
+            .find(|cmd| cmd.program_name() == "env")
+            .expect("expected env command");
+        let assignment = &env_command.env_assignments[0];
+        let observed = ArraySpanSummary {
+            has_syntax_error: parsed.has_syntax_error(),
+            full: &script[assignment.span.start..assignment.span.end],
+            value: &script[assignment.value.span.start..assignment.value.span.end],
+            pipelines: parsed
+                .pipelines()
+                .map(|pipeline| {
+                    let span = pipeline.span();
+                    &script[span.start..span.end]
+                })
+                .collect(),
+        };
+        let expected = ArraySpanSummary {
+            has_syntax_error: false,
+            full: expected_full,
+            value: expected_value,
+            pipelines: expected_pipelines.to_vec(),
+        };
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn test_scalar_append_assignment_value_span() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct ScalarAppendSummary<'a> {
+            has_syntax_error: bool,
+            full: &'a str,
+            value: &'a str,
+            pipelines: Vec<&'a str>,
+        }
+
+        let script = "FOO+=$(jj diff | head -n 5) env";
+        let parsed = ParsedCommand::new(script);
+        let env_command = parsed
+            .commands()
+            .iter()
+            .find(|cmd| cmd.program_name() == "env")
+            .expect("expected env command");
+        let assignment = &env_command.env_assignments[0];
+        let observed = ScalarAppendSummary {
+            has_syntax_error: parsed.has_syntax_error(),
+            full: &script[assignment.span.start..assignment.span.end],
+            value: &script[assignment.value.span.start..assignment.value.span.end],
+            pipelines: parsed
+                .pipelines()
+                .map(|pipeline| {
+                    let span = pipeline.span();
+                    &script[span.start..span.end]
+                })
+                .collect(),
+        };
+        let expected = ScalarAppendSummary {
+            has_syntax_error: false,
+            full: "FOO+=$(jj diff | head -n 5)",
+            value: "$(jj diff | head -n 5)",
+            pipelines: vec!["jj diff | head -n 5"],
+        };
+        assert_eq!(observed, expected);
     }
 }

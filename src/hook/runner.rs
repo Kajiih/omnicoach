@@ -9,7 +9,7 @@ use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, ToolCallPayload};
 use super::virtual_edit::{VirtualFile, apply_virtual_edit};
 use super::warning_queue::QueuedWarning;
 use crate::code_lint::runner::{lint_virtual_file, lint_virtual_file_for_rules};
-use crate::command_lint::contract::CommandContext;
+use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Language, RuleName};
@@ -39,10 +39,15 @@ fn evaluate_pre_tool_use_with_runner(
     run_lint: impl FnOnce(&str, &Config, &CommandContext) -> Vec<Diagnostic>,
 ) -> ToolCallOutcome {
     match &event.payload {
-        ToolCallPayload::RunCommand { command_line, cwd } => ToolCallOutcome {
+        ToolCallPayload::RunCommand {
+            command_line,
+            cwd,
+            sandbox_mode,
+        } => ToolCallOutcome {
             decision: check_command(
                 command_line,
                 cwd.as_deref(),
+                *sandbox_mode,
                 &event.workspace_paths,
                 run_lint,
             ),
@@ -62,6 +67,7 @@ fn evaluate_pre_tool_use_with_runner(
 fn check_command(
     command_line: &str,
     cwd: Option<&Path>,
+    sandbox_mode: SandboxMode,
     workspace_paths: &[PathBuf],
     run_lint: impl FnOnce(&str, &Config, &CommandContext) -> Vec<Diagnostic>,
 ) -> PreToolDecision {
@@ -72,7 +78,7 @@ fn check_command(
         return PreToolDecision::NoObjection;
     };
 
-    let context = CommandContext::new(working_directory);
+    let context = CommandContext::new(working_directory).with_sandbox_mode(sandbox_mode);
     let diagnostics = run_lint(command_line, &config, &context);
     if diagnostics.is_empty() {
         PreToolDecision::NoObjection
@@ -369,6 +375,7 @@ mod tests {
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj status".to_owned(),
                 cwd: None,
+                sandbox_mode: SandboxMode::Sandboxed,
             },
         };
         let outcome = evaluate_pre_tool_use_with(
@@ -382,6 +389,39 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_pre_tool_use_forwards_sandbox_mode_to_command_lint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let make_event = |sandbox_mode| PreToolUseEvent {
+            workspace_paths: vec![temp_dir.path().to_path_buf()],
+            agent_owned_dir: None,
+            payload: ToolCallPayload::RunCommand {
+                command_line: "jj status | head -n 5".to_owned(),
+                cwd: None,
+                sandbox_mode,
+            },
+        };
+        let fake_vcs = FakeVcsClient {
+            description: String::new(),
+            conflict: false,
+        };
+        let sandboxed_outcome =
+            evaluate_pre_tool_use_with(&make_event(SandboxMode::Sandboxed), &fake_vcs);
+        let bypassed_outcome =
+            evaluate_pre_tool_use_with(&make_event(SandboxMode::Bypassed), &fake_vcs);
+
+        assert_eq!(sandboxed_outcome.decision, PreToolDecision::NoObjection);
+        assert!(
+            matches!(
+                bypassed_outcome.decision,
+                PreToolDecision::Deny { ref reason }
+                    if reason.contains("[unsandboxed-shell-pipeline]")
+            ),
+            "{:?}",
+            bypassed_outcome.decision
+        );
+    }
+
+    #[test]
     fn evaluate_pre_tool_use_denies_jj_edit_on_described_commit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let event = PreToolUseEvent {
@@ -390,6 +430,7 @@ mod tests {
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj edit main".to_owned(),
                 cwd: None,
+                sandbox_mode: SandboxMode::Sandboxed,
             },
         };
         let outcome = evaluate_pre_tool_use_with(
@@ -419,6 +460,7 @@ mod tests {
                 command_line: "(cd ../ws3 && jj edit a) && jj edit -R ../ws1 b && jj edit c"
                     .to_owned(),
                 cwd: Some(ws2.clone()),
+                sandbox_mode: SandboxMode::Sandboxed,
             },
         };
         let recorder = RecordingVcsClient {
@@ -468,6 +510,7 @@ mod tests {
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj edit main".to_owned(),
                 cwd: None,
+                sandbox_mode: SandboxMode::Sandboxed,
             },
         };
         let outcome = evaluate_pre_tool_use_with(

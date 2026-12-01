@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, TextReplacement, ToolCallPayload};
 use super::runner::evaluate_pre_tool_use;
 use super::warning_queue::{QueuedWarning, WarningQueue};
+use crate::command_lint::contract::SandboxMode;
 use crate::rule_catalog::code_report_footer_for_rules;
 
 /// Subdirectory of the conversation's artifact directory that Antigravity reserves for scratch
@@ -204,9 +205,15 @@ fn parse_run_command_args(
         (Some(explicit), None) => Some(explicit),
         (None, base) => base,
     };
+    let sandbox_mode = if parsed.bypass_sandbox.unwrap_or(false) {
+        SandboxMode::Bypassed
+    } else {
+        SandboxMode::Sandboxed
+    };
     ToolCallPayload::RunCommand {
         command_line: parsed.command_line,
         cwd: resolved_cwd,
+        sandbox_mode,
     }
 }
 
@@ -374,6 +381,8 @@ struct RunCommandArgs {
     command_line: String,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    bypass_sandbox: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,6 +498,7 @@ mod tests {
                     payload: ToolCallPayload::RunCommand {
                         command_line: "jj status".to_owned(),
                         cwd: Some(PathBuf::from("/home/user/repo")),
+                        sandbox_mode: SandboxMode::Sandboxed,
                     },
                 },
                 warning_queue: Some(WarningQueue::in_dir(Path::new("/tmp/brain/scratch"))),
@@ -525,7 +535,54 @@ mod tests {
             ToolCallPayload::RunCommand {
                 command_line: "jj status".to_owned(),
                 cwd: expected_cwd.map(PathBuf::from),
+                sandbox_mode: SandboxMode::Sandboxed,
             }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::explicit_true(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"jj status","BypassSandbox":true}}}"#,
+        SandboxMode::Bypassed
+    )]
+    #[case::explicit_false(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"jj status","BypassSandbox":false}}}"#,
+        SandboxMode::Sandboxed
+    )]
+    #[case::explicit_null(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"jj status","BypassSandbox":null}}}"#,
+        SandboxMode::Sandboxed
+    )]
+    #[case::omitted(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"jj status"}}}"#,
+        SandboxMode::Sandboxed
+    )]
+    fn parse_pre_tool_use_run_command_bypass_sandbox(
+        #[case] json_text: &str,
+        #[case] expected_mode: SandboxMode,
+    ) {
+        assert_eq!(
+            parse_pre_tool_use(json_text)
+                .expect("parse succeeds")
+                .tool_call
+                .payload,
+            ToolCallPayload::RunCommand {
+                command_line: "jj status".to_owned(),
+                cwd: None,
+                sandbox_mode: expected_mode,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_pre_tool_use_run_command_wrong_bypass_sandbox_type_fails_open() {
+        let json_text = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"jj status","BypassSandbox":"true"}}}"#;
+        assert_eq!(
+            parse_pre_tool_use(json_text)
+                .expect("parse succeeds")
+                .tool_call
+                .payload,
+            ToolCallPayload::Other
         );
     }
 

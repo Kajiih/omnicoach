@@ -13,15 +13,30 @@ use crate::rule_declaration::{CommandExample, Declaration};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandContext {
     working_dir: PathBuf,
+    sandbox_mode: SandboxMode,
 }
 
 impl CommandContext {
-    /// Creates a command execution context rooted at `working_dir`.
+    /// Creates a command execution context rooted at `working_dir` with sandboxing enabled.
     #[must_use]
     pub fn new(working_dir: impl Into<PathBuf>) -> Self {
         Self {
             working_dir: working_dir.into(),
+            sandbox_mode: SandboxMode::Sandboxed,
         }
+    }
+
+    /// Returns this context updated with `sandbox_mode`.
+    #[must_use]
+    pub const fn with_sandbox_mode(mut self, sandbox_mode: SandboxMode) -> Self {
+        self.sandbox_mode = sandbox_mode;
+        self
+    }
+
+    /// Returns whether the command executes inside or outside the terminal sandbox.
+    #[must_use]
+    pub(crate) const fn sandbox_mode(&self) -> SandboxMode {
+        self.sandbox_mode
     }
 
     /// Returns the base working directory in which the command line executes.
@@ -29,6 +44,17 @@ impl CommandContext {
     fn working_dir(&self) -> &Path {
         &self.working_dir
     }
+}
+
+/// Whether an intercepted shell command executes inside or outside the terminal sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Standard sandboxed execution (default).
+    #[default]
+    Sandboxed,
+    /// Execution explicitly bypassing the terminal sandbox (for example `BypassSandbox: true`
+    /// or `--bypass-sandbox`).
+    Bypassed,
 }
 
 /// External execution environment available to command lint rules beyond the parsed shell AST.
@@ -45,6 +71,12 @@ impl<'a> CommandEnv<'a> {
             jj_session: CachedJjSession::new(jj_client),
             context,
         }
+    }
+
+    /// Returns whether the command executes inside or outside the terminal sandbox.
+    #[must_use]
+    pub(super) const fn sandbox_mode(&self) -> SandboxMode {
+        self.context.sandbox_mode()
     }
 
     /// Evaluates `revset` against the effective repository directory for `command` (accounting for

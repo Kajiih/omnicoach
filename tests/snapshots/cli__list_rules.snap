@@ -89,6 +89,7 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `unmapped-architecture-module` (python, rust): Flags production modules and non-routing items that do not belong to any declared architecture component.
 - `unmatched-logger-placeholder` (python): Flags logger calls that pass positional arguments to a message with an unmatched named placeholder.
 - `unowned-external-dependency` (python, rust): Flags imports of third-party packages or crates outside their declared owner components.
+- `unsandboxed-shell-pipeline` (command): Flags shell pipelines executed outside the terminal sandbox.
 - `unslotted-dataclass` (python): Requires Python dataclasses to declare `slots=True`.
 - `unstructured-task` (python): Flags asyncio tasks spawned outside a task group.
 - `unused-suppression` (python, rust): Flags suppression directives that suppress no finding.

@@ -29,10 +29,6 @@ impl CharToByteMap {
         }
     }
 
-    pub(super) fn map_span(&self, brush_span: &BrushSpan) -> SourceSpan {
-        self.shift_local_span(self.map_local_span(brush_span))
-    }
-
     pub(super) fn map_trimmed_span(&self, source: &str, brush_span: &BrushSpan) -> SourceSpan {
         let local = trim_leading_blanks(source, self.map_local_span(brush_span));
         self.shift_local_span(local)

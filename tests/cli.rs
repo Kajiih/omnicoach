@@ -1207,6 +1207,62 @@ fn test_command_lint_divergent_push_on_real_jj_repo() {
     );
 }
 
+#[rstest::rstest]
+#[case::sandboxed_pipeline_passes(
+    &["command", "--cmd", "jj status | head -n 5"],
+    "--- exit code ---\n0\n",
+    false
+)]
+#[case::bypass_sandbox_pipeline_fails(
+    &["command", "--bypass-sandbox", "--cmd", "jj status | head -n 5"],
+    "--- exit code ---\n1\n",
+    true
+)]
+fn test_command_lint_bypass_sandbox_flag(
+    #[case] args: &[&str],
+    #[case] expected_exit: &str,
+    #[case] expect_rule: bool,
+) {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let output = run_cli(args, Some(temp_dir.path()));
+    assert!(output.contains(expected_exit), "{output}");
+    assert_eq!(
+        output.contains("[unsandboxed-shell-pipeline]"),
+        expect_rule,
+        "{output}"
+    );
+}
+
+#[test]
+fn test_hook_antigravity_bypass_sandbox_payload() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let sandboxed_stdout = run_pre_tool_use_hook(
+        temp_dir.path(),
+        None,
+        "run_command",
+        &serde_json::json!({ "CommandLine": "jj status | head -n 5" }),
+    );
+    let bypass_stdout = run_pre_tool_use_hook(
+        temp_dir.path(),
+        None,
+        "run_command",
+        &serde_json::json!({
+            "CommandLine": "jj status | head -n 5",
+            "BypassSandbox": true
+        }),
+    );
+
+    assert_eq!(sandboxed_stdout.trim(), "");
+    assert!(
+        bypass_stdout.contains(r#"{"decision":"deny","reason":"#),
+        "{bypass_stdout}"
+    );
+    assert!(
+        bypass_stdout.contains("[unsandboxed-shell-pipeline]"),
+        "{bypass_stdout}"
+    );
+}
+
 fn run_with_closed_stdout_pipe(args: &[&str]) -> (Option<i32>, String) {
     use std::process::Stdio;
 

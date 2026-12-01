@@ -429,22 +429,22 @@ pub enum RedirectTarget {
     },
 }
 
-/// Structural shell scope enclosing an [`InterceptedCommand`].
+/// Structural shell scope enclosing an [`InterceptedCommand`] or multi-stage shell pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellScope {
-    /// Command is part of a multi-stage pipeline (`a | b` or `a |& b`).
+    /// Enclosing multi-stage pipeline (`a | b` or `a |& b`).
     Pipeline,
-    /// Command is part of a sequential or conditional list (`a && b`, `a || b`, `a ; b`).
+    /// Sequential or conditional list (`a && b`, `a || b`, `a ; b`).
     ChainedList,
-    /// Command is executed asynchronously in the background (`cmd &`).
+    /// Asynchronous background list (`cmd &`).
     Background,
-    /// Command is inside a `( ... )` subshell.
+    /// Subshell (`( ... )`).
     Subshell,
-    /// Command is inside a compound block (`{ ...; }`, `if`, `for`, `while`, `until`, `case`, or function body).
+    /// Compound block (`{ ...; }`, `if`, `for`, `while`, `until`, `case`, or function body).
     CompoundBlock,
-    /// Command is inside a `$(...)` or `` `...` `` command substitution.
+    /// Command substitution (`$(...)` or `` `...` ``).
     CommandSubstitution,
-    /// Command is inside a `<(...)` or `>(...)` process substitution.
+    /// Process substitution (`<(...)` or `>(...)`).
     ProcessSubstitution,
 }
 
@@ -457,28 +457,77 @@ pub(super) struct PipelineMembership {
 
 /// Ordered stages of a multi-stage shell pipeline (`a | b | c`).
 ///
-/// Each slot holds `Some(command_index)` when that stage is a [`InterceptedCommand`] simple
-/// command, or `None` for compound commands, functions, and redirect-only simple commands.
+/// Each slot holds `Some(command_index)` when that stage is an [`InterceptedCommand`] simple
+/// command, or `None` for compound commands, functions, extended tests, and redirect-only simple
+/// commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommandPipeline {
+    /// Full UTF-8 byte span enclosing every stage and any leading `time` / `!` prefixes.
+    pub(super) span: SourceSpan,
+    /// Enclosing shell scopes wrapping this pipeline in outermost-to-innermost order.
+    pub(super) enclosing_scopes: Vec<ShellScope>,
+    /// Lowered simple-command indices in pipeline order, or `None` for non-simple stages.
     pub(super) stages: Vec<Option<usize>>,
+}
+
+/// A multi-stage shell pipeline (`a | b` or `a |& b`) extracted from a shell command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::command_lint) struct ShellPipeline<'a> {
+    pipeline: &'a CommandPipeline,
+    commands: &'a [InterceptedCommand],
+}
+
+impl<'a> ShellPipeline<'a> {
+    pub(super) const fn new(
+        pipeline: &'a CommandPipeline,
+        commands: &'a [InterceptedCommand],
+    ) -> Self {
+        Self { pipeline, commands }
+    }
+
+    /// Full UTF-8 byte span enclosing every stage and any leading `time` / `!` prefixes.
+    #[must_use]
+    pub(in crate::command_lint) const fn span(&self) -> SourceSpan {
+        self.pipeline.span
+    }
+
+    /// Structural shell scopes enclosing this pipeline in outermost-to-innermost order.
+    #[must_use]
+    pub(in crate::command_lint) fn enclosing_scopes(&self) -> &'a [ShellScope] {
+        &self.pipeline.enclosing_scopes
+    }
+
+    pub(super) fn as_simple(&self) -> Option<SimplePipeline<'a>> {
+        let stages: Option<Vec<&InterceptedCommand>> = self
+            .pipeline
+            .stages
+            .iter()
+            .map(|stage| stage.and_then(|index| self.commands.get(index)))
+            .collect();
+        SimplePipeline::from_stages(self.pipeline.span, stages?)
+    }
 }
 
 /// A multi-stage shell pipeline whose stages are all simple commands (at least two stages).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::command_lint) struct SimplePipeline<'a> {
+    span: SourceSpan,
     first: &'a InterceptedCommand,
     middle: Vec<&'a InterceptedCommand>,
     last: &'a InterceptedCommand,
 }
 
 impl<'a> SimplePipeline<'a> {
-    pub(super) fn from_stages(stages: Vec<&'a InterceptedCommand>) -> Option<Self> {
+    pub(super) fn from_stages(
+        span: SourceSpan,
+        stages: Vec<&'a InterceptedCommand>,
+    ) -> Option<Self> {
         let mut iter = stages.into_iter();
         let first = iter.next()?;
         let last = iter.next_back()?;
         let middle = iter.collect();
         Some(Self {
+            span,
             first,
             middle,
             last,
@@ -507,11 +556,10 @@ impl<'a> SimplePipeline<'a> {
         self.last.is_stdout_diverted()
     }
 
-    /// Smallest UTF-8 byte span enclosing every stage in the pipeline.
+    /// Full UTF-8 byte span enclosing every stage and any leading `time` / `!` prefixes.
     #[must_use]
-    pub(in crate::command_lint) fn span(&self) -> SourceSpan {
-        self.rest()
-            .fold(self.first.span, |hull, stage| hull.hull(stage.span))
+    pub(in crate::command_lint) const fn span(&self) -> SourceSpan {
+        self.span
     }
 }
 

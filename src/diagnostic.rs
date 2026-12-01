@@ -350,7 +350,7 @@ impl SourceSpan {
 
     /// Smallest span enclosing both `self` and `other`.
     #[must_use]
-    pub(crate) fn hull(self, other: Self) -> Self {
+    pub fn hull(self, other: Self) -> Self {
         Self::new(self.start.min(other.start), self.end.max(other.end))
     }
 }

@@ -14,7 +14,7 @@ use crate::code_lint::graph::{
     SliceQueryOptions, generate_graph, run_find_query, run_slice_query,
 };
 use crate::code_lint::runner::{LintOptions, run_code_lint};
-use crate::command_lint::contract::CommandContext;
+use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, OutputFormat, print_diagnostics};
@@ -154,6 +154,10 @@ struct CommandArgs {
     /// Shell command string to validate
     #[arg(long, required_unless_present_any = ["list_rules", "list_tags", "explain"])]
     cmd: Option<String>,
+
+    /// Validate command under sandbox-bypass rules
+    #[arg(long)]
+    bypass_sandbox: bool,
 }
 
 #[derive(Args, Debug)]
@@ -267,7 +271,12 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
                     "missing required `--cmd` argument for `command`"
                 ));
             };
-            run_command_check(&command, &config, cli.format)
+            let sandbox_mode = if args.bypass_sandbox {
+                SandboxMode::Bypassed
+            } else {
+                SandboxMode::Sandboxed
+            };
+            run_command_check(&command, sandbox_mode, &config, cli.format)
         }
         DomainCommand::Graph(args) => {
             let config = load(
@@ -370,9 +379,14 @@ fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> any
     Ok(EXIT_SUCCESS)
 }
 
-fn run_command_check(command: &str, config: &Config, format: OutputFormat) -> anyhow::Result<u8> {
+fn run_command_check(
+    command: &str,
+    sandbox_mode: SandboxMode,
+    config: &Config,
+    format: OutputFormat,
+) -> anyhow::Result<u8> {
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let context = CommandContext::new(working_dir);
+    let context = CommandContext::new(working_dir).with_sandbox_mode(sandbox_mode);
     let diagnostics = run_command_lint(command, config, &context);
     render_command_diagnostics(&diagnostics, format)
 }
@@ -512,6 +526,8 @@ mod tests {
     #[case::explain_unknown(&["omnicoach", "--explain", "no-such-rule"], EXIT_ERROR)]
     #[case::explain_multiple_with_unknown(&["omnicoach", "--explain", "single-letter-name", "no-such-rule"], EXIT_ERROR)]
     #[case::command_clean(&["omnicoach", "--select", "command", "command", "--cmd", "cargo test"], EXIT_SUCCESS)]
+    #[case::command_pipeline_sandboxed(&["omnicoach", "--select", "unsandboxed-shell-pipeline", "command", "--cmd", "jj status | head -n 5"], EXIT_SUCCESS)]
+    #[case::command_pipeline_bypass_sandbox(&["omnicoach", "--select", "unsandboxed-shell-pipeline", "command", "--bypass-sandbox", "--cmd", "jj status | head -n 5"], EXIT_VIOLATIONS)]
     #[case::command_missing_cmd(&["omnicoach", "command"], EXIT_ERROR)]
     #[case::unknown_flag(&["omnicoach", "--unknown-flag"], EXIT_ERROR)]
     #[case::invalid_selector(&["omnicoach", "--select", "not-a-valid-selector", "command", "--cmd", "cargo test"], EXIT_ERROR)]

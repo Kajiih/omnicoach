@@ -1,7 +1,6 @@
 //! Shell tokenization and AST lowering backed by `brush-parser`, compiled on every target except
 //! browser `wasm32-unknown-unknown`.
 
-use std::cell::Cell;
 use std::path::Path;
 
 use brush_parser::ast::{
@@ -9,17 +8,19 @@ use brush_parser::ast::{
     CommandPrefixOrSuffixItem, CompoundCommand, CompoundList, CompoundListItem, ForClauseCommand,
     FunctionBody, FunctionDefinition, IfClauseCommand, IoFileRedirectKind, IoFileRedirectTarget,
     IoHereDocument, IoRedirect, Pipeline, Program, RedirectList, SeparatorOperator, SimpleCommand,
-    SourceLocation as _, SubshellCommand, WhileOrUntilClauseCommand, Word,
+    SubshellCommand, WhileOrUntilClauseCommand, Word,
 };
 use brush_parser::word::{BraceExpressionOrText, WordPiece, WordPieceWithSource};
-use brush_parser::{ParserOptions, Token, TokenizerOptions};
+use brush_parser::{ParserOptions, TokenizerOptions};
 
 use super::super::model::{
     CommandArg, CommandPipeline, CommandRedirect, EnvAssignment, InterceptedCommand,
     PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellScope, WorkingDirState,
 };
 use super::super::wrappers::{CdEffect, classify_cd_effect};
-use super::span_projection::{CharToByteMap, trim_trailing_newline};
+use super::ast_spans::{
+    ArrayAssignmentSpans, ArrayElementWord, AstSpanIndex, HeredocSpans, ScalarAssignmentSpans,
+};
 use crate::diagnostic::SourceSpan;
 
 /// Result of tokenizing and lowering a shell script.
@@ -199,38 +200,51 @@ impl ScriptWalker<'_> {
         stdout_diverted: bool,
         out: &mut LoweredSink,
     ) {
-        let is_pipeline = pipeline.seq.len() > 1;
-        let pushed = is_pipeline && push_unique_scope(scopes, ShellScope::Pipeline);
-        if is_pipeline {
-            let pipeline_index = out.pipelines.len();
-            out.pipelines.push(CommandPipeline { stages: Vec::new() });
+        if pipeline.seq.len() > 1 {
+            let enclosing_scopes = scopes.clone();
+            let pipeline_index = self.context.spans.pipeline_span(pipeline).map(|span| {
+                let index = out.pipelines.len();
+                out.pipelines.push(CommandPipeline {
+                    span,
+                    enclosing_scopes,
+                    stages: Vec::new(),
+                });
+                index
+            });
+            let pushed = push_unique_scope(scopes, ShellScope::Pipeline);
             let mut stages = Vec::with_capacity(pipeline.seq.len());
             let last_index = pipeline.seq.len() - 1;
             for (stage_index, cmd) in pipeline.seq.iter().enumerate() {
                 let stage_stdout_diverted = stdout_diverted || stage_index < last_index;
                 let mut stage_cwd = cwd.clone();
                 let stage_cmd_index = if let Command::Simple(simple) = cmd {
-                    let cmd_index = self.walk_simple_command(
+                    let command_index = self.walk_simple_command(
                         simple,
                         scopes,
                         &mut stage_cwd,
                         stage_stdout_diverted,
                         out,
                     );
-                    if let Some(index) = cmd_index {
-                        out.commands[index].pipeline_membership = Some(PipelineMembership {
-                            pipeline_index,
+                    if let (Some(command_idx), Some(pipeline_idx)) = (command_index, pipeline_index)
+                    {
+                        out.commands[command_idx].pipeline_membership = Some(PipelineMembership {
+                            pipeline_index: pipeline_idx,
                             stage_index,
                         });
                     }
-                    cmd_index
+                    command_index
                 } else {
                     self.walk_command(cmd, scopes, &mut stage_cwd, stage_stdout_diverted, out);
                     None
                 };
                 stages.push(stage_cmd_index);
             }
-            out.pipelines[pipeline_index].stages = stages;
+            if let Some(pipeline_idx) = pipeline_index {
+                out.pipelines[pipeline_idx].stages = stages;
+            }
+            if pushed {
+                scopes.pop();
+            }
         } else if let Some(cmd) = pipeline.seq.first() {
             if pipeline.bang {
                 let mut negated_cwd = cwd.clone();
@@ -238,9 +252,6 @@ impl ScriptWalker<'_> {
             } else {
                 self.walk_command(cmd, scopes, cwd, stdout_diverted, out);
             }
-        }
-        if pushed {
-            scopes.pop();
         }
     }
 
@@ -463,7 +474,7 @@ impl ScriptWalker<'_> {
     }
 
     /// Checks whether any redirect in `redirects` modifies `STDOUT_FD` without lowering nested
-    /// substitutions, preserving source-order cursor traversal for compound commands.
+    /// substitutions before `walk_redirect_list` runs.
     fn redirect_list_modifies_stdout(&self, redirects: Option<&RedirectList>) -> bool {
         let Some(RedirectList(list)) = redirects else {
             return false;
@@ -536,16 +547,12 @@ impl ScriptWalker<'_> {
 
         let command_index = program.map(|program| {
             let cd_effect = classify_cd_effect(&program, &arguments);
-            let mut span = program.span;
-            for env in &env_assignments {
-                span = span.hull(env.span);
-            }
-            for arg in &arguments {
-                span = span.hull(arg.span);
-            }
-            for redirect in &redirects {
-                span = span.hull(redirect.span);
-            }
+            let span = env_assignments
+                .iter()
+                .map(|env| env.span)
+                .chain(arguments.iter().map(|arg| arg.span))
+                .chain(redirects.iter().map(|redirect| redirect.span))
+                .fold(program.span, SourceSpan::hull);
             let index = out.commands.len();
             out.commands.push(InterceptedCommand {
                 span,
@@ -622,7 +629,7 @@ impl ScriptWalker<'_> {
                 }
             }
             CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
-                let span = self.context.char_offsets.map_span(&subshell.loc);
+                let span = self.context.spans.process_substitution_span(subshell);
                 arguments.push(CommandArg {
                     text: String::new(),
                     span,
@@ -649,24 +656,32 @@ impl ScriptWalker<'_> {
             AssignmentName::VariableName(var) => var.clone(),
             AssignmentName::ArrayElementName(var, subscript) => format!("{var}[{subscript}]"),
         };
-        let mut full_span = self.word_span(full_word);
-        let after_name = full_word
-            .value
-            .get(name.len()..)
-            .unwrap_or(&full_word.value);
-        let value_offset = after_name
-            .find('=')
-            .map_or(0, |index| name.len() + index + 1);
-        let value_span = SourceSpan::new(full_span.start + value_offset, full_span.end);
-        let value = match &assignment.value {
+        let (full_span, value) = match &assignment.value {
             AssignmentValue::Scalar(val_word) => {
-                let scalar_span = val_word
-                    .location()
-                    .map_or(value_span, |loc| self.context.char_offsets.map_span(&loc));
-                self.parse_word_at_span(&val_word.value, scalar_span, Some(sink))
+                let ScalarAssignmentSpans {
+                    full_span,
+                    value_span,
+                } = self.context.spans.scalar_assignment_spans(&name, full_word);
+                let value = self.parse_word_at_span(&val_word.value, value_span, Some(sink));
+                (full_span, value)
             }
             AssignmentValue::Array(_) => {
-                self.parse_array_assignment(&mut full_span, value_span, sink)
+                let ArrayAssignmentSpans {
+                    full_span,
+                    value_span,
+                    element_words,
+                } = self.context.spans.array_assignment_spans(&name, full_word);
+                let mut has_expansion = false;
+                for ArrayElementWord { text, span } in element_words {
+                    has_expansion |= self.parse_word_at_span(text, span, Some(sink)).is_dynamic();
+                }
+                let value = CommandArg {
+                    text: String::new(),
+                    span: value_span,
+                    has_expansion,
+                    static_prefix_len: 0,
+                };
+                (full_span, value)
             }
         };
         EnvAssignment {
@@ -674,56 +689,6 @@ impl ScriptWalker<'_> {
             value,
             append: assignment.append,
             span: full_span,
-        }
-    }
-
-    fn parse_array_assignment(
-        &self,
-        full_span: &mut SourceSpan,
-        fallback_value_span: SourceSpan,
-        sink: &mut NestedSink<'_>,
-    ) -> CommandArg {
-        let mut has_expansion = false;
-        let mut value_span = fallback_value_span;
-        let search_start = self.context.array_token_cursor.get();
-        let head_offset = self.context.tokens[search_start..]
-            .windows(2)
-            .position(|pair| {
-                matches!(&pair[0], Token::Word(head, _) if head.ends_with('='))
-                    && matches!(&pair[1], Token::Operator(op, _) if op == "(")
-            });
-        if let Some(relative_head) = head_offset {
-            let head_index = search_start + relative_head;
-            full_span.start = self.context.token_spans[head_index].start;
-            value_span.start = self.context.token_spans[head_index + 1].start;
-            let mut depth = 1usize;
-            for index in (head_index + 2)..self.context.tokens.len() {
-                let token_span = self.context.token_spans[index];
-                match &self.context.tokens[index] {
-                    Token::Operator(op, _) if op == "(" => depth += 1,
-                    Token::Operator(op, _) if op == ")" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            full_span.end = token_span.end;
-                            value_span.end = token_span.end;
-                            self.context.array_token_cursor.set(index + 1);
-                            break;
-                        }
-                    }
-                    Token::Word(word_text, _) if depth == 1 => {
-                        has_expansion |= self
-                            .parse_word_at_span(word_text, token_span, Some(sink))
-                            .is_dynamic();
-                    }
-                    _ => {}
-                }
-            }
-        }
-        CommandArg {
-            text: String::new(),
-            span: value_span,
-            has_expansion,
-            static_prefix_len: 0,
         }
     }
 
@@ -739,7 +704,10 @@ impl ScriptWalker<'_> {
             }
             IoRedirect::OutputAndError(word, append) => {
                 let arg = self.parse_word_with_sink(word, sink);
-                let span = self.extend_redirect_span_left(arg.span, false);
+                let span = self
+                    .context
+                    .spans
+                    .extend_redirect_span_left(arg.span, false);
                 Some(CommandRedirect {
                     fd: None,
                     kind: if *append {
@@ -754,7 +722,10 @@ impl ScriptWalker<'_> {
             IoRedirect::HereString(raw_fd, word) => {
                 let fd = raw_fd.and_then(|value| u32::try_from(value).ok());
                 let arg = self.parse_word_with_sink(word, sink);
-                let span = self.extend_redirect_span_left(arg.span, raw_fd.is_some());
+                let span = self
+                    .context
+                    .spans
+                    .extend_redirect_span_left(arg.span, raw_fd.is_some());
                 Some(CommandRedirect {
                     fd,
                     kind: RedirectKind::HereString,
@@ -772,20 +743,13 @@ impl ScriptWalker<'_> {
                 },
             ) => {
                 let fd = raw_fd.and_then(|value| u32::try_from(value).ok());
-                let end_span = self.word_span(here_end);
-                let header_span = self.extend_redirect_span_left(end_span, raw_fd.is_some());
-                let doc_span = doc
-                    .location()
-                    .map(|loc| {
-                        let local = trim_trailing_newline(
-                            self.context.source,
-                            self.context.char_offsets.map_local_span(&loc),
-                        );
-                        self.context.char_offsets.shift_local_span(local)
-                    })
-                    .filter(|span| span.end > span.start);
-                let target_span = doc_span.map_or(end_span, |body_span| end_span.hull(body_span));
-                let span = doc_span.map_or(header_span, |body_span| header_span.hull(body_span));
+                let HeredocSpans {
+                    redirect_span,
+                    target_span,
+                } = self
+                    .context
+                    .spans
+                    .heredoc_spans(raw_fd.is_some(), here_end, doc);
                 let has_expansion = *requires_expansion
                     && heredoc_body_has_expansion(&doc.value, &self.context.parser_options);
                 Some(CommandRedirect {
@@ -797,7 +761,7 @@ impl ScriptWalker<'_> {
                         has_expansion,
                         span: target_span,
                     },
-                    span,
+                    span: redirect_span,
                 })
             }
         }
@@ -841,7 +805,7 @@ impl ScriptWalker<'_> {
                 (dup_target, span)
             }
             IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
-                let sub_span = self.context.char_offsets.map_span(&subshell.loc);
+                let proc_span = self.context.spans.process_substitution_span(subshell);
                 if let Some(sink) = sink {
                     let pushed = push_unique_scope(sink.scopes, ShellScope::ProcessSubstitution);
                     let mut proc_cwd = sink.cwd.clone();
@@ -857,8 +821,8 @@ impl ScriptWalker<'_> {
                     }
                 }
                 (
-                    RedirectTarget::ProcessSubstitution { span: sub_span },
-                    sub_span,
+                    RedirectTarget::ProcessSubstitution { span: proc_span },
+                    proc_span,
                 )
             }
             // Synthesized by brush_parser for `|&` pipelines; not a source-level redirect.
@@ -868,39 +832,11 @@ impl ScriptWalker<'_> {
             fd,
             kind: redirect_kind,
             target: resolved_target,
-            span: self.extend_redirect_span_left(target_span, has_explicit_fd),
+            span: self
+                .context
+                .spans
+                .extend_redirect_span_left(target_span, has_explicit_fd),
         })
-    }
-
-    /// Includes the preceding redirection operator token (and optional explicit file-descriptor
-    /// token, such as `2` in `2>&1`) in a redirection's span.
-    fn extend_redirect_span_left(
-        &self,
-        target_span: SourceSpan,
-        has_explicit_fd: bool,
-    ) -> SourceSpan {
-        // Binary search the pre-trimmed, start-sorted token spans rather than raw `token_spans`:
-        // tokens buffered after `<<EOF` on the header line are emitted out of order with leading
-        // blanks, and sorting after blank trimming keeps binary search aligned with `word_span`.
-        let target_token_position = self
-            .context
-            .sorted_token_spans
-            .partition_point(|span| span.start < target_span.start);
-        if target_token_position == 0 {
-            return target_span;
-        }
-        let op_span = self.context.sorted_token_spans[target_token_position - 1];
-        let start = if has_explicit_fd && target_token_position >= 2 {
-            let fd_span = self.context.sorted_token_spans[target_token_position - 2];
-            if fd_span.end == op_span.start {
-                fd_span.start
-            } else {
-                op_span.start
-            }
-        } else {
-            op_span.start
-        };
-        SourceSpan::new(start.min(target_span.start), target_span.end)
     }
 
     fn parse_word(&self, word: &Word, sink: &mut NestedSink<'_>) -> CommandArg {
@@ -908,7 +844,7 @@ impl ScriptWalker<'_> {
     }
 
     fn parse_word_with_sink(&self, word: &Word, sink: Option<&mut NestedSink<'_>>) -> CommandArg {
-        self.parse_word_at_span(&word.value, self.word_span(word), sink)
+        self.parse_word_at_span(&word.value, self.context.spans.word_span(word), sink)
     }
 
     fn parse_word_at_span(
@@ -1052,17 +988,6 @@ impl ScriptWalker<'_> {
             }
         }
     }
-
-    fn word_span(&self, word: &Word) -> SourceSpan {
-        word.location().map_or_else(
-            || SourceSpan::new(0, 0),
-            |loc| {
-                self.context
-                    .char_offsets
-                    .map_trimmed_span(self.context.source, &loc)
-            },
-        )
-    }
 }
 
 struct WordBuilder {
@@ -1115,40 +1040,20 @@ impl WordBuilder {
 
 /// Bundled tokenization and span state shared across AST lowering passes for a single script fragment.
 struct LoweringContext<'a> {
-    source: &'a str,
-    tokens: Vec<Token>,
-    char_offsets: CharToByteMap,
-    token_spans: Vec<SourceSpan>,
-    sorted_token_spans: Vec<SourceSpan>,
+    spans: AstSpanIndex<'a>,
     parser_options: ParserOptions,
-    array_token_cursor: Cell<usize>,
 }
 
 impl<'a> LoweringContext<'a> {
     fn from_tokens(
         source: &'a str,
         base_byte_offset: usize,
-        tokens: Vec<Token>,
+        tokens: Vec<brush_parser::Token>,
         parser_options: ParserOptions,
     ) -> Self {
-        let char_offsets = CharToByteMap::new(source, base_byte_offset);
-        // Strip leading horizontal blanks from every token span once so array-assignment
-        // lookup (`token_spans`) and sorted redirect lookup (`sorted_token_spans`) stay exact
-        // even when `brush-parser` buffers `NextLineIsHereDoc` tokens starting on a blank.
-        let token_spans: Vec<SourceSpan> = tokens
-            .iter()
-            .map(|token: &Token| char_offsets.map_trimmed_span(source, token.location()))
-            .collect();
-        let mut sorted_token_spans = token_spans.clone();
-        sorted_token_spans.sort_by_key(|span| (span.start, span.end));
         Self {
-            source,
-            tokens,
-            char_offsets,
-            token_spans,
-            sorted_token_spans,
+            spans: AstSpanIndex::new(source, base_byte_offset, tokens),
             parser_options,
-            array_token_cursor: Cell::new(0),
         }
     }
 }

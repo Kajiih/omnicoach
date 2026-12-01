@@ -14,6 +14,7 @@ pub mod shell_file_edit;
 pub mod shell_file_read;
 pub mod shell_file_write;
 pub mod unbounded_jj_log;
+pub mod unsandboxed_shell_pipeline;
 
 /// Every registered command rule.
 pub const COMMAND_RULES: &[CommandRule] = &[
@@ -27,4 +28,5 @@ pub const COMMAND_RULES: &[CommandRule] = &[
     shell_file_read::RULE,
     shell_file_write::RULE,
     unbounded_jj_log::RULE,
+    unsandboxed_shell_pipeline::RULE,
 ];

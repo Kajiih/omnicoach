@@ -203,7 +203,8 @@ define_architecture! {
         wrappers => [model, cli_args],
         shell => [model, wrappers] (modules: {
             span_projection => [],
-            lowering => [span_projection],
+            ast_spans => [span_projection],
+            lowering => [ast_spans],
         }),
     }),
     /// Jujutsu CLI parsing, revset boundedness, and repository state queries (`command_lint::vcs`).
