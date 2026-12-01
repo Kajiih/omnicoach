@@ -143,7 +143,8 @@ fn is_cat_heredoc_fixed_write(cmd: &InterceptedCommand) -> bool {
     if !matches!(
         cmd.fd_redirect(STDIN_FD),
         Some(FdRedirect::HereDoc {
-            has_expansion: false
+            has_expansion: false,
+            ..
         })
     ) {
         return false;

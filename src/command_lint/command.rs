@@ -9,7 +9,7 @@ mod shell;
 mod wrappers;
 
 pub(super) use self::cli_args::{
-    CliSpec, FlagName, LastOptionValue, ParsedCli, PreSubcommandSpec, StrictCliSpec,
+    CliSpec, FlagName, LastOptionValue, OptionOrder, ParsedCli, PreSubcommandSpec, StrictCliSpec,
     SubcommandCliSchema, extract_leading_global_flags,
 };
 pub use self::model::{

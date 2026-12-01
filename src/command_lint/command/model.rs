@@ -291,13 +291,19 @@ impl CommandRedirect {
                 Some(FdRedirect::ReadFile(target))
             }
             (RedirectKind::ReadWrite, RedirectTarget::File(_)) => Some(FdRedirect::ReadWriteFile),
-            (RedirectKind::HereDoc, RedirectTarget::HereDoc { has_expansion, .. }) => {
-                Some(FdRedirect::HereDoc {
-                    has_expansion: *has_expansion,
-                })
-            }
-            (RedirectKind::HereString, RedirectTarget::HereString(_)) => {
-                Some(FdRedirect::HereString)
+            (
+                RedirectKind::HereDoc,
+                RedirectTarget::HereDoc {
+                    body,
+                    has_expansion,
+                    ..
+                },
+            ) => Some(FdRedirect::HereDoc {
+                body: body.as_str(),
+                has_expansion: *has_expansion,
+            }),
+            (RedirectKind::HereString, RedirectTarget::HereString(arg)) => {
+                Some(FdRedirect::HereString(arg))
             }
             (
                 RedirectKind::Read
@@ -357,11 +363,13 @@ pub(in crate::command_lint) enum FdRedirect<'a> {
     ReadWriteFile,
     /// Fed from a here-document (`<<` or `<<-`).
     HereDoc {
+        /// Unexpanded body content.
+        body: &'a str,
         /// `true` when the delimiter is unquoted and the body contains dynamic shell expansions.
         has_expansion: bool,
     },
     /// Fed from a here-string (`<<<`).
-    HereString,
+    HereString(&'a CommandArg),
     /// Duplicated or moved from another file descriptor (`n>&m`, `n<&m`, or destination `n` of `n>&m-`).
     DuplicateFd,
     /// Explicitly closed (`n>&-`, `n<&-`, or source descriptor `m` of `n>&m-` / `n<&m-`).
@@ -564,8 +572,8 @@ mod tests {
         WriteFile(&'a str, FileWriteMode),
         ReadFile(&'a str),
         ReadWriteFile,
-        HereDoc { has_expansion: bool },
-        HereString,
+        HereDoc { body: &'a str, has_expansion: bool },
+        HereString(&'a str),
         DuplicateFd,
         Close,
         ProcessSubstitution,
@@ -580,8 +588,14 @@ mod tests {
             }
             Some(FdRedirect::ReadFile(target)) => ExpectedFd::ReadFile(target.text.as_str()),
             Some(FdRedirect::ReadWriteFile) => ExpectedFd::ReadWriteFile,
-            Some(FdRedirect::HereDoc { has_expansion }) => ExpectedFd::HereDoc { has_expansion },
-            Some(FdRedirect::HereString) => ExpectedFd::HereString,
+            Some(FdRedirect::HereDoc {
+                body,
+                has_expansion,
+            }) => ExpectedFd::HereDoc {
+                body,
+                has_expansion,
+            },
+            Some(FdRedirect::HereString(arg)) => ExpectedFd::HereString(arg.text.as_str()),
             Some(FdRedirect::DuplicateFd) => ExpectedFd::DuplicateFd,
             Some(FdRedirect::Close) => ExpectedFd::Close,
             Some(FdRedirect::ProcessSubstitution) => ExpectedFd::ProcessSubstitution,
@@ -713,7 +727,7 @@ mod tests {
             hi
             EOF"},
         0,
-        ExpectedFd::HereDoc { has_expansion: false }
+        ExpectedFd::HereDoc { body: "hi\n", has_expansion: false }
     )]
     #[case::self_move_fd1_after_write_is_noop(
         "echo hi > f 1>&1-",
@@ -840,7 +854,7 @@ mod tests {
             hi
             EOF"},
         0,
-        ExpectedFd::HereDoc { has_expansion: false }
+        ExpectedFd::HereDoc { body: "hi\n", has_expansion: false }
     )]
     #[case::expanding_heredoc_preserves_flag(
         indoc::indoc! {"
@@ -848,7 +862,7 @@ mod tests {
             $HOME
             EOF"},
         0,
-        ExpectedFd::HereDoc { has_expansion: true }
+        ExpectedFd::HereDoc { body: "$HOME\n", has_expansion: true }
     )]
     #[case::fd3_heredoc_leaves_fd0_unset(
         indoc::indoc! {"
@@ -864,9 +878,9 @@ mod tests {
             hi
             EOF"},
         3,
-        ExpectedFd::HereDoc { has_expansion: false }
+        ExpectedFd::HereDoc { body: "hi\n", has_expansion: false }
     )]
-    #[case::herestring_sets_fd0("cat <<< hi", 0, ExpectedFd::HereString)]
+    #[case::herestring_sets_fd0("cat <<< hi", 0, ExpectedFd::HereString("hi"))]
     #[case::herestring_leaves_fd1_unset("cat <<< hi", 1, ExpectedFd::None)]
     #[case::output_process_substitution_fd1("echo hi > >(cat)", 1, ExpectedFd::ProcessSubstitution)]
     #[case::input_process_substitution_fd0("cat < <(echo hi)", 0, ExpectedFd::ProcessSubstitution)]
