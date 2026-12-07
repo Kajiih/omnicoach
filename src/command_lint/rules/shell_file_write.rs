@@ -57,10 +57,11 @@ pub const RULE: CommandRule = CommandRule {
             known_problems: Some(indoc::indoc! {r"
                 Rare or non-simple file-writing constructs are not interpreted, including `tee`,
                 here-strings (`<<<`), empty truncation (`: > file`), non-truncating read-write
-                redirections (`1<> file`), command wrappers (`command`, `builtin`, `env`, `sh -c`),
+                redirections (`1<> file`), command wrappers (`command`, `builtin`, `env`),
                 compound-command redirections (`{ ...; } > file`), descriptor chains (`2> file
                 1>&2`), cross-command descriptor tables (`exec 3>file`), non-`cat` here-document
-                writers, and tilde-expanded targets (`~/...`)."}),
+                writers, and tilde-expanded targets (`~/...`). Plain static `bash -c`, `sh -c`, and
+                `eval` wrappers are covered by `redundant-shell-wrapper`."}),
             references: &[
                 Reference {
                     title: "POSIX.1-2024 XCU §2.7: Redirection",

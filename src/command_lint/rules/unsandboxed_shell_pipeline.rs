@@ -53,11 +53,13 @@ pub const RULE: CommandRule = CommandRule {
                 pipelines whose output cannot be buffered to disk before inspection."#}),
             known_problems: Some(indoc::indoc! {r#"
                 Pipelines inside quoted command strings passed to sub-shells or remote launchers
-                (`bash -c 'a | b'`, `ssh host 'a | b'`, `eval 'a | b'`), command substitutions
+                (`bash -lc 'a | b'`, `ssh host 'a | b'`, `eval "$CMD"`), command substitutions
                 inside unquoted here-document bodies (`cat <<EOF\n$(a | b)\nEOF`), Bash extended
                 test expressions (`[[ "$(a | b)" == x ]]`), parameter-expansion or arithmetic
                 constructs (`${VAR:-$(a | b)}`, `$(( $(a | b) ))`, `(( $(a | b) ))`, and
-                arithmetic `for` headers), and unparseable shell commands are not flagged."#}),
+                arithmetic `for` headers), and unparseable shell commands are not flagged (plain
+                static `bash -c`, `sh -c`, and `eval` wrappers are covered by
+                `redundant-shell-wrapper`)."#}),
             references: &[
                 Reference {
                     title: "POSIX.1-2024 XCU §2.9.2 Pipelines",

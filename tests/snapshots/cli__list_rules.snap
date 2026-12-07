@@ -58,6 +58,7 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `private-before-public` (python, rust): Flags private functions, methods, and types defined above their owning or calling public entrypoints.
 - `private-component-import` (python, rust): Flags imports from an allowed dependency component that bypass its `public-exports` interface.
 - `quote-wrapped-placeholder` (python): Flags Python format placeholders wrapped in literal single or double quotes.
+- `redundant-shell-wrapper` (command): Flags redundant `bash -c`, `sh -c`, and static `eval` shell wrappers.
 - `reexported-public-item` (rust): Flags `pub use` re-exports of items outside a private child module and `#[macro_export]` outside the crate root.
 - `repeated-index-access` (python, rust): Flags a value read at several literal positions instead of being unpacked once.
 - `repeated-literal` (python, rust): Flags a string or number literal repeated inline in one file instead of being named once.

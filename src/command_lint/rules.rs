@@ -9,6 +9,7 @@ pub mod edit_of_described_commit;
 pub mod global_flag_before_subcommand;
 pub mod inline_interpreter_script;
 pub mod interactive_jj_command;
+pub mod redundant_shell_wrapper;
 pub mod shared_workspace_rewrite;
 pub mod shell_file_edit;
 pub mod shell_file_read;
@@ -23,6 +24,7 @@ pub const COMMAND_RULES: &[CommandRule] = &[
     global_flag_before_subcommand::RULE,
     inline_interpreter_script::RULE,
     interactive_jj_command::RULE,
+    redundant_shell_wrapper::RULE,
     shared_workspace_rewrite::RULE,
     shell_file_edit::RULE,
     shell_file_read::RULE,

@@ -102,9 +102,10 @@ pub const RULE: CommandRule = CommandRule {
                 only reading or editing a file."},
             when_to_allow: None,
             known_problems: Some(indoc::indoc! {r"
-                Other interpreters (`perl`, `ruby`, `php`, `lua`, `Rscript`, `nu -c`, `sh -c`),
+                Other interpreters (`perl`, `ruby`, `php`, `lua`, `Rscript`, `nu -c`),
                 piped stdin (`cmd | python3`), and command wrappers (`command`, `env`, `timeout`,
-                `uv run`) are not flagged.
+                `uv run`) are not flagged (plain static `bash -c`, `sh -c`, and `eval` wrappers are
+                covered by `redundant-shell-wrapper`).
 
                 Node.js underscore long-option aliases (`--input_type`), uncommon space-separated
                 V8 or Node value flags outside the built-in option list, trailing abort flags after

@@ -83,8 +83,9 @@ pub const RULE: CommandRule = CommandRule {
 
                 Commands using globs, dynamic expansions, tilde paths (`~/...`), `find -exec` or
                 `xargs` without static file operands on `sed`, command wrappers (`command`, `env`,
-                `timeout`, `sh -c`), `-l`/`--line-length`, and temp-file pipelines (`> tmp && mv`)
-                stay unflagged."}),
+                `timeout`), `-l`/`--line-length`, and temp-file pipelines (`> tmp && mv`)
+                stay unflagged (plain static `bash -c`, `sh -c`, and `eval` wrappers are covered by
+                `redundant-shell-wrapper`)."}),
             references: &[
                 Reference {
                     title: "GNU sed Manual §2.2: Command-Line Options",

@@ -86,9 +86,10 @@ pub const RULE: CommandRule = CommandRule {
                 Byte-bounded reads (`head -c`, `tail -c`), live-follow commands (`tail -f`/`-F`),
                 visibility/transformation flags (`cat -A`/`-v`/`-e`/`-t`/`-s`, `tail -r`, `head -n
                 -N`), multi-file `sed`, regex or editing `sed` scripts, external `sed -f` script
-                files, `awk`/`nl`/`bat`, command wrappers (`command`, `env`, `timeout`, `sh -c`),
+                files, `awk`/`nl`/`bat`, command wrappers (`command`, `env`, `timeout`),
                 mixed compound pipelines (`cat file | { head -n 5; }`), and tilde-expanded paths
-                (`~/...`) are not flagged.
+                (`~/...`) are not flagged (plain static `bash -c`, `sh -c`, and `eval` wrappers are
+                covered by `redundant-shell-wrapper`).
 
                 Cross-command descriptor redirections (`exec > out.txt; cat file`) are not tracked,
                 so subsequent reads are still flagged."}),

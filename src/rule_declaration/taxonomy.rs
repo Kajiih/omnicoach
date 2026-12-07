@@ -369,11 +369,12 @@ impl Topic {
     pub(crate) const COMMAND_LINE: Self = Self::root(
         "command-line",
         TopicDoc {
-            description: "Command-line flag, argument, subcommand and pipeline structure.",
-            scope_note: "How command-line programs, subcommands, flags and shell pipelines are \
-                         structured in shell invocations. Not version-control workflow semantics \
-                         (see `vcs`) or choosing dedicated agent tools over shell commands (see \
-                         `tool-choice`).",
+            description: "Command-line flag, argument, subcommand, pipeline, and shell wrapper \
+                          structure.",
+            scope_note: "How command-line programs, subcommands, flags, shell pipelines, and \
+                         shell wrappers are structured in shell invocations. Not version-control \
+                         workflow semantics (see `vcs`) or choosing dedicated agent tools over \
+                         shell commands (see `tool-choice`).",
         },
     )
     .aliases(&["cli"]);
