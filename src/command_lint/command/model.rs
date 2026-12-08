@@ -124,24 +124,25 @@ pub struct CommandArg {
     pub text: String,
     /// UTF-8 byte span in [`crate::command_lint::command::ParsedCommand::source`].
     pub span: SourceSpan,
-    /// `true` if the word contains dynamic shell expansions (`$VAR`, `$(...)`, `$((...))`, `~`,
-    /// `<(...)` / `>(...)` process substitutions, unquoted globs, or brace expansions).
-    pub has_expansion: bool,
-    /// Byte length of the leading prefix of [`Self::text`] that precedes any dynamic expansion.
+    /// Shell expansion class of this word ([`WordExpansion::Static`], [`WordExpansion::GlobOnly`],
+    /// or [`WordExpansion::Dynamic`]).
+    pub expansion: WordExpansion,
+    /// Byte length of the leading prefix of [`Self::text`] that precedes any shell expansion.
     pub(super) static_prefix_len: usize,
 }
 
 impl CommandArg {
-    /// Returns `true` if this word contains dynamic shell expansions (`$VAR`, `$(...)`, `$((...))`,
-    /// `~`, `<(...)` / `>(...)` process substitutions, unquoted globs, or brace expansions).
+    /// Returns `true` if this word contains any shell expansion (unquoted globs, `$VAR`, `$(...)`,
+    /// `$((...))`, `~`, `<(...)` / `>(...)` process substitutions, brace expansions, escaped
+    /// `$'...'` ANSI-C quotes, or `$"..."` locale-translated strings).
     #[must_use]
     pub const fn is_dynamic(&self) -> bool {
-        self.has_expansion
+        !matches!(self.expansion, WordExpansion::Static)
     }
 
-    /// Leading prefix of [`Self::text`] that precedes any dynamic expansion.
+    /// Leading prefix of [`Self::text`] that precedes any shell expansion.
     #[must_use]
-    pub(super) fn static_prefix(&self) -> &str {
+    pub(in crate::command_lint) fn static_prefix(&self) -> &str {
         self.text
             .get(..self.static_prefix_len)
             .unwrap_or(&self.text)
@@ -172,6 +173,23 @@ impl CommandArg {
             .and_then(|file_name| file_name.to_str())
             .unwrap_or(&self.text)
     }
+}
+
+/// Shell expansion class of a parsed [`CommandArg`] word.
+///
+/// Ordered monotonically from least to most dynamic (`Static < GlobOnly < Dynamic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WordExpansion {
+    /// Purely literal text (including quoted `*`, `?`, `[`, backslash-free `$'...'`, and
+    /// backslash escapes).
+    Static,
+    /// Contains unquoted glob metacharacters (`*`, `?`, `[`) with no parameter, command,
+    /// arithmetic, tilde, process, brace, escaped ANSI-C, or locale-translation expansions.
+    GlobOnly,
+    /// Contains at least one parameter, command, arithmetic, tilde, process, brace,
+    /// backslash-escaped `$'...'` ANSI-C quote, `$"..."` locale-translated string, or a word
+    /// whose expansion parse failed.
+    Dynamic,
 }
 
 /// Leading `NAME=VALUE` or `NAME+=VALUE` environment variable assignment on a command.
@@ -656,13 +674,13 @@ mod tests {
         let bare = CommandArg {
             text: String::from("jj"),
             span: SourceSpan::new(0, 2),
-            has_expansion: false,
+            expansion: WordExpansion::Static,
             static_prefix_len: 2,
         };
         let qualified = CommandArg {
             text: String::from("/usr/bin/jj"),
             span: SourceSpan::new(0, 11),
-            has_expansion: false,
+            expansion: WordExpansion::Static,
             static_prefix_len: 11,
         };
         assert_eq!(bare.executable_base_name(), "jj");
@@ -685,7 +703,7 @@ mod tests {
         let arg = CommandArg {
             text: path.to_owned(),
             span: SourceSpan::new(0, path.len()),
-            has_expansion: false,
+            expansion: WordExpansion::Static,
             static_prefix_len: path.len(),
         };
         assert_eq!(arg.is_virtual_device_path(), expected, "path: {path}");
@@ -706,23 +724,24 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::regular_file("src/lib.rs", false, 10, true)]
-    #[case::empty_path("", false, 0, false)]
-    #[case::dynamic_expansion("$HOME/notes.txt", true, 0, false)]
-    #[case::dev_null("/dev/null", false, 9, false)]
-    #[case::proc_fd("/proc/self/fd/0", false, 15, false)]
-    #[case::sys_node("/sys/class/leds/x", false, 17, false)]
-    #[case::escaped_dev("/dev/../etc/hosts", false, 17, true)]
+    #[case::regular_file("src/lib.rs", WordExpansion::Static, 10, true)]
+    #[case::empty_path("", WordExpansion::Static, 0, false)]
+    #[case::glob_expansion("src/*.rs", WordExpansion::GlobOnly, 4, false)]
+    #[case::dynamic_expansion("$HOME/notes.txt", WordExpansion::Dynamic, 0, false)]
+    #[case::dev_null("/dev/null", WordExpansion::Static, 9, false)]
+    #[case::proc_fd("/proc/self/fd/0", WordExpansion::Static, 15, false)]
+    #[case::sys_node("/sys/class/leds/x", WordExpansion::Static, 17, false)]
+    #[case::escaped_dev("/dev/../etc/hosts", WordExpansion::Static, 17, true)]
     fn is_static_file_path_filters_dynamic_empty_and_virtual_devices(
         #[case] text: &str,
-        #[case] has_expansion: bool,
+        #[case] expansion: WordExpansion,
         #[case] static_prefix_len: usize,
         #[case] expected: bool,
     ) {
         let arg = CommandArg {
             text: text.to_owned(),
             span: SourceSpan::new(0, text.len()),
-            has_expansion,
+            expansion,
             static_prefix_len,
         };
         assert_eq!(arg.is_static_file_path(), expected, "text: {text}");

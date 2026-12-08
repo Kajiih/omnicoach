@@ -124,7 +124,7 @@ impl InterceptedCommand {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::super::model::{RedirectKind, RedirectTarget, ShellScope};
+    use super::super::model::{RedirectKind, RedirectTarget, ShellScope, WordExpansion};
     use super::*;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -527,6 +527,84 @@ mod tests {
         assert_eq!(
             actual,
             vec![("foo", true), ("foo", true), ("a b", true), ("", true)]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::plain_literal("cmd /tmp/file.txt", WordExpansion::Static, "/tmp/file.txt")]
+    #[case::single_quoted_glob("cmd '/tmp/*.txt'", WordExpansion::Static, "/tmp/*.txt")]
+    #[case::double_quoted_glob(r#"cmd "/tmp/?.txt""#, WordExpansion::Static, "/tmp/?.txt")]
+    #[case::escaped_glob(r"cmd /tmp/\[a\].txt", WordExpansion::Static, "/tmp/[a].txt")]
+    #[case::non_brace_literal("cmd /tmp/{single}", WordExpansion::Static, "/tmp/{single}")]
+    #[case::unquoted_star("cmd /tmp/*.txt", WordExpansion::GlobOnly, "/tmp/")]
+    #[case::unquoted_question("cmd /tmp/a?.txt", WordExpansion::GlobOnly, "/tmp/a")]
+    #[case::unquoted_bracket("cmd /tmp/a[0-9].txt", WordExpansion::GlobOnly, "/tmp/a")]
+    #[case::quoted_then_unquoted_glob(r#"cmd /tmp/"*"*.txt"#, WordExpansion::GlobOnly, "/tmp/*")]
+    #[case::parameter("cmd /tmp/$FILE", WordExpansion::Dynamic, "/tmp/")]
+    #[case::command_sub("cmd /tmp/$(echo a)", WordExpansion::Dynamic, "/tmp/")]
+    #[case::backtick_sub("cmd /tmp/`echo a`", WordExpansion::Dynamic, "/tmp/")]
+    #[case::arithmetic("cmd /tmp/$((1+2))", WordExpansion::Dynamic, "/tmp/")]
+    #[case::tilde("cmd ~/tmp/a", WordExpansion::Dynamic, "")]
+    #[case::brace_expansion("cmd /tmp/{a,b}", WordExpansion::Dynamic, "/tmp/")]
+    #[case::glob_before_brace("cmd /tmp/*{a,b}", WordExpansion::Dynamic, "/tmp/")]
+    #[case::brace_before_glob("cmd /tmp/{a,b}*", WordExpansion::Dynamic, "/tmp/")]
+    #[case::glob_before_param(r#"cmd /tmp/*"$EXT""#, WordExpansion::Dynamic, "/tmp/")]
+    #[case::param_before_glob(r#"cmd "$DIR"/*.tmp"#, WordExpansion::Dynamic, "")]
+    #[case::process_sub("cmd <(echo hi)", WordExpansion::Dynamic, "")]
+    #[case::static_suffix_array("declare arr=(a b)", WordExpansion::Static, "arr=(a b)")]
+    #[case::glob_suffix_array("declare arr=(*.rs)", WordExpansion::Dynamic, "arr=")]
+    #[case::ansi_c_plain("cmd $'plain'", WordExpansion::Static, "plain")]
+    #[case::ansi_c_hex_escape(r"cmd /tmp/$'\x2e\x2e'/etc", WordExpansion::Dynamic, "/tmp/")]
+    #[case::ansi_c_slash_escape(r"cmd /tmp/link$'\x2f'child", WordExpansion::Dynamic, "/tmp/link")]
+    #[case::gettext_double_quoted(r#"cmd /tmp/$"hello""#, WordExpansion::Dynamic, "/tmp/")]
+    fn test_word_expansion_distinguishes_static_glob_only_and_dynamic(
+        #[case] script: &str,
+        #[case] expected_expansion: WordExpansion,
+        #[case] expected_prefix: &str,
+    ) {
+        let parsed = ParsedCommand::new(script);
+        let arg = &parsed.commands()[0].arguments[0];
+        assert_eq!(arg.expansion, expected_expansion, "script: `{script}`");
+        assert_eq!(arg.static_prefix(), expected_prefix, "script: `{script}`");
+    }
+
+    #[test]
+    fn test_gettext_double_quoted_still_lowers_nested_command_substitution() {
+        let parsed = ParsedCommand::new(r#"cmd $"prefix $(echo hi)""#);
+        assert_eq!(
+            parsed.commands()[0].arguments[0].expansion,
+            WordExpansion::Dynamic
+        );
+        assert_eq!(parsed.commands()[0].arguments[0].static_prefix(), "");
+        assert_eq!(parsed.commands().len(), 2);
+        assert_eq!(parsed.commands()[1].program_name(), "echo");
+    }
+
+    #[rstest::rstest]
+    #[case::extglob_negation("rm -rf /tmp/!(foo)")]
+    #[case::extglob_at_quote_differential("rm -rf /tmp/a@('(');rm -rf /workspace/keep #)")]
+    #[case::extglob_question_quote_differential("rm -rf /tmp/a?('(');rm -rf src #)")]
+    fn test_extended_globbing_syntax_reports_syntax_error(#[case] script: &str) {
+        let parsed = ParsedCommand::new(script);
+        assert!(
+            parsed.has_syntax_error(),
+            "expected syntax error: `{script}`"
+        );
+    }
+
+    #[test]
+    fn test_env_array_assignment_promotes_glob_element_to_dynamic() {
+        let static_parsed = ParsedCommand::new("ARR=(a b) cmd");
+        let glob_parsed = ParsedCommand::new("ARR=(*.rs) cmd");
+        assert_eq!(
+            static_parsed.commands()[0].env_assignments[0]
+                .value
+                .expansion,
+            WordExpansion::Static
+        );
+        assert_eq!(
+            glob_parsed.commands()[0].env_assignments[0].value.expansion,
+            WordExpansion::Dynamic
         );
     }
 

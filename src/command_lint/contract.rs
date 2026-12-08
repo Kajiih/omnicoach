@@ -14,6 +14,7 @@ use crate::rule_declaration::{CommandExample, Declaration};
 pub struct CommandContext {
     working_dir: PathBuf,
     sandbox_mode: SandboxMode,
+    scratch_dir: Option<PathBuf>,
 }
 
 impl CommandContext {
@@ -23,6 +24,7 @@ impl CommandContext {
         Self {
             working_dir: working_dir.into(),
             sandbox_mode: SandboxMode::Sandboxed,
+            scratch_dir: None,
         }
     }
 
@@ -33,10 +35,27 @@ impl CommandContext {
         self
     }
 
+    /// Returns this context updated with the active session's scratch directory.
+    ///
+    /// Stores `Some(path)` when `scratch_dir` is non-empty, and clears the configured scratch
+    /// directory to `None` when passed an empty path.
+    #[must_use]
+    pub fn with_scratch_dir(mut self, scratch_dir: impl Into<PathBuf>) -> Self {
+        let path = scratch_dir.into();
+        self.scratch_dir = (!path.as_os_str().is_empty()).then_some(path);
+        self
+    }
+
     /// Returns whether the command executes inside or outside the terminal sandbox.
     #[must_use]
     pub(crate) const fn sandbox_mode(&self) -> SandboxMode {
         self.sandbox_mode
+    }
+
+    /// Returns the active session's scratch directory, if configured.
+    #[must_use]
+    pub(crate) fn scratch_dir(&self) -> Option<&Path> {
+        self.scratch_dir.as_deref()
     }
 
     /// Returns the base working directory in which the command line executes.
@@ -77,6 +96,18 @@ impl<'a> CommandEnv<'a> {
     #[must_use]
     pub(super) const fn sandbox_mode(&self) -> SandboxMode {
         self.context.sandbox_mode()
+    }
+
+    /// Returns the active session's scratch directory, if configured.
+    #[must_use]
+    pub(super) fn scratch_dir(&self) -> Option<&Path> {
+        self.context.scratch_dir()
+    }
+
+    /// Returns the base working directory in which the command line executes.
+    #[must_use]
+    pub(super) fn working_dir(&self) -> &Path {
+        self.context.working_dir()
     }
 
     /// Evaluates `revset` against the effective repository directory for `command` (accounting for

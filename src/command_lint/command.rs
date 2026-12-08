@@ -14,7 +14,7 @@ pub(super) use self::cli_args::{
 };
 pub use self::model::{
     CommandArg, CommandRedirect, EnvAssignment, InterceptedCommand, RedirectKind, RedirectTarget,
-    ShellScope,
+    ShellScope, WordExpansion,
 };
 pub(super) use self::model::{
     ExecutionUnit, FdRedirect, FileWriteMode, FileWriteTarget, STDIN_FD, STDOUT_FD,

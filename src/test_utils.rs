@@ -587,6 +587,7 @@ pub fn assert_rule_fail_input<R: TestableCodeRule>(
 const DOCUMENTED_EXAMPLE_CASE: &str = "documented example";
 const DOCUMENTED_FIX_CASE: &str = "documented fix";
 const DOCUMENTED_SANDBOXED_CONTROL_CASE: &str = "documented example (sandboxed control)";
+const DOCUMENTED_NO_SCRATCH_CONTROL_CASE: &str = "documented example (without scratch_dir)";
 
 /// Asserts each of the rule's documented examples (`Example` or `ProjectExample`) exactly like a
 /// `rule_test!` case.
@@ -810,7 +811,8 @@ pub fn assert_command_rule_fail(
 ///
 /// When `context.sandbox_mode()` is [`SandboxMode::Bypassed`], each flagged example is also checked
 /// against a sandboxed clone of `context` and must pass so the rule's `sandbox_mode()` guard stays
-/// exercised.
+/// exercised. When `context.scratch_dir()` is `Some(_)`, each flagged example is likewise checked
+/// with `scratch_dir` cleared and must pass.
 ///
 /// # Panics
 /// Panics as [`assert_command_rule_fail`] and [`assert_command_rule_pass`] do.
@@ -840,6 +842,16 @@ pub fn assert_command_documented_examples(
                 DOCUMENTED_SANDBOXED_CONTROL_CASE,
                 example.flagged,
                 &sandboxed_context,
+                client,
+            );
+        }
+        if context.scratch_dir().is_some() {
+            let without_scratch = context.clone().with_scratch_dir("");
+            assert_command_rule_pass(
+                rule,
+                DOCUMENTED_NO_SCRATCH_CONTROL_CASE,
+                example.flagged,
+                &without_scratch,
                 client,
             );
         }
@@ -1676,7 +1688,9 @@ pub(crate) use rule_test;
 /// - `jj: [ "rev" => CommitSummary { ... }, ... ]` for repository-aware command rules;
 /// - `sandbox: Bypassed` (or `sandbox: Sandboxed`, defaulting to `Sandboxed`) for rules gated on
 ///   execution sandbox mode (when `Bypassed`, also asserts every documented `flagged` example
-///   passes under `SandboxMode::Sandboxed`).
+///   passes under `SandboxMode::Sandboxed`);
+/// - `scratch_dir: "/session/scratch"` for rules scoped to the active session scratch directory
+///   (also asserts every documented `flagged` example passes when `scratch_dir` is unset).
 ///
 /// Each `fail` case accepts an optional expectation after `=>`:
 /// - omitted: asserts the flagged span equals the trimmed command line;
@@ -1704,6 +1718,7 @@ macro_rules! command_rule_test {
         @parse $rule:ident,
         jj: (),
         sandbox: $sandbox:tt,
+        scratch_dir: $scratch_dir:tt,
         jj: [ $( $rev:expr => $commit_info:expr ),* $(,)? ],
         $($rest:tt)*
     ) => {
@@ -1711,6 +1726,7 @@ macro_rules! command_rule_test {
             @parse $rule,
             jj: [ $( $rev => $commit_info ),* ],
             sandbox: $sandbox,
+            scratch_dir: $scratch_dir,
             $($rest)*
         );
     };
@@ -1718,6 +1734,7 @@ macro_rules! command_rule_test {
         @parse $rule:ident,
         jj: $jj:tt,
         sandbox: (),
+        scratch_dir: $scratch_dir:tt,
         sandbox: $mode:ident,
         $($rest:tt)*
     ) => {
@@ -1725,6 +1742,23 @@ macro_rules! command_rule_test {
             @parse $rule,
             jj: $jj,
             sandbox: $mode,
+            scratch_dir: $scratch_dir,
+            $($rest)*
+        );
+    };
+    (
+        @parse $rule:ident,
+        jj: $jj:tt,
+        sandbox: $sandbox:tt,
+        scratch_dir: (),
+        scratch_dir: $path:literal,
+        $($rest:tt)*
+    ) => {
+        $crate::test_utils::command_rule_test!(
+            @parse $rule,
+            jj: $jj,
+            sandbox: $sandbox,
+            scratch_dir: $path,
             $($rest)*
         );
     };
@@ -1742,10 +1776,17 @@ macro_rules! command_rule_test {
     (@sandbox_mode $mode:ident) => {
         $crate::command_lint::contract::SandboxMode::$mode
     };
+    (@apply_scratch_dir $context:expr, ()) => {
+        $context
+    };
+    (@apply_scratch_dir $context:expr, $path:literal) => {
+        $context.with_scratch_dir($path)
+    };
     (
         @parse $rule:ident,
         jj: $jj:tt,
         sandbox: $sandbox:tt,
+        scratch_dir: $scratch_dir:tt,
         {
             pass: [ $( $pass_name:ident => $pass_cmd:literal ),+ $(,)? ],
             fail: [ $( $fail_name:ident => $fail_cmd:literal $( => $fail_expect:tt )? ),+ $(,)? ] $(,)?
@@ -1759,8 +1800,9 @@ macro_rules! command_rule_test {
             }
 
             fn command_context() -> $crate::command_lint::contract::CommandContext {
-                $crate::command_lint::contract::CommandContext::new(".")
-                    .with_sandbox_mode($crate::test_utils::command_rule_test!(@sandbox_mode $sandbox))
+                let context = $crate::command_lint::contract::CommandContext::new(".")
+                    .with_sandbox_mode($crate::test_utils::command_rule_test!(@sandbox_mode $sandbox));
+                $crate::test_utils::command_rule_test!(@apply_scratch_dir context, $scratch_dir)
             }
 
             #[test]
@@ -1820,6 +1862,7 @@ macro_rules! command_rule_test {
             @parse $rule,
             jj: (),
             sandbox: (),
+            scratch_dir: (),
             $($rest)+
         );
     };
@@ -2222,6 +2265,14 @@ mod tests {
     #[should_panic(expected = "documented example (sandboxed control)")]
     fn test_assert_command_documented_examples_rejects_bypass_rule_firing_when_sandboxed() {
         let context = CommandContext::new(".").with_sandbox_mode(SandboxMode::Bypassed);
+        let client = FakeJjClient::from_entries(&[]);
+        assert_command_documented_examples(&DUMMY_COMMAND_RULE, &context, &client);
+    }
+
+    #[test]
+    #[should_panic(expected = "documented example (without scratch_dir)")]
+    fn test_assert_command_documented_examples_rejects_scratch_rule_firing_without_scratch_dir() {
+        let context = CommandContext::new(".").with_scratch_dir("/session/scratch");
         let client = FakeJjClient::from_entries(&[]);
         assert_command_documented_examples(&DUMMY_COMMAND_RULE, &context, &client);
     }

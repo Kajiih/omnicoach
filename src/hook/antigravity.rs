@@ -14,8 +14,8 @@ use super::warning_queue::{QueuedWarning, WarningQueue};
 use crate::command_lint::contract::SandboxMode;
 use crate::rule_catalog::code_report_footer_for_rules;
 
-/// Subdirectory of the conversation's artifact directory that Antigravity reserves for scratch
-/// files, used to hold the warning queue.
+/// Subdirectory of the conversation's artifact directory that Antigravity reserves for session
+/// scratch files (used for both the deferred warning queue and `PreToolUseEvent::scratch_dir`).
 const ARTIFACT_SCRATCH_SUBDIR: &str = "scratch";
 
 /// Antigravity lifecycle event that invoked the hook, passed on the command line.
@@ -80,13 +80,13 @@ fn parse_pre_tool_use(json_text: &str) -> Result<PreToolUseInput, AntigravityPro
         .map(PathBuf::from)
         .collect();
 
+    let scratch_dir = artifact_directory_path.as_deref().map(artifact_scratch_dir);
     Ok(PreToolUseInput {
-        warning_queue: artifact_directory_path
-            .as_deref()
-            .map(artifact_warning_queue),
+        warning_queue: scratch_dir.as_deref().map(WarningQueue::in_dir),
         tool_call: PreToolUseEvent {
             workspace_paths,
             agent_owned_dir: artifact_directory_path,
+            scratch_dir,
             payload: parse_tool_payload(raw.tool_call, raw.cwd),
         },
     })
@@ -100,7 +100,11 @@ fn parse_pre_invocation(json_text: &str) -> Result<Option<WarningQueue>, Antigra
 }
 
 fn artifact_warning_queue(artifact_directory_path: &Path) -> WarningQueue {
-    WarningQueue::in_dir(&artifact_directory_path.join(ARTIFACT_SCRATCH_SUBDIR))
+    WarningQueue::in_dir(&artifact_scratch_dir(artifact_directory_path))
+}
+
+fn artifact_scratch_dir(artifact_directory_path: &Path) -> PathBuf {
+    artifact_directory_path.join(ARTIFACT_SCRATCH_SUBDIR)
 }
 
 fn serialize_pre_tool_decision(
@@ -495,6 +499,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: vec![PathBuf::from("/home/user/repo")],
                     agent_owned_dir: Some(PathBuf::from("/tmp/brain")),
+                    scratch_dir: Some(PathBuf::from("/tmp/brain/scratch")),
                     payload: ToolCallPayload::RunCommand {
                         command_line: "jj status".to_owned(),
                         cwd: Some(PathBuf::from("/home/user/repo")),
@@ -606,6 +611,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::Append("fn main() {}\n".to_owned()),
@@ -635,6 +641,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::Overwrite("fn main() {}\n".to_owned()),
@@ -665,6 +672,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::ReplaceSequential(vec![TextReplacement {
@@ -702,6 +710,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::ReplaceSequential(vec![
@@ -748,6 +757,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::Replace(vec![TextReplacement {
@@ -789,6 +799,7 @@ mod tests {
                 tool_call: PreToolUseEvent {
                     workspace_paths: Vec::new(),
                     agent_owned_dir: None,
+                    scratch_dir: None,
                     payload: ToolCallPayload::FileEdit {
                         path: PathBuf::from("src/main.rs"),
                         edit: FileEdit::Replace(vec![TextReplacement {
@@ -866,6 +877,7 @@ mod tests {
         let input = parse_pre_tool_use(json_text).expect("parse succeeds");
         assert_eq!(input.tool_call.workspace_paths, Vec::<PathBuf>::new());
         assert_eq!(input.tool_call.agent_owned_dir, None);
+        assert_eq!(input.tool_call.scratch_dir, None);
         assert_eq!(input.warning_queue, None);
     }
 

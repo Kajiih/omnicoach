@@ -105,4 +105,23 @@ mod tests {
         assert_eq!(client.calls.get(), 1);
         assert_eq!(client.queried_dirs.into_inner(), vec![PathBuf::from("/ws")]);
     }
+
+    #[test]
+    fn test_run_command_lint_resolves_relative_scratch_dir_against_working_dir() {
+        let relative = CommandContext::new("/session").with_scratch_dir("scratch");
+        let cleared = relative.clone().with_scratch_dir("");
+        let flagged = run_command_lint(
+            "rm -f /session/scratch/status.txt",
+            &Config::default(),
+            &relative,
+        );
+        let silent = run_command_lint(
+            "rm -f /session/scratch/status.txt",
+            &Config::default(),
+            &cleared,
+        );
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].rule_name.0, "rm-in-scratch");
+        assert_eq!(silent, []);
+    }
 }

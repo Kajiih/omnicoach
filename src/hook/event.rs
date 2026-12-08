@@ -15,6 +15,8 @@ pub(super) struct PreToolUseEvent {
     pub(super) workspace_paths: Vec<PathBuf>,
     /// Directory holding the agent's own session files and notes.
     pub(super) agent_owned_dir: Option<PathBuf>,
+    /// Active session scratch directory for scratch-scoped command coaching rules.
+    pub(super) scratch_dir: Option<PathBuf>,
     pub(super) payload: ToolCallPayload,
 }
 

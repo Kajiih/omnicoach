@@ -48,6 +48,7 @@ fn evaluate_pre_tool_use_with_runner(
                 command_line,
                 cwd.as_deref(),
                 *sandbox_mode,
+                event.scratch_dir.as_deref(),
                 &event.workspace_paths,
                 run_lint,
             ),
@@ -68,6 +69,7 @@ fn check_command(
     command_line: &str,
     cwd: Option<&Path>,
     sandbox_mode: SandboxMode,
+    scratch_dir: Option<&Path>,
     workspace_paths: &[PathBuf],
     run_lint: impl FnOnce(&str, &Config, &CommandContext) -> Vec<Diagnostic>,
 ) -> PreToolDecision {
@@ -78,7 +80,10 @@ fn check_command(
         return PreToolDecision::NoObjection;
     };
 
-    let context = CommandContext::new(working_directory).with_sandbox_mode(sandbox_mode);
+    let mut context = CommandContext::new(working_directory).with_sandbox_mode(sandbox_mode);
+    if let Some(dir) = scratch_dir {
+        context = context.with_scratch_dir(dir);
+    }
     let diagnostics = run_lint(command_line, &config, &context);
     if diagnostics.is_empty() {
         PreToolDecision::NoObjection
@@ -372,6 +377,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj status".to_owned(),
                 cwd: None,
@@ -394,6 +400,7 @@ mod tests {
         let make_event = |sandbox_mode| PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj status | head -n 5".to_owned(),
                 cwd: None,
@@ -422,11 +429,63 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_pre_tool_use_forwards_scratch_dir_to_command_lint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let scratch = temp_dir.path().join("brain/scratch");
+        let scratch_posix = scratch.to_string_lossy().replace('\\', "/");
+        let command_line = format!("rm -f {scratch_posix}/status.txt");
+        let make_event = |scratch_dir, sandbox_mode| PreToolUseEvent {
+            workspace_paths: vec![temp_dir.path().to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir,
+            payload: ToolCallPayload::RunCommand {
+                command_line: command_line.clone(),
+                cwd: None,
+                sandbox_mode,
+            },
+        };
+        let fake_vcs = FakeVcsClient {
+            description: String::new(),
+            conflict: false,
+        };
+
+        let without_scratch =
+            evaluate_pre_tool_use_with(&make_event(None, SandboxMode::Sandboxed), &fake_vcs);
+        let with_scratch_sandboxed = evaluate_pre_tool_use_with(
+            &make_event(Some(scratch.clone()), SandboxMode::Sandboxed),
+            &fake_vcs,
+        );
+        let with_scratch_bypassed = evaluate_pre_tool_use_with(
+            &make_event(Some(scratch), SandboxMode::Bypassed),
+            &fake_vcs,
+        );
+
+        assert_eq!(without_scratch.decision, PreToolDecision::NoObjection);
+        assert!(
+            matches!(
+                with_scratch_sandboxed.decision,
+                PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")
+            ),
+            "{:?}",
+            with_scratch_sandboxed.decision
+        );
+        assert!(
+            matches!(
+                with_scratch_bypassed.decision,
+                PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")
+            ),
+            "{:?}",
+            with_scratch_bypassed.decision
+        );
+    }
+
+    #[test]
     fn evaluate_pre_tool_use_denies_jj_edit_on_described_commit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj edit main".to_owned(),
                 cwd: None,
@@ -456,6 +515,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![ws1, ws2.clone()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::RunCommand {
                 command_line: "(cd ../ws3 && jj edit a) && jj edit -R ../ws1 b && jj edit c"
                     .to_owned(),
@@ -481,6 +541,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: PathBuf::from("src/test.rs"),
                 edit: FileEdit::Overwrite("pub fn test_fn() {}\n".to_owned()),
@@ -507,6 +568,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::RunCommand {
                 command_line: "jj edit main".to_owned(),
                 cwd: None,
@@ -542,6 +604,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![workspace],
             agent_owned_dir: Some(artifacts),
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: target_in_artifacts,
                 edit: FileEdit::Overwrite(bad_code.to_owned()),
@@ -574,6 +637,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![workspace],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: outside_file,
                 edit: FileEdit::Overwrite(bad_code.to_owned()),
@@ -608,6 +672,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: file_path,
                 edit: FileEdit::Append(edit_code.to_owned()),
@@ -651,6 +716,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: file_path,
                 edit: FileEdit::Overwrite(replacement_code.to_owned()),
@@ -693,6 +759,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: file_path,
                 edit: FileEdit::Overwrite(replacement_code.to_owned()),
@@ -719,6 +786,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: file_path,
                 edit: FileEdit::Append(
@@ -833,6 +901,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: service_path,
                 edit: FileEdit::Overwrite(edited_service),
@@ -886,6 +955,7 @@ mod tests {
         let event = PreToolUseEvent {
             workspace_paths: vec![root.to_path_buf()],
             agent_owned_dir: None,
+            scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
                 path: root.join("src/core.rs"),
                 edit: FileEdit::Overwrite(

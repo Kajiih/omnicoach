@@ -4,7 +4,7 @@ architecture_component!(Cli);
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -158,6 +158,10 @@ struct CommandArgs {
     /// Validate command under sandbox-bypass rules
     #[arg(long)]
     bypass_sandbox: bool,
+
+    /// Active session scratch directory for scratch-scoped command rules
+    #[arg(long, value_name = "PATH")]
+    scratch_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -276,7 +280,13 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
             } else {
                 SandboxMode::Sandboxed
             };
-            run_command_check(&command, sandbox_mode, &config, cli.format)
+            run_command_check(
+                &command,
+                sandbox_mode,
+                args.scratch_dir.as_deref(),
+                &config,
+                cli.format,
+            )
         }
         DomainCommand::Graph(args) => {
             let config = load(
@@ -382,11 +392,15 @@ fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> any
 fn run_command_check(
     command: &str,
     sandbox_mode: SandboxMode,
+    scratch_dir: Option<&Path>,
     config: &Config,
     format: OutputFormat,
 ) -> anyhow::Result<u8> {
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let context = CommandContext::new(working_dir).with_sandbox_mode(sandbox_mode);
+    let mut context = CommandContext::new(working_dir).with_sandbox_mode(sandbox_mode);
+    if let Some(dir) = scratch_dir {
+        context = context.with_scratch_dir(dir);
+    }
     let diagnostics = run_command_lint(command, config, &context);
     render_command_diagnostics(&diagnostics, format)
 }
@@ -528,6 +542,8 @@ mod tests {
     #[case::command_clean(&["omnicoach", "--select", "command", "command", "--cmd", "cargo test"], EXIT_SUCCESS)]
     #[case::command_pipeline_sandboxed(&["omnicoach", "--select", "unsandboxed-shell-pipeline", "command", "--cmd", "jj status | head -n 5"], EXIT_SUCCESS)]
     #[case::command_pipeline_bypass_sandbox(&["omnicoach", "--select", "unsandboxed-shell-pipeline", "command", "--bypass-sandbox", "--cmd", "jj status | head -n 5"], EXIT_VIOLATIONS)]
+    #[case::command_rm_without_scratch_dir(&["omnicoach", "--select", "rm-in-scratch", "command", "--cmd", "rm -f /session/scratch/status.txt"], EXIT_SUCCESS)]
+    #[case::command_rm_with_scratch_dir(&["omnicoach", "--select", "rm-in-scratch", "command", "--scratch-dir", "/session/scratch", "--cmd", "rm -f /session/scratch/status.txt"], EXIT_VIOLATIONS)]
     #[case::command_missing_cmd(&["omnicoach", "command"], EXIT_ERROR)]
     #[case::unknown_flag(&["omnicoach", "--unknown-flag"], EXIT_ERROR)]
     #[case::invalid_selector(&["omnicoach", "--select", "not-a-valid-selector", "command", "--cmd", "cargo test"], EXIT_ERROR)]

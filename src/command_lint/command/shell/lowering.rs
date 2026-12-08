@@ -15,7 +15,8 @@ use brush_parser::{ParserOptions, TokenizerOptions};
 
 use super::super::model::{
     CommandArg, CommandPipeline, CommandRedirect, EnvAssignment, InterceptedCommand,
-    PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellScope, WorkingDirState,
+    PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellScope, WordExpansion,
+    WorkingDirState,
 };
 use super::super::wrappers::{CdEffect, classify_cd_effect};
 use super::ast_spans::{
@@ -57,8 +58,14 @@ fn parse_script_into(
     stdout_diverted: bool,
     out: &mut LoweredSink,
 ) -> bool {
-    let parser_options = ParserOptions::default();
-    let tokenizer_options = TokenizerOptions::default();
+    let parser_options = ParserOptions {
+        enable_extended_globbing: false,
+        ..ParserOptions::default()
+    };
+    let tokenizer_options = TokenizerOptions {
+        enable_extended_globbing: false,
+        ..TokenizerOptions::default()
+    };
     let Ok(tokens) = brush_parser::tokenize_str_with_options(source, &tokenizer_options) else {
         return false;
     };
@@ -613,7 +620,7 @@ impl ScriptWalker<'_> {
                             arguments.push(CommandArg {
                                 text: full_word.value.clone(),
                                 span: assigned.span,
-                                has_expansion: assigned.value.is_dynamic(),
+                                expansion: assigned.value.expansion,
                                 static_prefix_len,
                             });
                         }
@@ -633,7 +640,7 @@ impl ScriptWalker<'_> {
                 arguments.push(CommandArg {
                     text: String::new(),
                     span,
-                    has_expansion: true,
+                    expansion: WordExpansion::Dynamic,
                     static_prefix_len: 0,
                 });
                 let pushed = push_unique_scope(sink.scopes, ShellScope::ProcessSubstitution);
@@ -678,7 +685,11 @@ impl ScriptWalker<'_> {
                 let value = CommandArg {
                     text: String::new(),
                     span: value_span,
-                    has_expansion,
+                    expansion: if has_expansion {
+                        WordExpansion::Dynamic
+                    } else {
+                        WordExpansion::Static
+                    },
                     static_prefix_len: 0,
                 };
                 (full_span, value)
@@ -857,7 +868,7 @@ impl ScriptWalker<'_> {
             return CommandArg {
                 text: raw.to_owned(),
                 span,
-                has_expansion: true,
+                expansion: WordExpansion::Dynamic,
                 static_prefix_len: 0,
             };
         };
@@ -874,7 +885,7 @@ impl ScriptWalker<'_> {
             sink,
         );
         if brace_raw_offset.is_some() {
-            builder.mark_expansion_at_start_if_unmarked();
+            builder.promote_brace_expansion();
         }
         builder.finish(span)
     }
@@ -890,34 +901,43 @@ impl ScriptWalker<'_> {
     ) {
         for piece_with_source in pieces {
             match &piece_with_source.piece {
-                WordPiece::Text(text) => {
-                    if in_double_quotes {
-                        builder.push_static(text);
-                    } else {
-                        let glob_offset = text.find(['*', '?', '[']);
-                        let brace_offset = brace_raw_offset
-                            .filter(|raw_off| {
-                                (piece_with_source.start_index..piece_with_source.end_index)
-                                    .contains(raw_off)
-                            })
-                            .map(|raw_off| raw_off - piece_with_source.start_index);
-                        let expansion_offset =
-                            [glob_offset, brace_offset].into_iter().flatten().min();
-                        if let Some(offset) = expansion_offset {
-                            builder.push_static_and_expansion_tail(text, offset);
-                        } else {
-                            builder.push_static(text);
-                        }
-                    }
-                }
-                WordPiece::SingleQuotedText(text) | WordPiece::AnsiCQuotedText(text) => {
+                WordPiece::Text(text) if in_double_quotes => builder.push_static(text),
+                WordPiece::Text(text) => Self::push_unquoted_text_piece(
+                    text,
+                    piece_with_source.start_index..piece_with_source.end_index,
+                    brace_raw_offset,
+                    builder,
+                ),
+                WordPiece::SingleQuotedText(text) => {
                     builder.push_static(text);
+                }
+                WordPiece::AnsiCQuotedText(text) => {
+                    if text.contains('\\') {
+                        builder.push_expansion(
+                            raw_word,
+                            piece_with_source.start_index,
+                            piece_with_source.end_index,
+                        );
+                    } else {
+                        builder.push_static(text);
+                    }
                 }
                 WordPiece::EscapeSequence(seq) => {
                     builder.push_static(seq.strip_prefix('\\').unwrap_or(seq));
                 }
-                WordPiece::DoubleQuotedSequence(inner)
-                | WordPiece::GettextDoubleQuotedSequence(inner) => {
+                WordPiece::DoubleQuotedSequence(inner) => {
+                    Self::collect_word_pieces(
+                        inner,
+                        word_byte_start,
+                        raw_word,
+                        true,
+                        None,
+                        builder,
+                        sink.as_deref_mut(),
+                    );
+                }
+                WordPiece::GettextDoubleQuotedSequence(inner) => {
+                    builder.mark_dynamic_here();
                     Self::collect_word_pieces(
                         inner,
                         word_byte_start,
@@ -934,23 +954,12 @@ impl ScriptWalker<'_> {
                         piece_with_source.start_index,
                         piece_with_source.end_index,
                     );
-                    if let Some(sink) = sink.as_deref_mut() {
-                        // `$(` is 2 ASCII bytes before `inner_script`.
-                        let inner_base = word_byte_start + piece_with_source.start_index + 2;
-                        let pushed =
-                            push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
-                        let _ = parse_script_into(
-                            inner_script,
-                            inner_base,
-                            sink.scopes,
-                            sink.cwd,
-                            true,
-                            sink.out,
-                        );
-                        if pushed {
-                            sink.scopes.pop();
-                        }
-                    }
+                    // `$(` is 2 ASCII bytes before `inner_script`.
+                    Self::lower_command_substitution(
+                        inner_script,
+                        word_byte_start + piece_with_source.start_index + 2,
+                        sink.as_deref_mut(),
+                    );
                 }
                 WordPiece::BackquotedCommandSubstitution(inner_script) => {
                     builder.push_expansion(
@@ -958,23 +967,12 @@ impl ScriptWalker<'_> {
                         piece_with_source.start_index,
                         piece_with_source.end_index,
                     );
-                    if let Some(sink) = sink.as_deref_mut() {
-                        // `` ` `` is 1 ASCII byte before `inner_script`.
-                        let inner_base = word_byte_start + piece_with_source.start_index + 1;
-                        let pushed =
-                            push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
-                        let _ = parse_script_into(
-                            inner_script,
-                            inner_base,
-                            sink.scopes,
-                            sink.cwd,
-                            true,
-                            sink.out,
-                        );
-                        if pushed {
-                            sink.scopes.pop();
-                        }
-                    }
+                    // `` ` `` is 1 ASCII byte before `inner_script`.
+                    Self::lower_command_substitution(
+                        inner_script,
+                        word_byte_start + piece_with_source.start_index + 1,
+                        sink.as_deref_mut(),
+                    );
                 }
                 WordPiece::ParameterExpansion(_)
                 | WordPiece::ArithmeticExpression(_)
@@ -988,11 +986,52 @@ impl ScriptWalker<'_> {
             }
         }
     }
+
+    fn push_unquoted_text_piece(
+        text: &str,
+        piece_range: std::ops::Range<usize>,
+        brace_raw_offset: Option<usize>,
+        builder: &mut WordBuilder,
+    ) {
+        let glob_offset = text.find(['*', '?', '[']);
+        let brace_offset = brace_raw_offset
+            .filter(|raw_off| piece_range.contains(raw_off))
+            .map(|raw_off| raw_off - piece_range.start);
+        let expansion_offset = [glob_offset, brace_offset].into_iter().flatten().min();
+        if let Some(offset) = expansion_offset {
+            builder.push_static_and_expansion_tail(text, offset);
+        } else {
+            builder.push_static(text);
+        }
+    }
+
+    fn lower_command_substitution(
+        inner_script: &str,
+        inner_base: usize,
+        sink: Option<&mut NestedSink<'_>>,
+    ) {
+        let Some(sink) = sink else {
+            return;
+        };
+        let pushed = push_unique_scope(sink.scopes, ShellScope::CommandSubstitution);
+        let _ = parse_script_into(
+            inner_script,
+            inner_base,
+            sink.scopes,
+            sink.cwd,
+            true,
+            sink.out,
+        );
+        if pushed {
+            sink.scopes.pop();
+        }
+    }
 }
 
 struct WordBuilder {
     text: String,
     first_expansion_offset: Option<usize>,
+    expansion: WordExpansion,
 }
 
 impl WordBuilder {
@@ -1000,6 +1039,7 @@ impl WordBuilder {
         Self {
             text: String::with_capacity(capacity),
             first_expansion_offset: None,
+            expansion: WordExpansion::Static,
         }
     }
 
@@ -1007,32 +1047,43 @@ impl WordBuilder {
         self.text.push_str(piece);
     }
 
+    /// Records an unquoted split at `split_offset` as `GlobOnly`; when `brace_raw_offset` was
+    /// present, `parse_word_at_span` subsequently promotes `expansion` to `Dynamic` via
+    /// [`Self::promote_brace_expansion`].
     fn push_static_and_expansion_tail(&mut self, text: &str, split_offset: usize) {
         let prefix = text.get(..split_offset).unwrap_or("");
         let rest = text.get(split_offset..).unwrap_or(text);
         self.text.push_str(prefix);
-        self.first_expansion_offset.get_or_insert(self.text.len());
+        self.record_expansion(self.text.len(), WordExpansion::GlobOnly);
         self.text.push_str(rest);
     }
 
-    fn mark_expansion_at_start_if_unmarked(&mut self) {
-        self.first_expansion_offset.get_or_insert(0);
+    fn promote_brace_expansion(&mut self) {
+        self.record_expansion(0, WordExpansion::Dynamic);
+    }
+
+    fn mark_dynamic_here(&mut self) {
+        self.record_expansion(self.text.len(), WordExpansion::Dynamic);
     }
 
     fn push_expansion(&mut self, raw_word: &str, start_index: usize, end_index: usize) {
-        self.first_expansion_offset.get_or_insert(self.text.len());
+        self.record_expansion(self.text.len(), WordExpansion::Dynamic);
         if let Some(raw_slice) = raw_word.get(start_index..end_index) {
             self.text.push_str(raw_slice);
         }
     }
 
+    fn record_expansion(&mut self, offset: usize, kind: WordExpansion) {
+        self.first_expansion_offset.get_or_insert(offset);
+        self.expansion = self.expansion.max(kind);
+    }
+
     fn finish(self, span: SourceSpan) -> CommandArg {
-        let has_expansion = self.first_expansion_offset.is_some();
         let static_prefix_len = self.first_expansion_offset.unwrap_or(self.text.len());
         CommandArg {
             text: self.text,
             span,
-            has_expansion,
+            expansion: self.expansion,
             static_prefix_len,
         }
     }

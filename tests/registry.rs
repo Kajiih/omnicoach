@@ -444,7 +444,7 @@ fn test_rule_files_and_consts_are_named_after_their_rule() {
 }
 
 /// The verbs a suggestion may open with (guide §2.4).
-const SUGGESTION_VERBS: [&str; 28] = [
+const SUGGESTION_VERBS: [&str; 29] = [
     "Wrap",
     "Replace",
     "Rename",
@@ -473,6 +473,7 @@ const SUGGESTION_VERBS: [&str; 28] = [
     "Read",
     "Edit",
     "Run",
+    "Leave",
 ];
 /// Verbs that describe the fix; a summary states the fact and a rationale explains the harm.
 const FIX_VERBS: [&str; 5] = ["use", "replace", "add", "rename", "remove"];
