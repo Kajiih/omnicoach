@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::command_lint::contract::SandboxMode;
 
-/// The agent is about to run a tool call, which the hook may deny.
+/// The agent is about to run a tool call, which the hook may deny, force-ask, or auto-approve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PreToolUseEvent {
     /// Workspace roots open in the agent; the first one resolves relative paths.
@@ -68,6 +68,11 @@ pub(super) enum PreToolDecision {
     /// The hook found no policy violation; adapters should delegate to the agent's normal
     /// permission flow rather than bypassing user approval prompts.
     NoObjection,
+    /// Opt-in hook policy verified the tool call as safe for automatic approval within the
+    /// sandbox, bypassing default review prompts (non-overridable harness gates still apply).
+    AutoApprove,
+    /// Opt-in hook policy requires explicit user confirmation before executing the tool call.
+    ForceAsk { reason: String },
     /// The tool call violates a command rule and must be blocked with coaching feedback.
     Deny { reason: String },
 }

@@ -1,13 +1,13 @@
 //! Zero-copy declarative CLI option and positional classification over [`CommandArg`] slices.
 
-use super::model::{CommandArg, InterceptedCommand};
+use super::model::{CommandArg, InterceptedCommand, WordExpansion};
 use crate::diagnostic::SourceSpan;
 
 const OPTION_TERMINATOR: &str = "--";
 
 /// How a CLI scanner handles options that appear after the first positional operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::command_lint) enum OptionOrder {
+pub enum OptionOrder {
     /// GNU / `clap` style: options and positional operands may be freely interleaved until `--`.
     Permute,
     /// POSIX / subcommand-prefix style: the first positional operand ends option scanning,
@@ -76,6 +76,7 @@ impl CliSpec {
             long_optional_values: &[],
             abort_shorts: self.abort_shorts,
             abort_longs: self.abort_longs,
+            allow_glob_positionals: false,
         }
     }
 }
@@ -86,32 +87,36 @@ impl CliSpec {
 /// [`OptionOrder::StopAtFirstPositional`]) must appear in the allowlist and carry a static,
 /// well-formed value when required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::command_lint) struct StrictCliSpec {
+pub struct StrictCliSpec {
     /// Whether option scanning continues past positional arguments (`Permute`) or stops at the
     /// first positional (`StopAtFirstPositional`).
-    pub(in crate::command_lint) order: OptionOrder,
+    pub(crate) order: OptionOrder,
     /// Single-character boolean short flags allowed without a value (for example `"LPe@"`).
-    pub(in crate::command_lint) short_flags: &'static str,
+    pub(crate) short_flags: &'static str,
     /// Single-character short options that consume a required value (for example `"ne"`).
-    pub(in crate::command_lint) short_values: &'static str,
+    pub(crate) short_values: &'static str,
     /// Single-character short options that accept an optional attached suffix in the same token
     /// (for example `"i"` for `sed -i[SUFFIX]`), never consuming a following separate token.
-    pub(in crate::command_lint) short_optional_values: &'static str,
+    pub(crate) short_optional_values: &'static str,
     /// Long boolean flag names without leading `--` allowed without a value (for example
     /// `&["quiet", "silent"]`).
-    pub(in crate::command_lint) long_flags: &'static [&'static str],
+    pub(crate) long_flags: &'static [&'static str],
     /// Long option names without leading `--` that consume a required value (for example
     /// `&["lines", "expression"]`).
-    pub(in crate::command_lint) long_values: &'static [&'static str],
+    pub(crate) long_values: &'static [&'static str],
     /// Long option names without leading `--` that accept an optional `=SUFFIX` value (for example
     /// `&["in-place"]` for `sed --in-place[=SUFFIX]`).
-    pub(in crate::command_lint) long_optional_values: &'static [&'static str],
+    pub(crate) long_optional_values: &'static [&'static str],
+    /// Whether `WordExpansion::GlobOnly` tokens with a non-empty, non-`-`-prefixed static prefix
+    /// are admitted as positional operands before `--`. Separate required option values remain
+    /// strictly static.
+    pub(crate) allow_glob_positionals: bool,
 }
 
 impl StrictCliSpec {
     /// Baseline empty `StrictCliSpec` (`Permute`, no allowed options) for `const` struct-update
     /// literals.
-    pub(in crate::command_lint) const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         order: OptionOrder::Permute,
         short_flags: "",
         short_values: "",
@@ -119,16 +124,14 @@ impl StrictCliSpec {
         long_flags: &[],
         long_values: &[],
         long_optional_values: &[],
+        allow_glob_positionals: false,
     };
 
     /// Classifies `arguments` under a closed-world allowlist, returning `None` on any unrecognized
     /// option, `=value` on a boolean long flag, malformed `--=value`, missing or dynamic separate
-    /// required option value, or dynamic token before option scanning ends.
+    /// required option value, or disallowed dynamic token before option scanning ends.
     #[must_use]
-    pub(in crate::command_lint) fn parse<'a>(
-        &self,
-        arguments: &'a [CommandArg],
-    ) -> Option<ParsedCli<'a>> {
+    pub(crate) fn parse<'a>(&self, arguments: &'a [CommandArg]) -> Option<ParsedCli<'a>> {
         parse_cli(self.as_schema(), arguments, OptionPolicy::Strict)
     }
 
@@ -145,6 +148,7 @@ impl StrictCliSpec {
             long_optional_values: self.long_optional_values,
             abort_shorts: "",
             abort_longs: &[],
+            allow_glob_positionals: self.allow_glob_positionals,
         }
     }
 }
@@ -217,7 +221,7 @@ pub(in crate::command_lint) enum FlagName<'a> {
 /// Borrowed classification of positional operands and option occurrences produced by
 /// [`CliSpec`] or [`StrictCliSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::command_lint) struct ParsedCli<'a> {
+pub struct ParsedCli<'a> {
     positionals: Vec<&'a CommandArg>,
     positional_indices: Vec<usize>,
     occurrences: Vec<OptionOccurrence<'a>>,
@@ -227,7 +231,7 @@ pub(in crate::command_lint) struct ParsedCli<'a> {
 impl<'a> ParsedCli<'a> {
     /// Positional arguments in command-line order, excluding recognized options and their values.
     #[must_use]
-    pub(in crate::command_lint) fn positionals(&self) -> &[&'a CommandArg] {
+    pub(crate) fn positionals(&self) -> &[&'a CommandArg] {
         &self.positionals
     }
 
@@ -317,10 +321,7 @@ impl<'a> ParsedCli<'a> {
 
     /// Returns `true` if `--` preceded or appeared at the `positional_ordinal`-th positional operand.
     #[must_use]
-    pub(in crate::command_lint) fn has_double_dash_before_positional(
-        &self,
-        positional_ordinal: usize,
-    ) -> bool {
+    pub(crate) fn has_double_dash_before_positional(&self, positional_ordinal: usize) -> bool {
         self.double_dash_positional_index
             .is_some_and(|dd| positional_ordinal >= dd)
     }
@@ -449,6 +450,7 @@ struct OptionSchema {
     long_optional_values: &'static [&'static str],
     abort_shorts: &'static str,
     abort_longs: &'static [&'static str],
+    allow_glob_positionals: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -486,7 +488,13 @@ fn parse_cli(
         }
 
         if policy == OptionPolicy::Strict && argument.is_dynamic() {
-            return None;
+            let allowed_glob_positional = schema.allow_glob_positionals
+                && argument.expansion == WordExpansion::GlobOnly
+                && !static_prefix.is_empty()
+                && !static_prefix.starts_with('-');
+            if !allowed_glob_positional {
+                return None;
+            }
         }
 
         let outcome = if let Some(after_dashes) = static_prefix.strip_prefix(OPTION_TERMINATOR) {
@@ -1474,5 +1482,45 @@ mod tests {
     fn test_cli_spec_abort_flag_before_terminating_option_still_aborts() {
         let cmd = InterceptedCommand::parse_all("python3 -V -c 'print(1)'").remove(0);
         assert_eq!(TEST_TERMINATING_SPEC.parse(&cmd.arguments), None);
+    }
+
+    const TEST_GLOB_STRICT_SPEC: StrictCliSpec = StrictCliSpec {
+        order: OptionOrder::StopAtFirstPositional,
+        short_flags: "rf",
+        short_values: "n",
+        allow_glob_positionals: true,
+        ..StrictCliSpec::DEFAULT
+    };
+
+    #[rstest::rstest]
+    #[case::prefixed_glob_allowed("rm -rf /tmp/cargo-mutants-*", Some(&["/tmp/cargo-mutants-*"][..]))]
+    #[case::glob_after_double_dash_allowed("rm -rf -- *.tmp", Some(&["*.tmp"][..]))]
+    #[case::unprefixed_glob_rejected_before_double_dash("rm -rf *.tmp", None)]
+    #[case::dash_prefixed_glob_rejected_before_double_dash("rm -rf -*", None)]
+    #[case::dynamic_var_rejected("rm -rf /tmp/$DIR", None)]
+    #[case::brace_expansion_rejected("rm -rf /tmp/{a,b}", None)]
+    #[case::glob_as_required_option_value_rejected("rm -n /tmp/foo* /tmp/bar", None)]
+    fn test_strict_cli_spec_allow_glob_positionals(
+        #[case] script: &str,
+        #[case] expected: Option<&[&str]>,
+    ) {
+        let cmd = InterceptedCommand::parse_all(script).remove(0);
+        let parsed = TEST_GLOB_STRICT_SPEC.parse(&cmd.arguments);
+        assert_eq!(
+            parsed.as_ref().map(positional_texts).as_deref(),
+            expected,
+            "script: `{script}`"
+        );
+    }
+
+    #[test]
+    fn test_strict_cli_spec_rejects_prefixed_glob_by_default() {
+        const STATIC_ONLY: StrictCliSpec = StrictCliSpec {
+            order: OptionOrder::StopAtFirstPositional,
+            short_flags: "rf",
+            ..StrictCliSpec::DEFAULT
+        };
+        let cmd = InterceptedCommand::parse_all("rm -rf /tmp/cargo-mutants-*").remove(0);
+        assert_eq!(STATIC_ONLY.parse(&cmd.arguments), None);
     }
 }

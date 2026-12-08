@@ -9,9 +9,10 @@ mod shell;
 mod wrappers;
 
 pub(super) use self::cli_args::{
-    CliSpec, FlagName, LastOptionValue, OptionOrder, ParsedCli, PreSubcommandSpec, StrictCliSpec,
-    SubcommandCliSchema, extract_leading_global_flags,
+    CliSpec, FlagName, LastOptionValue, PreSubcommandSpec, SubcommandCliSchema,
+    extract_leading_global_flags,
 };
+pub(crate) use self::cli_args::{OptionOrder, ParsedCli, StrictCliSpec};
 pub use self::model::{
     CommandArg, CommandRedirect, EnvAssignment, InterceptedCommand, RedirectKind, RedirectTarget,
     ShellScope, WordExpansion,

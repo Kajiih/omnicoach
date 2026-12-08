@@ -27,6 +27,7 @@ use crate::diagnostic::SourceSpan;
 /// Result of tokenizing and lowering a shell script.
 pub(super) struct LoweredScript {
     pub(super) has_syntax_error: bool,
+    pub(super) is_single_simple_command: bool,
     pub(super) commands: Vec<InterceptedCommand>,
     pub(super) pipelines: Vec<CommandPipeline>,
 }
@@ -34,7 +35,7 @@ pub(super) struct LoweredScript {
 /// Tokenizes and parses `source`, returning all extracted [`InterceptedCommand`]s and pipelines.
 pub(super) fn lower_script(source: &str) -> LoweredScript {
     let mut sink = LoweredSink::new();
-    let has_syntax_error = !parse_script_into(
+    let top_level_single = parse_script_into(
         source,
         0,
         &mut Vec::new(),
@@ -42,14 +43,18 @@ pub(super) fn lower_script(source: &str) -> LoweredScript {
         false,
         &mut sink,
     );
+    let has_syntax_error = top_level_single.is_none();
+    let is_single_simple_command = top_level_single == Some(true) && sink.commands.len() == 1;
     LoweredScript {
         has_syntax_error,
+        is_single_simple_command,
         commands: sink.commands,
         pipelines: sink.pipelines,
     }
 }
 
-/// Tokenizes and parses `source` into `out`, returning `true` when the script is valid shell syntax.
+/// Tokenizes and parses `source` into `out`, returning `Some(is_top_level_single_simple)` when
+/// the script is valid shell syntax, or `None` on tokenization/parse errors.
 fn parse_script_into(
     source: &str,
     base_byte_offset: usize,
@@ -57,7 +62,7 @@ fn parse_script_into(
     initial_cwd: &WorkingDirState,
     stdout_diverted: bool,
     out: &mut LoweredSink,
-) -> bool {
+) -> Option<bool> {
     let parser_options = ParserOptions {
         enable_extended_globbing: false,
         ..ParserOptions::default()
@@ -66,18 +71,35 @@ fn parse_script_into(
         enable_extended_globbing: false,
         ..TokenizerOptions::default()
     };
-    let Ok(tokens) = brush_parser::tokenize_str_with_options(source, &tokenizer_options) else {
-        return false;
-    };
-    let Ok(program) = brush_parser::parse_tokens(&tokens, &parser_options) else {
-        return false;
-    };
+    let tokens = brush_parser::tokenize_str_with_options(source, &tokenizer_options).ok()?;
+    let program = brush_parser::parse_tokens(&tokens, &parser_options).ok()?;
+    let is_single_simple = is_top_level_single_simple_command(&program);
 
     let context = LoweringContext::from_tokens(source, base_byte_offset, tokens, parser_options);
     let walker = ScriptWalker { context: &context };
     let mut cwd = initial_cwd.clone();
     walker.walk_program(&program, scopes, &mut cwd, stdout_diverted, out);
-    true
+    Some(is_single_simple)
+}
+
+const fn is_top_level_single_simple_command(program: &Program) -> bool {
+    let [list] = program.complete_commands.as_slice() else {
+        return false;
+    };
+    let [CompoundListItem(and_or, sep)] = list.0.as_slice() else {
+        return false;
+    };
+    if !matches!(sep, SeparatorOperator::Sequence) || !and_or.additional.is_empty() {
+        return false;
+    }
+    let pipeline = &and_or.first;
+    if pipeline.bang || pipeline.timed.is_some() {
+        return false;
+    }
+    matches!(
+        pipeline.seq.as_slice(),
+        [Command::Simple(simple)] if simple.word_or_name.is_some()
+    )
 }
 
 /// Accumulator for lowered commands and multi-stage pipelines that preserves internal indices when

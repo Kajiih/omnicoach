@@ -16,35 +16,59 @@ pub fn run_command_lint(
     config: &Config,
     context: &CommandContext,
 ) -> Vec<Diagnostic> {
-    run_with_client(raw_cmd, config, context, &JjCliClient)
+    let parsed = ParsedCommand::new(raw_cmd);
+    run_parsed_with_client(&parsed, config, context, &JjCliClient)
+}
+
+/// Evaluates all enabled command rules against an already-parsed [`ParsedCommand`] in `context`.
+#[must_use]
+pub(crate) fn run_command_lint_parsed(
+    parsed: &ParsedCommand,
+    config: &Config,
+    context: &CommandContext,
+) -> Vec<Diagnostic> {
+    run_parsed_with_client(parsed, config, context, &JjCliClient)
+}
+
+/// Evaluates all enabled command rules against an already-parsed [`ParsedCommand`] in `context`
+/// using an injected [`JjClient`] fake.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn run_command_lint_parsed_with(
+    parsed: &ParsedCommand,
+    config: &Config,
+    context: &CommandContext,
+    jj_client: &dyn JjClient,
+) -> Vec<Diagnostic> {
+    run_parsed_with_client(parsed, config, context, jj_client)
 }
 
 /// Evaluates all enabled command rules against `raw_cmd` in `context` using an injected
 /// [`JjClient`] fake.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn run_command_lint_with(
-    raw_cmd: &str,
-    config: &Config,
-    context: &CommandContext,
-    jj_client: &dyn JjClient,
-) -> Vec<Diagnostic> {
-    run_with_client(raw_cmd, config, context, jj_client)
-}
-
-fn run_with_client(
+fn run_command_lint_with(
     raw_cmd: &str,
     config: &Config,
     context: &CommandContext,
     jj_client: &dyn JjClient,
 ) -> Vec<Diagnostic> {
     let parsed = ParsedCommand::new(raw_cmd);
+    run_parsed_with_client(&parsed, config, context, jj_client)
+}
+
+fn run_parsed_with_client(
+    parsed: &ParsedCommand,
+    config: &Config,
+    context: &CommandContext,
+    jj_client: &dyn JjClient,
+) -> Vec<Diagnostic> {
     let env = CommandEnv::new(jj_client, context);
     let mut all_diagnostics = Vec::new();
 
     for rule in COMMAND_RULES {
         if config.is_rule_enabled(rule.declaration.name) {
-            all_diagnostics.extend(rule.check_command(&parsed, &env));
+            all_diagnostics.extend(rule.check_command(parsed, &env));
         }
     }
 

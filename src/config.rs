@@ -1,4 +1,5 @@
-//! Rule-selection and per-rule override configuration resolved from `.omnicoach.toml`.
+//! Rule-selection, per-rule override, and user-global hook approval configuration resolved from
+//! `.omnicoach.toml` or `~/.config/omnicoach/config.toml`.
 
 architecture_component!(Config);
 
@@ -18,11 +19,42 @@ pub struct Config {
     pub rule_overrides: HashMap<RuleName, RuleOverrides>,
     /// Project layout, path context (`test-patterns`, `source-roots`), and `[architecture]` settings.
     pub project: ProjectConfig,
+    /// Opt-in hook approval settings (default-disabled; stripped when loaded from a repository file).
+    pub hook: HookConfig,
     /// Per-file rule ignores: glob patterns paired with the rules they disable.
     pub per_file_ignores: Vec<(globset::GlobMatcher, HashSet<RuleName>)>,
     /// Problems that do not prevent loading, one message each, such as a `select` or
     /// `ignore` entry that changes no rule's outcome.
     pub warnings: Vec<String>,
+}
+
+/// Opt-in agent hook policy configuration.
+///
+/// `omnicoach hook` loads this section only from user-global configuration
+/// (`~/.config/omnicoach/config.toml` / `$XDG_CONFIG_HOME/omnicoach/config.toml`); repository
+/// `.omnicoach.toml` files have `[hook]` stripped with a warning, while `rule_selection` retains
+/// `[hook]` for explicit `ConfigOverrides::config_path` callers (such as `omnicoach command --config`
+/// validation).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HookConfig {
+    /// Approval automation settings for `rm`, `rmdir`, and `unlink` tool calls.
+    #[serde(default)]
+    pub rm: HookRmConfig,
+}
+
+/// Opt-in hook approval settings for `rm`, `rmdir`, and `unlink` tool calls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HookRmConfig {
+    /// Auto-approve strictly verified, standalone, sandboxed `rm`, `rmdir`, or `unlink` calls
+    /// targeting entries strictly beneath `/tmp` (and OS-owned `$TMPDIR`).
+    #[serde(default)]
+    pub auto_approve_in_tmp: bool,
+    /// Emit `force_ask` for any `rm`, `rmdir`, or `unlink` command that was neither denied by a
+    /// coaching rule nor auto-approved under `auto-approve-in-tmp`.
+    #[serde(default)]
+    pub force_ask_others: bool,
 }
 
 impl Config {

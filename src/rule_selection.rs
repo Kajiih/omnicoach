@@ -24,7 +24,7 @@ use crate::code_lint::project::{
     ArchitectureConfig, ArchitectureConfigError, CONFIG_FILE_NAME, ContextConfig, ProjectConfig,
     compile_glob,
 };
-use crate::config::Config;
+use crate::config::{Config, HookConfig};
 use crate::diagnostic::RuleName;
 use crate::diff::detect_vcs_at;
 use crate::paths::{lexical_normalize, resolve_against_cwd};
@@ -403,6 +403,7 @@ pub fn parse_config_with_overrides(
             root_dir: None,
             architecture: raw.architecture,
         },
+        hook: raw.hook,
         per_file_ignores,
         warnings,
     })
@@ -484,15 +485,48 @@ fn load_domain_config(
     overrides: &ConfigOverrides,
     domain: AnalyzedInput,
 ) -> Result<Config, ConfigError> {
-    let resolved = resolve_domain_config(start_directory, overrides, domain)?;
+    let global_config_path = default_global_config_path();
+    load_domain_config_with(
+        start_directory,
+        overrides,
+        domain,
+        global_config_path.as_deref(),
+    )
+}
+
+fn load_domain_config_with(
+    start_directory: &Path,
+    overrides: &ConfigOverrides,
+    domain: AnalyzedInput,
+    global_config_path: Option<&Path>,
+) -> Result<Config, ConfigError> {
+    let resolved =
+        resolve_domain_config_with(start_directory, overrides, domain, global_config_path)?;
     let mut config = parse_config_with_overrides(&resolved.content, overrides)?;
     config.project.root_dir = Some(resolved.root_dir);
+    if resolved.origin == ConfigOrigin::Repository && config.hook != HookConfig::default() {
+        config.hook = HookConfig::default();
+        config.warnings.push(
+            "`[hook]` settings in repository `.omnicoach.toml` are ignored; configure them in \
+             `~/.config/omnicoach/config.toml`"
+                .to_owned(),
+        );
+    }
     Ok(config)
 }
 
 struct ResolvedDomainConfig {
     content: String,
     root_dir: PathBuf,
+    origin: ConfigOrigin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigOrigin {
+    Global,
+    Explicit,
+    Repository,
+    None,
 }
 
 fn resolve_domain_config(
@@ -556,23 +590,40 @@ fn resolve_domain_config_with(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| lexical_normalize(start_directory), Path::to_path_buf);
-        return Ok(ResolvedDomainConfig { content, root_dir });
+        return Ok(ResolvedDomainConfig {
+            content,
+            root_dir,
+            origin: ConfigOrigin::Explicit,
+        });
     }
 
-    let candidate_paths: &[Option<&Path>] = match domain {
-        AnalyzedInput::Code => &[local_config_path.as_deref(), global_config_path],
-        AnalyzedInput::Command => &[global_config_path, local_config_path.as_deref()],
+    let candidates: &[(Option<&Path>, ConfigOrigin)] = match domain {
+        AnalyzedInput::Code => &[
+            (local_config_path.as_deref(), ConfigOrigin::Repository),
+            (global_config_path, ConfigOrigin::Global),
+        ],
+        AnalyzedInput::Command => &[
+            (global_config_path, ConfigOrigin::Global),
+            (local_config_path.as_deref(), ConfigOrigin::Repository),
+        ],
     };
 
-    for candidate in candidate_paths.iter().flatten() {
-        if let Some(content) = read_optional_config_at(candidate)? {
-            return Ok(ResolvedDomainConfig { content, root_dir });
+    for &(candidate, origin) in candidates {
+        if let Some(path) = candidate
+            && let Some(content) = read_optional_config_at(path)?
+        {
+            return Ok(ResolvedDomainConfig {
+                content,
+                root_dir,
+                origin,
+            });
         }
     }
 
     Ok(ResolvedDomainConfig {
         content: String::new(),
         root_dir,
+        origin: ConfigOrigin::None,
     })
 }
 
@@ -609,6 +660,8 @@ struct RawConfig {
     context: ContextConfig,
     #[serde(default)]
     architecture: Option<ArchitectureConfig>,
+    #[serde(default)]
+    hook: HookConfig,
 }
 
 fn rule_names(mut predicate: impl FnMut(ItemId) -> bool) -> HashSet<RuleName> {
@@ -1099,7 +1152,7 @@ mod tests {
               |
             1 | selct = ["testing"]
               | ^^^^^
-            unknown field `selct`, expected one of `select`, `ignore`, `per-file-ignores`, `rules`, `context`, `architecture`"#}
+            unknown field `selct`, expected one of `select`, `ignore`, `per-file-ignores`, `rules`, `context`, `architecture`, `hook`"#}
     )]
     #[case::unknown_context_key(
         "[context]\ntest-paterns = []",
@@ -1109,6 +1162,24 @@ mod tests {
             2 | test-paterns = []
               | ^^^^^^^^^^^^
             unknown field `test-paterns`, expected `test-patterns` or `source-roots`"}
+    )]
+    #[case::unknown_hook_key(
+        "[hook]\nunknown = true",
+        indoc::indoc! {r"
+            TOML parse error at line 2, column 1
+              |
+            2 | unknown = true
+              | ^^^^^^^
+            unknown field `unknown`, expected `rm`"}
+    )]
+    #[case::unknown_hook_rm_key(
+        "[hook.rm]\nauto-approve = true",
+        indoc::indoc! {r"
+            TOML parse error at line 2, column 1
+              |
+            2 | auto-approve = true
+              | ^^^^^^^^^^^^
+            unknown field `auto-approve`, expected `auto-approve-in-tmp` or `force-ask-others`"}
     )]
     #[case::forward_architecture_dependency(
         indoc::indoc! {r#"
@@ -1446,5 +1517,94 @@ mod tests {
         assert_eq!(mixed, caller_repo);
         assert_eq!(missing, caller_repo);
         assert_eq!(empty, caller_repo);
+    }
+
+    #[test]
+    fn hook_config_is_stripped_with_warning_for_repository_origin() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp_dir.path();
+        std::fs::write(
+            repo_dir.join(CONFIG_FILE_NAME),
+            indoc::indoc! {"
+                [hook.rm]
+                auto-approve-in-tmp = true
+                force-ask-others = true
+            "},
+        )
+        .expect("write repo config");
+
+        let from_repo = load_domain_config_with(
+            repo_dir,
+            &ConfigOverrides::default(),
+            AnalyzedInput::Command,
+            None,
+        )
+        .expect("load repo config");
+
+        assert_eq!(from_repo.hook, HookConfig::default());
+        assert_eq!(from_repo.warnings.len(), 1);
+        assert!(from_repo.warnings[0].contains("`[hook]`"));
+    }
+
+    #[rstest::rstest]
+    #[case::global(true)]
+    #[case::explicit(false)]
+    fn hook_config_is_honored_for_global_and_explicit_origin(#[case] use_global: bool) {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path();
+        let repo_dir = root.join("repo");
+        let config_path = root.join("trusted/omnicoach/config.toml");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir trusted");
+        std::fs::write(
+            &config_path,
+            indoc::indoc! {"
+                [hook.rm]
+                auto-approve-in-tmp = true
+                force-ask-others = true
+            "},
+        )
+        .expect("write trusted config");
+
+        let overrides = ConfigOverrides {
+            config_path: (!use_global).then(|| config_path.clone()),
+            ..ConfigOverrides::default()
+        };
+        let loaded = load_domain_config_with(
+            &repo_dir,
+            &overrides,
+            AnalyzedInput::Command,
+            use_global.then_some(config_path.as_path()),
+        )
+        .expect("load trusted config");
+
+        assert_eq!(
+            loaded.hook.rm,
+            crate::config::HookRmConfig {
+                auto_approve_in_tmp: true,
+                force_ask_others: true,
+            }
+        );
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn repo_config_with_default_hook_section_emits_no_warning() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp_dir.path();
+        std::fs::write(
+            repo_dir.join(CONFIG_FILE_NAME),
+            "[hook.rm]\nauto-approve-in-tmp = false\n",
+        )
+        .expect("write repo config");
+        let loaded = load_domain_config_with(
+            repo_dir,
+            &ConfigOverrides::default(),
+            AnalyzedInput::Command,
+            None,
+        )
+        .expect("load repo config");
+        assert_eq!(loaded.hook, HookConfig::default());
+        assert_eq!(loaded.warnings, Vec::<String>::new());
     }
 }

@@ -22,6 +22,14 @@ pub fn is_rooted_path(path: &Path) -> bool {
     path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
 }
 
+/// Returns `true` if `path` contains a raw `..` (`Component::ParentDir`) segment before lexical
+/// normalization.
+#[must_use]
+pub fn has_parent_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == Component::ParentDir)
+}
+
 /// Resolves `path` against `cwd` when `path` is relative, normalizing `.` and `..` lexically.
 #[must_use]
 pub fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
@@ -29,6 +37,17 @@ pub fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
         || lexical_normalize(path),
         |base| lexical_normalize(&base.join(path)),
     )
+}
+
+/// Resolves `path` lexically, ignoring `cwd` when `path` is rooted and returning `None` when
+/// `path` is relative and no `cwd` base is available.
+#[must_use]
+pub fn try_resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if is_rooted_path(path) {
+        Some(lexical_normalize(path))
+    } else {
+        cwd.map(|base| resolve_against_cwd(path, Some(base)))
+    }
 }
 
 /// Returns `true` when lexically normalized `candidate` is equal to or nested beneath lexically
@@ -113,6 +132,32 @@ mod tests {
             resolve_against_cwd(Path::new(input), cwd.map(Path::new)),
             PathBuf::from(expected)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::rooted_without_cwd("/other/../tmp", None, Some("/tmp"))]
+    #[case::rooted_ignores_cwd("/other/../tmp", Some("/repo"), Some("/tmp"))]
+    #[case::relative_with_cwd("src/../tests", Some("/repo"), Some("/repo/tests"))]
+    #[case::relative_without_cwd("src/lib.rs", None, None)]
+    fn test_try_resolve_against_cwd(
+        #[case] input: &str,
+        #[case] cwd: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            try_resolve_against_cwd(Path::new(input), cwd.map(Path::new)),
+            expected.map(PathBuf::from)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::plain_abs("/tmp/work", false)]
+    #[case::cur_dir("/tmp/./work", false)]
+    #[case::parent_dir("/tmp/link/..", true)]
+    #[case::leading_parent("../work", true)]
+    #[case::dotdot_in_name("/tmp/foo..bar", false)]
+    fn test_has_parent_dir_component(#[case] input: &str, #[case] expected: bool) {
+        assert_eq!(has_parent_dir_component(Path::new(input)), expected);
     }
 
     #[rstest::rstest]

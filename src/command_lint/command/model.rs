@@ -142,7 +142,7 @@ impl CommandArg {
 
     /// Leading prefix of [`Self::text`] that precedes any shell expansion.
     #[must_use]
-    pub(in crate::command_lint) fn static_prefix(&self) -> &str {
+    pub(crate) fn static_prefix(&self) -> &str {
         self.text
             .get(..self.static_prefix_len)
             .unwrap_or(&self.text)

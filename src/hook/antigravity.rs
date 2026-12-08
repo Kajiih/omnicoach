@@ -1,8 +1,9 @@
 //! Adapter for Antigravity agent lifecycle hooks (`hooks.json`).
 //!
-//! Antigravity's `PreToolUse` hook can only allow or deny a tool call; it cannot return text to
-//! the model. Code lint warnings on a file edit are therefore queued in the conversation's
-//! artifact directory and injected as an ephemeral message on the next `PreInvocation`.
+//! Antigravity's `PreToolUse` hook returns a permission decision (`deny`, `force_ask`,
+//! `auto_approve`, or empty stdout for no objection) and cannot attach non-blocking text on a file
+//! edit. Code lint warnings on a file edit are therefore queued in the conversation's artifact
+//! directory and injected as an ephemeral message on the next `PreInvocation`.
 
 use std::path::{Path, PathBuf};
 
@@ -112,9 +113,17 @@ fn serialize_pre_tool_decision(
 ) -> Result<String, AntigravityProtocolError> {
     match decision {
         PreToolDecision::NoObjection => Ok(String::new()),
+        PreToolDecision::AutoApprove => Ok(serde_json::to_string(&WirePreToolResult {
+            decision: "auto_approve",
+            reason: None,
+        })?),
+        PreToolDecision::ForceAsk { reason } => Ok(serde_json::to_string(&WirePreToolResult {
+            decision: "force_ask",
+            reason: Some(reason),
+        })?),
         PreToolDecision::Deny { reason } => Ok(serde_json::to_string(&WirePreToolResult {
             decision: "deny",
-            reason,
+            reason: Some(reason),
         })?),
     }
 }
@@ -459,7 +468,8 @@ struct ReplacementChunkArgs {
 #[serde(rename_all = "camelCase")]
 struct WirePreToolResult<'a> {
     decision: &'static str,
-    reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -886,6 +896,25 @@ mod tests {
         let serialized = serialize_pre_tool_decision(&PreToolDecision::NoObjection)
             .expect("serialization succeeds");
         assert_eq!(serialized, "");
+    }
+
+    #[test]
+    fn serialize_pre_tool_decision_auto_approve_omits_reason() {
+        let serialized = serialize_pre_tool_decision(&PreToolDecision::AutoApprove)
+            .expect("serialization succeeds");
+        assert_eq!(serialized, r#"{"decision":"auto_approve"}"#);
+    }
+
+    #[test]
+    fn serialize_pre_tool_decision_force_ask() {
+        let serialized = serialize_pre_tool_decision(&PreToolDecision::ForceAsk {
+            reason: "confirm delete".to_owned(),
+        })
+        .expect("serialization succeeds");
+        assert_eq!(
+            serialized,
+            r#"{"decision":"force_ask","reason":"confirm delete"}"#
+        );
     }
 
     #[test]

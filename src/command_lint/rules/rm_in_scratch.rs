@@ -7,7 +7,7 @@ use crate::command_lint::command::{
 };
 use crate::command_lint::contract::{CommandEnv, CommandRule};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
-use crate::paths::{is_rooted_path, lexical_normalize, path_is_within, resolve_against_cwd};
+use crate::paths::{path_is_within, resolve_against_cwd, try_resolve_against_cwd};
 use crate::rule_declaration::{
     Classification, CommandExample, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc,
     RuleOptions, Topic,
@@ -137,7 +137,7 @@ fn operand_targets_scratch(
     match arg.expansion {
         WordExpansion::Static => {
             !arg.text.is_empty()
-                && resolve_operand_path(Path::new(&arg.text), effective_cwd)
+                && try_resolve_against_cwd(Path::new(&arg.text), effective_cwd)
                     .is_some_and(|resolved| path_is_within(&resolved, normalized_scratch))
         }
         WordExpansion::GlobOnly => {
@@ -148,21 +148,13 @@ fn operand_targets_scratch(
             let resolved_anchor = match prefix.rfind('/') {
                 Some(0) => Some(PathBuf::from("/")),
                 Some(slash_index) => {
-                    resolve_operand_path(Path::new(&prefix[..slash_index]), effective_cwd)
+                    try_resolve_against_cwd(Path::new(&prefix[..slash_index]), effective_cwd)
                 }
                 None => effective_cwd.map(Path::to_path_buf),
             };
             resolved_anchor.is_some_and(|resolved| path_is_within(&resolved, normalized_scratch))
         }
         WordExpansion::Dynamic => false,
-    }
-}
-
-fn resolve_operand_path(path: &Path, effective_cwd: Option<&Path>) -> Option<PathBuf> {
-    if is_rooted_path(path) {
-        Some(lexical_normalize(path))
-    } else {
-        effective_cwd.map(|cwd| resolve_against_cwd(path, Some(cwd)))
     }
 }
 

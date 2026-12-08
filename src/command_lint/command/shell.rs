@@ -18,6 +18,7 @@ const COMMAND_CONTEXT_NAME: &str = "<command>";
 pub struct ParsedCommand {
     source: String,
     has_syntax_error: bool,
+    is_single_simple_command: bool,
     commands: Vec<InterceptedCommand>,
     pipelines: Vec<CommandPipeline>,
 }
@@ -34,6 +35,7 @@ impl ParsedCommand {
             Self {
                 source: raw_command.to_string(),
                 has_syntax_error: lowered.has_syntax_error,
+                is_single_simple_command: lowered.is_single_simple_command,
                 commands: lowered.commands,
                 pipelines: lowered.pipelines,
             }
@@ -43,6 +45,7 @@ impl ParsedCommand {
             Self {
                 source: raw_command.to_string(),
                 has_syntax_error: true,
+                is_single_simple_command: false,
                 commands: Vec::new(),
                 pipelines: Vec::new(),
             }
@@ -66,6 +69,23 @@ impl ParsedCommand {
     #[must_use]
     pub fn commands(&self) -> &[InterceptedCommand] {
         &self.commands
+    }
+
+    /// Returns the sole top-level simple command when this script parsed cleanly as a single
+    /// synchronous, un-negated, un-timed simple command with a program word and no nested lowered
+    /// simple command invocations.
+    ///
+    /// Substitutions that do not lower to a nested command (such as empty `$( )`, redirect-only
+    /// `$(> file)`, unparseable substitution bodies, or unwalked expansions inside heredocs,
+    /// `${x:-$(...)}`, or `$(( ... ))`) still return `Some`; callers that require no hidden side
+    /// effects must also inspect `env_assignments`, `redirects`, and [`super::model::WordExpansion`].
+    ///
+    /// Returns `None` on `wasm32-unknown-unknown`, where shell parsing is stubbed.
+    #[must_use]
+    pub(crate) fn single_simple_command(&self) -> Option<&InterceptedCommand> {
+        self.is_single_simple_command
+            .then(|| self.commands.first())
+            .flatten()
     }
 
     /// All multi-stage shell pipelines (`a | b`, `a |& b`) extracted in execution order.
@@ -605,6 +625,39 @@ mod tests {
         assert_eq!(
             glob_parsed.commands()[0].env_assignments[0].value.expansion,
             WordExpansion::Dynamic
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::standalone_simple("rm -rf /tmp/build", Some("rm"))]
+    #[case::trailing_semicolon("rm -f /tmp/a;", Some("rm"))]
+    #[case::empty_input("", None)]
+    #[case::comment_only("# just a comment", None)]
+    #[case::syntax_error(r#"rm "/tmp/unterminated"#, None)]
+    #[case::two_lines("FOO=1\nrm /tmp/a", None)]
+    #[case::semicolon_chain("FOO=1; rm /tmp/a", None)]
+    #[case::background_job("rm /tmp/a &", None)]
+    #[case::and_chain("rm /tmp/a && true", None)]
+    #[case::or_chain("rm /tmp/a || true", None)]
+    #[case::negated("! rm /tmp/a", None)]
+    #[case::timed("time rm /tmp/a", None)]
+    #[case::pipeline("rm /tmp/a | cat", None)]
+    #[case::subshell("(rm /tmp/a)", None)]
+    #[case::brace_group("{ rm /tmp/a; }", None)]
+    #[case::if_clause("if true; then rm /tmp/a; fi", None)]
+    #[case::redirect_only_with_proc_sub("> /workspace/important.rs < <(rm /tmp/a)", None)]
+    #[case::assignment_only_with_cmd_sub("X=$(rm /tmp/a) > /workspace/important.rs", None)]
+    #[case::nested_command_sub("rm /tmp/$(echo a)", None)]
+    #[case::nested_backtick_sub("rm /tmp/`echo a`", None)]
+    #[case::nested_process_sub("rm <(echo a)", None)]
+    fn test_single_simple_command(#[case] script: &str, #[case] expected: Option<&str>) {
+        let parsed = ParsedCommand::new(script);
+        assert_eq!(
+            parsed
+                .single_simple_command()
+                .map(InterceptedCommand::program_name),
+            expected,
+            "script: `{script}`"
         );
     }
 

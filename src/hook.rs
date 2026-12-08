@@ -3,6 +3,7 @@
 architecture_component!(Hook);
 
 mod antigravity;
+mod approval;
 mod event;
 mod runner;
 mod virtual_edit;

@@ -5,15 +5,20 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use super::approval::evaluate_rm_policy;
 use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, ToolCallPayload};
 use super::virtual_edit::{VirtualFile, apply_virtual_edit};
 use super::warning_queue::QueuedWarning;
 use crate::code_lint::runner::{lint_virtual_file, lint_virtual_file_for_rules};
+use crate::command_lint::command::ParsedCommand;
 use crate::command_lint::contract::{CommandContext, SandboxMode};
-use crate::command_lint::runner::run_command_lint;
+use crate::command_lint::runner::run_command_lint_parsed;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Language, RuleName};
-use crate::paths::{lexical_normalize, path_is_within, resolve_against_cwd};
+use crate::paths::{
+    has_parent_dir_component, is_rooted_path, lexical_normalize, path_is_within,
+    resolve_against_cwd,
+};
 use crate::rule_selection::{
     ConfigOverrides, discover_project_root, load_command_config_from_root, load_config_from_root,
 };
@@ -31,12 +36,12 @@ pub(super) struct ToolCallOutcome {
 
 /// Evaluates a tool call against the repository on disk.
 pub(super) fn evaluate_pre_tool_use(event: &PreToolUseEvent) -> ToolCallOutcome {
-    evaluate_pre_tool_use_with_runner(event, run_command_lint)
+    evaluate_pre_tool_use_with_runner(event, run_command_lint_parsed)
 }
 
 fn evaluate_pre_tool_use_with_runner(
     event: &PreToolUseEvent,
-    run_lint: impl FnOnce(&str, &Config, &CommandContext) -> Vec<Diagnostic>,
+    run_lint: impl FnOnce(&ParsedCommand, &Config, &CommandContext) -> Vec<Diagnostic>,
 ) -> ToolCallOutcome {
     match &event.payload {
         ToolCallPayload::RunCommand {
@@ -71,41 +76,70 @@ fn check_command(
     sandbox_mode: SandboxMode,
     scratch_dir: Option<&Path>,
     workspace_paths: &[PathBuf],
-    run_lint: impl FnOnce(&str, &Config, &CommandContext) -> Vec<Diagnostic>,
+    run_lint: impl FnOnce(&ParsedCommand, &Config, &CommandContext) -> Vec<Diagnostic>,
 ) -> PreToolDecision {
-    let working_directory =
-        resolve_in_workspace(cwd.unwrap_or_else(|| Path::new("")), workspace_paths);
+    let raw_cwd = cwd.unwrap_or_else(|| Path::new(""));
+    let working_directory = resolve_in_workspace(raw_cwd, workspace_paths);
+    let relative_base_dir = (!raw_working_dir_has_parent_dir(raw_cwd, workspace_paths))
+        .then_some(working_directory.as_path());
     let project_root = resolve_project_root(&working_directory, workspace_paths);
     let Some(config) = load_hook_config(&project_root, load_command_config_from_root) else {
         return PreToolDecision::NoObjection;
     };
 
-    let mut context = CommandContext::new(working_directory).with_sandbox_mode(sandbox_mode);
+    let mut context = CommandContext::new(&working_directory).with_sandbox_mode(sandbox_mode);
     if let Some(dir) = scratch_dir {
         context = context.with_scratch_dir(dir);
     }
-    let diagnostics = run_lint(command_line, &config, &context);
-    if diagnostics.is_empty() {
-        PreToolDecision::NoObjection
-    } else {
-        let reasons: Vec<String> = diagnostics
-            .iter()
-            .map(|diagnostic| {
-                indoc::formatdoc! {"
-                    [{}] {}
-                      Rationale: {}
-                      Suggestion: {}",
-                    diagnostic.rule_name,
-                    diagnostic.message.summary,
-                    diagnostic.message.rationale,
-                    diagnostic.message.suggestion
-                }
-            })
-            .collect();
-        PreToolDecision::Deny {
-            reason: reasons.join("\n\n"),
-        }
+    let parsed = ParsedCommand::new(command_line);
+    evaluate_command_decision(&parsed, relative_base_dir, &config, &context, run_lint)
+}
+
+fn evaluate_command_decision(
+    parsed: &ParsedCommand,
+    relative_base_dir: Option<&Path>,
+    config: &Config,
+    context: &CommandContext,
+    run_lint: impl FnOnce(&ParsedCommand, &Config, &CommandContext) -> Vec<Diagnostic>,
+) -> PreToolDecision {
+    let diagnostics = run_lint(parsed, config, context);
+    if !diagnostics.is_empty() {
+        return PreToolDecision::Deny {
+            reason: format_command_denial(&diagnostics),
+        };
     }
+    evaluate_rm_policy(
+        parsed,
+        relative_base_dir,
+        context.sandbox_mode(),
+        config.hook.rm,
+    )
+}
+
+fn format_command_denial(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(|diagnostic| {
+            indoc::formatdoc! {"
+                [{}] {}
+                  Rationale: {}
+                  Suggestion: {}",
+                diagnostic.rule_name,
+                diagnostic.message.summary,
+                diagnostic.message.rationale,
+                diagnostic.message.suggestion
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn raw_working_dir_has_parent_dir(raw_cwd: &Path, workspace_paths: &[PathBuf]) -> bool {
+    has_parent_dir_component(raw_cwd)
+        || (!is_rooted_path(raw_cwd)
+            && workspace_paths
+                .first()
+                .is_some_and(|workspace| has_parent_dir_component(workspace)))
 }
 
 fn lint_proposed_edit(
@@ -325,15 +359,16 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::command_lint::runner::run_command_lint_with;
+    use crate::command_lint::runner::run_command_lint_parsed_with;
     use crate::command_lint::vcs::{CommitSummary, JjClient};
+    use crate::config::{HookConfig, HookRmConfig};
 
     fn evaluate_pre_tool_use_with(
         event: &PreToolUseEvent,
         jj_client: &dyn JjClient,
     ) -> ToolCallOutcome {
-        evaluate_pre_tool_use_with_runner(event, |cmd, config, context| {
-            run_command_lint_with(cmd, config, context, jj_client)
+        evaluate_pre_tool_use_with_runner(event, |parsed, config, context| {
+            run_command_lint_parsed_with(parsed, config, context, jj_client)
         })
     }
 
@@ -972,5 +1007,136 @@ mod tests {
         let outcome = evaluate_pre_tool_use(&event);
 
         assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
+    }
+
+    #[rstest::rstest]
+    #[case::raw_cwd_parent_dir("/tmp/link/..", &["/workspace"], true)]
+    #[case::relative_cwd_with_workspace_parent_dir("sub", &["/tmp/link/.."], true)]
+    #[case::empty_cwd_with_workspace_parent_dir("", &["/tmp/link/.."], true)]
+    #[case::rooted_cwd_ignores_workspace_parent_dir("/tmp/work", &["/repo/a/../b"], false)]
+    #[case::clean_relative_cwd("sub", &["/tmp/work"], false)]
+    #[case::empty_workspaces("sub", &[], false)]
+    fn raw_working_dir_has_parent_dir_checks_raw_inputs_before_normalization(
+        #[case] raw_cwd: &str,
+        #[case] workspaces: &[&str],
+        #[case] expected: bool,
+    ) {
+        let workspace_paths: Vec<PathBuf> = workspaces.iter().map(PathBuf::from).collect();
+        assert_eq!(
+            raw_working_dir_has_parent_dir(Path::new(raw_cwd), &workspace_paths),
+            expected
+        );
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_ignores_repo_local_hook_rm_config() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp_dir.path().join(".omnicoach.toml"),
+            indoc::indoc! {"
+                [hook.rm]
+                auto-approve-in-tmp = true
+                force-ask-others = true
+            "},
+        )
+        .unwrap();
+        let target = temp_dir.path().join("ephemeral.txt");
+        let target_posix = target.to_string_lossy().replace('\\', "/");
+        let event = PreToolUseEvent {
+            workspace_paths: vec![temp_dir.path().to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::RunCommand {
+                command_line: format!("rm -f {target_posix}"),
+                cwd: None,
+                sandbox_mode: SandboxMode::Sandboxed,
+            },
+        };
+        let outcome = evaluate_pre_tool_use(&event);
+        assert_eq!(outcome.decision, PreToolDecision::NoObjection);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coaching_denial_takes_precedence_over_tmp_auto_approve() {
+        let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let scratch = temp_dir.path().join("scratch");
+        let scratch_posix = scratch.to_string_lossy().replace('\\', "/");
+        let command_line = format!("rm -f {scratch_posix}/status.txt");
+        let config = Config {
+            hook: HookConfig {
+                rm: HookRmConfig {
+                    auto_approve_in_tmp: true,
+                    force_ask_others: true,
+                },
+            },
+            ..Config::default()
+        };
+        let parsed = ParsedCommand::new(&command_line);
+        let with_scratch = CommandContext::new(temp_dir.path()).with_scratch_dir(&scratch);
+        let without_scratch = CommandContext::new(temp_dir.path());
+
+        let denied = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &with_scratch,
+            run_command_lint_parsed,
+        );
+        let approved = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &without_scratch,
+            run_command_lint_parsed,
+        );
+        assert!(
+            matches!(denied, PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")),
+            "{denied:?}"
+        );
+        assert_eq!(approved, PreToolDecision::AutoApprove);
+    }
+
+    #[test]
+    fn coaching_denial_takes_precedence_over_force_ask() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let scratch = temp_dir.path().join("scratch");
+        let scratch_posix = scratch.to_string_lossy().replace('\\', "/");
+        let command_line = format!("rm -f {scratch_posix}/status.txt");
+        let config = Config {
+            hook: HookConfig {
+                rm: HookRmConfig {
+                    auto_approve_in_tmp: false,
+                    force_ask_others: true,
+                },
+            },
+            ..Config::default()
+        };
+        let parsed = ParsedCommand::new(&command_line);
+        let with_scratch = CommandContext::new(temp_dir.path()).with_scratch_dir(&scratch);
+        let without_scratch = CommandContext::new(temp_dir.path());
+
+        let denied = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &with_scratch,
+            run_command_lint_parsed,
+        );
+        let asked = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &without_scratch,
+            run_command_lint_parsed,
+        );
+        assert!(
+            matches!(denied, PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")),
+            "{denied:?}"
+        );
+        assert!(
+            matches!(asked, PreToolDecision::ForceAsk { .. }),
+            "{asked:?}"
+        );
     }
 }

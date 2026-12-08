@@ -1263,6 +1263,119 @@ fn test_hook_antigravity_bypass_sandbox_payload() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_hook_antigravity_rm_auto_approve_emits_exact_protojson() {
+    let stdout =
+        run_rm_approval_hook_case("xdg/omnicoach/config.toml", "rm -f {tmp}/stage.txt", false);
+    assert_eq!(stdout.trim(), r#"{"decision":"auto_approve"}"#);
+}
+
+#[rstest::rstest]
+#[case::global_force_ask_outside_tmp(
+    "xdg/omnicoach/config.toml",
+    "rm -f /workspace/keep.txt",
+    false,
+    &[r#"{"decision":"force_ask","reason":"#]
+)]
+#[case::global_force_ask_when_bypassing_sandbox(
+    "xdg/omnicoach/config.toml",
+    "rm -f {tmp}/stage.txt",
+    true,
+    &[r#"{"decision":"force_ask","reason":"#]
+)]
+#[case::coaching_rm_in_scratch_beats_auto_approve(
+    "xdg/omnicoach/config.toml",
+    "rm -f {artifact}/scratch/notes.txt",
+    false,
+    &[r#"{"decision":"deny","reason":"#, "[rm-in-scratch]"]
+)]
+#[case::repo_local_hook_rm_config_is_ignored(
+    "repo/.omnicoach.toml",
+    "rm -f {tmp}/stage.txt",
+    false,
+    &[]
+)]
+fn test_hook_antigravity_rm_approval_policy_end_to_end(
+    #[case] config_relative_path: &str,
+    #[case] command_template: &str,
+    #[case] bypass_sandbox: bool,
+    #[case] expected_fragments: &[&str],
+) {
+    let stdout = run_rm_approval_hook_case(config_relative_path, command_template, bypass_sandbox);
+    let trimmed = stdout.trim();
+    assert_eq!(
+        trimmed.is_empty(),
+        expected_fragments.is_empty(),
+        "{stdout}"
+    );
+    assert!(
+        expected_fragments
+            .iter()
+            .all(|fragment| trimmed.contains(fragment)),
+        "expected {expected_fragments:?} in `{stdout}`"
+    );
+}
+
+#[cfg(unix)]
+fn hook_rm_test_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
+#[cfg(not(unix))]
+fn hook_rm_test_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn run_rm_approval_hook_case(
+    config_relative_path: &str,
+    command_template: &str,
+    bypass_sandbox: bool,
+) -> String {
+    let temp_dir = hook_rm_test_tempdir();
+    let repo_dir = temp_dir.path().join("repo");
+    let xdg_dir = temp_dir.path().join("xdg");
+    let artifact_dir = temp_dir.path().join("brain");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(xdg_dir.join("omnicoach")).unwrap();
+    fs::create_dir_all(&artifact_dir).unwrap();
+
+    let hook_toml = indoc! {"
+        [hook.rm]
+        auto-approve-in-tmp = true
+        force-ask-others = true
+    "};
+    fs::write(temp_dir.path().join(config_relative_path), hook_toml).unwrap();
+
+    let tmp_posix = temp_dir.path().to_string_lossy().replace('\\', "/");
+    let artifact_posix = artifact_dir.to_string_lossy().replace('\\', "/");
+    let command_line = command_template
+        .replace("{tmp}", &tmp_posix)
+        .replace("{artifact}", &artifact_posix);
+    let payload = serde_json::json!({
+        "workspacePaths": [&repo_dir],
+        "artifactDirectoryPath": &artifact_dir,
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": command_line,
+                "BypassSandbox": bypass_sandbox
+            }
+        }
+    })
+    .to_string();
+
+    let mut command = Command::cargo_bin(BIN_NAME).unwrap();
+    command
+        .args(["hook", "antigravity", "pre-tool-use"])
+        .current_dir(&repo_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .write_stdin(payload);
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn run_with_closed_stdout_pipe(args: &[&str]) -> (Option<i32>, String) {
     use std::process::Stdio;
 

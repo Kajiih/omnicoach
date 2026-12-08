@@ -176,7 +176,7 @@ define_architecture! {
     }),
     /// The code rule contract: a declaration, a file target and a check function (`code_lint::contract`).
     CodeLintContract    => [CodeLintProject, CodeLintSemantic, CodeLintAst, RuleDeclaration],
-    /// Rule-selection and per-rule override configuration resolved from `.omnicoach.toml` (`config`).
+    /// Rule-selection, per-rule override, and user-global `[hook]` approval configuration resolved from `.omnicoach.toml` or global config (`config`).
     Config              => [CodeLintProject, Diagnostic, RuleDeclaration],
     /// Inline comment suppression tracker and directive policies (`code_lint::suppression`).
     CodeLintSuppression => [CodeLintContract, CodeLintSemantic, RuleDeclaration, Config],
@@ -227,12 +227,13 @@ define_architecture! {
     RuleCatalog         => [RuleSelection, RuleDeclaration],
 
     // --- Agent Lifecycle Hooks (`hook`) ---
-    /// Agent-neutral tool-call evaluation, per-agent protocol adapters, deferred warning queue, and in-memory virtual file patching (`hook`).
-    Hook                => [CodeLintRunner, CommandLintRunner, RuleSelection, RuleCatalog, Diagnostic, Paths] (modules: {
+    /// Agent-neutral tool-call evaluation, opt-in approval automation, per-agent protocol adapters, deferred warning queue, and in-memory virtual file patching (`hook`).
+    Hook                => [CodeLintRunner, CommandLintCommand, CommandLintRunner, RuleSelection, RuleCatalog, Diagnostic, Paths] (modules: {
         event => [],
+        approval => [event],
         warning_queue => [],
         virtual_edit => [event],
-        runner => [event, virtual_edit, warning_queue],
+        runner => [approval, event, virtual_edit, warning_queue],
         antigravity => [event, runner, warning_queue],
     }),
 
