@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::SourceSpan;
-use crate::paths::{is_rooted_path, lexical_normalize, path_is_within, resolve_against_cwd};
+use crate::paths::{is_rooted_path, lexical_normalize, resolve_against_cwd};
 
 /// Standard input file descriptor (`0`).
 pub(in crate::command_lint) const STDIN_FD: u32 = 0;
@@ -12,7 +12,7 @@ pub(in crate::command_lint) const STDIN_FD: u32 = 0;
 /// Standard output file descriptor (`1`).
 pub(in crate::command_lint) const STDOUT_FD: u32 = 1;
 
-const VIRTUAL_DEVICE_ROOTS: &[&str] = &["/dev", "/proc", "/sys"];
+const VIRTUAL_DEVICE_ROOTS: &[&str] = &["dev", "proc", "sys"];
 
 /// Representation of a single intercepted CLI command invocation within a
 /// [`crate::command_lint::command::ParsedCommand`].
@@ -157,12 +157,27 @@ impl CommandArg {
 
     /// Returns `true` if [`Self::text`] lexically resolves to or beneath a Unix kernel virtual
     /// filesystem root (`/dev`, `/proc`, or `/sys`).
+    ///
+    /// Resolves POSIX `/`-separated segments directly rather than through host [`Path`] so leading
+    /// `//` (such as `//dev/null`) is never misinterpreted as a Windows UNC share.
     #[must_use]
     fn is_virtual_device_path(&self) -> bool {
-        let candidate = Path::new(&self.text);
-        VIRTUAL_DEVICE_ROOTS
-            .iter()
-            .any(|root| path_is_within(candidate, Path::new(root)))
+        if !self.text.starts_with('/') {
+            return false;
+        }
+        let mut stack = Vec::new();
+        for segment in self.text.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                normal => stack.push(normal),
+            }
+        }
+        stack
+            .first()
+            .is_some_and(|root| VIRTUAL_DEVICE_ROOTS.contains(root))
     }
 
     /// Base executable file name of [`Self::text`] (e.g. `"jj"` for `"/usr/bin/jj"`).
@@ -689,6 +704,11 @@ mod tests {
 
     #[rstest::rstest]
     #[case::dev_null("/dev/null", true)]
+    #[case::double_slash_dev_null("//dev/null", true)]
+    #[case::triple_slash_dev_null("///dev/null", true)]
+    #[case::double_slash_normalized_into_dev("//tmp/../dev/null", true)]
+    #[case::cur_dir_in_dev("/dev/./null", true)]
+    #[case::parent_clamped_at_root("/../../dev/null", true)]
     #[case::dev_root("/dev", true)]
     #[case::proc_stack("/proc/123/stack", true)]
     #[case::sys_class("/sys/class/leds/x", true)]
@@ -696,6 +716,9 @@ mod tests {
     #[case::dev_prefix_file("/dev_notes.txt", false)]
     #[case::parent_escape_out_of_dev("/dev/../etc/hosts", false)]
     #[case::relative_dev("dev/null", false)]
+    #[case::root_only("/", false)]
+    #[case::empty("", false)]
+    #[case::backslash_path(r"\dev\null", false)]
     fn is_virtual_device_path_classifies_kernel_pseudo_roots(
         #[case] path: &str,
         #[case] expected: bool,
