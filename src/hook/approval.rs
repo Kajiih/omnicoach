@@ -560,8 +560,11 @@ mod tests {
     #[test]
     fn test_push_tmp_root_deduplicates_aliases_for_same_canonical_root() {
         let temp_dir = tempfile::tempdir_in(POSIX_TMP_ROOT).unwrap();
-        let real_root = temp_dir.path().join("real");
-        let alias_link = temp_dir.path().join("alias");
+        // Canonicalize the temp base so macOS `/tmp` -> `/private/tmp` does not pre-register
+        // `real_root` itself as an alias before testing explicit symlink alias deduplication.
+        let base = std::fs::canonicalize(temp_dir.path()).unwrap();
+        let real_root = base.join("real");
+        let alias_link = base.join("alias");
         std::fs::create_dir(&real_root).unwrap();
         std::os::unix::fs::symlink(&real_root, &alias_link).unwrap();
 
