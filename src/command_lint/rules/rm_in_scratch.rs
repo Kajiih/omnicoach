@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::command_lint::command::{
     CliSpec, CommandArg, InterceptedCommand, ParsedCommand, WordExpansion,
 };
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
 use crate::paths::{path_is_within, resolve_against_cwd, try_resolve_against_cwd};
 use crate::rule_declaration::{
@@ -91,6 +91,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

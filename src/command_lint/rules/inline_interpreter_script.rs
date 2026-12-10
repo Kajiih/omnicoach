@@ -4,7 +4,7 @@ use crate::command_lint::command::{
     CliSpec, CommandArg, FdRedirect, FlagName, InterceptedCommand, LastOptionValue, OptionOrder,
     ParsedCommand, STDIN_FD,
 };
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, CommandExample, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc,
@@ -138,6 +138,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

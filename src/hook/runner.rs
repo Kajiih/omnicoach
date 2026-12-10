@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::approval::evaluate_rm_policy;
+use super::escalation::evaluate_command_diagnostics;
 use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, ToolCallPayload};
 use super::virtual_edit::{VirtualFile, apply_virtual_edit};
 use super::warning_queue::QueuedWarning;
@@ -104,9 +105,7 @@ fn evaluate_command_decision(
 ) -> PreToolDecision {
     let diagnostics = run_lint(parsed, config, context);
     if !diagnostics.is_empty() {
-        return PreToolDecision::Deny {
-            reason: format_command_denial(&diagnostics),
-        };
+        return evaluate_command_diagnostics(parsed, &diagnostics);
     }
     evaluate_rm_policy(
         parsed,
@@ -114,24 +113,6 @@ fn evaluate_command_decision(
         context.sandbox_mode(),
         config.hook.rm,
     )
-}
-
-fn format_command_denial(diagnostics: &[Diagnostic]) -> String {
-    diagnostics
-        .iter()
-        .map(|diagnostic| {
-            indoc::formatdoc! {"
-                [{}] {}
-                  Rationale: {}
-                  Suggestion: {}",
-                diagnostic.rule_name,
-                diagnostic.message.summary,
-                diagnostic.message.rationale,
-                diagnostic.message.suggestion
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 fn raw_working_dir_has_parent_dir(raw_cwd: &Path, workspace_paths: &[PathBuf]) -> bool {
@@ -1140,5 +1121,60 @@ mod tests {
             matches!(asked, PreToolDecision::ForceAsk { .. }),
             "{asked:?}"
         );
+    }
+
+    #[test]
+    fn escalated_command_rule_returns_force_ask_without_falling_through_to_auto_approve() {
+        let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let target = temp_dir.path().join("out.txt");
+        let target_posix = target.to_string_lossy().replace('\\', "/");
+        let command_line =
+            format!("rm -f {target_posix} # omni:ask[shared-workspace-rewrite] -- coordinated");
+        let config = Config {
+            hook: HookConfig {
+                rm: HookRmConfig {
+                    auto_approve_in_tmp: true,
+                    auto_approve_jj_tracked: false,
+                    force_ask_others: false,
+                },
+            },
+            ..Config::default()
+        };
+        let parsed = ParsedCommand::new(&command_line);
+        let context = CommandContext::new(temp_dir.path());
+        let escalated = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &context,
+            |parsed_cmd, _, _| {
+                vec![Diagnostic::new(
+                    RuleName("shared-workspace-rewrite"),
+                    crate::diagnostic::ViolationMessage::new(
+                        "Synthetic shared rewrite.",
+                        "Rationale.",
+                        "Suggestion.",
+                    ),
+                    parsed_cmd.to_source_location(crate::diagnostic::SourceSpan::new(0, 2)),
+                )]
+            },
+        );
+        let unflagged_control = evaluate_command_decision(
+            &parsed,
+            Some(temp_dir.path()),
+            &config,
+            &context,
+            |_, _, _| Vec::new(),
+        );
+        assert_eq!(
+            escalated,
+            PreToolDecision::ForceAsk {
+                reason: indoc::indoc! {"
+                    [shared-workspace-rewrite] Synthetic shared rewrite.
+                      Agent rationale: coordinated"}
+                .to_owned(),
+            }
+        );
+        assert_eq!(unflagged_control, PreToolDecision::AutoApprove);
     }
 }

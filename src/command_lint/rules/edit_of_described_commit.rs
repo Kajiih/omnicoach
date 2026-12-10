@@ -1,7 +1,7 @@
 //! Validation checks for the `jj edit` command.
 
 use crate::command_lint::command::ParsedCommand;
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::command_lint::vcs::parse_jj_invocation;
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
@@ -55,6 +55,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

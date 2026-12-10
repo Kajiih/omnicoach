@@ -1095,37 +1095,14 @@ fn test_hook_top_level_cwd_blocks_shared_workspace_rewrite() {
         "jj describe -r {} -m 'feat: rewrite shared'",
         fixture.shared_base_id
     );
-    let shared_payload = serde_json::json!({
-        "workspacePaths": [fixture.parent_dir.path(), &fixture.main_ws],
-        "cwd": &fixture.main_ws,
-        "toolCall": {
-            "name": "run_command",
-            "args": {
-                "CommandLine": shared_base_cmd
-            }
-        }
-    })
-    .to_string();
-    let private_payload = serde_json::json!({
-        "workspacePaths": [fixture.parent_dir.path(), &fixture.main_ws],
-        "cwd": &fixture.main_ws,
-        "toolCall": {
-            "name": "run_command",
-            "args": {
-                "CommandLine": "jj describe -m 'feat: private leaf'"
-            }
-        }
-    })
-    .to_string();
-
     let shared_stdout = run_hook_stdin(
         "pre-tool-use",
-        &shared_payload,
+        &shared_workspace_hook_payload(&fixture, &shared_base_cmd),
         Some(fixture.parent_dir.path()),
     );
     let private_stdout = run_hook_stdin(
         "pre-tool-use",
-        &private_payload,
+        &shared_workspace_hook_payload(&fixture, "jj describe -m 'feat: private leaf'"),
         Some(fixture.parent_dir.path()),
     );
 
@@ -1135,9 +1112,73 @@ fn test_hook_top_level_cwd_blocks_shared_workspace_rewrite() {
         "{shared_stdout}"
     );
     assert!(
-        shared_stdout.contains("shared-workspace-rewrite"),
+        shared_stdout.contains("omnicoach --explain shared-workspace-rewrite"),
         "{shared_stdout}"
     );
+    assert!(!shared_stdout.contains("omni:ask"), "{shared_stdout}");
+}
+
+#[test]
+fn test_hook_escalates_shared_workspace_rewrite_while_cli_still_reports_violation() {
+    let fixture = setup_multi_workspace_jj_repo();
+    let escalated_cmd = format!(
+        "jj describe -r {} -m 'feat: rewrite shared' # omni:ask[shared-workspace-rewrite] -- secondary_ws is idle; update-stale follows",
+        fixture.shared_base_id
+    );
+    let hook_stdout = run_hook_stdin(
+        "pre-tool-use",
+        &shared_workspace_hook_payload(&fixture, &escalated_cmd),
+        Some(fixture.parent_dir.path()),
+    );
+    let cli_out = run_cli(
+        &["command", "--cmd", &escalated_cmd],
+        Some(&fixture.main_ws),
+    );
+
+    assert!(
+        hook_stdout.contains(r#"{"decision":"force_ask","reason":"#),
+        "{hook_stdout}"
+    );
+    assert!(hook_stdout.contains("secondary_ws"), "{hook_stdout}");
+    assert!(
+        hook_stdout.contains("Agent rationale: secondary_ws is idle; update-stale follows"),
+        "{hook_stdout}"
+    );
+    assert!(cli_out.contains("--- exit code ---\n1\n"), "{cli_out}");
+}
+
+#[test]
+fn test_command_cli_footer_mentions_hook_escalation_only_for_escalatable_rules() {
+    let fixture = setup_multi_workspace_jj_repo();
+    let shared_cmd = format!(
+        "jj describe -r {} -m 'feat: rewrite shared'",
+        fixture.shared_base_id
+    );
+    let escalatable_out = run_cli(&["command", "--cmd", &shared_cmd], Some(&fixture.main_ws));
+    let deny_only_out = run_cli(
+        &["command", "--cmd", "cat README.md"],
+        Some(&fixture.main_ws),
+    );
+
+    assert!(
+        escalatable_out.contains("# omni:ask[<rule>] -- <reason>"),
+        "{escalatable_out}"
+    );
+    assert!(!deny_only_out.contains("# omni:ask"), "{deny_only_out}");
+}
+
+fn shared_workspace_hook_payload(fixture: &MultiWorkspaceFixture, cmd: &str) -> String {
+    serde_json::json!({
+        "workspacePaths": [fixture.parent_dir.path(), &fixture.main_ws],
+        "cwd": &fixture.main_ws,
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": cmd
+            }
+        }
+    })
+    .to_string()
 }
 
 #[test]

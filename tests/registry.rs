@@ -6,10 +6,12 @@
 
 use omnicoach::code_lint::rules::CODE_RULES;
 use omnicoach::code_lint::suppression::SUPPRESSION_AUDITS;
+use omnicoach::command_lint::contract::HookEscalation;
 use omnicoach::command_lint::rules::COMMAND_RULES;
 use omnicoach::diagnostic::{Language, LanguageText};
 use omnicoach::rule_declaration::{
-    Declaration, DeclaredOptions, DeclaredRule, EnforcementMode, OptionSpec, is_kebab_case,
+    Consensus, Declaration, DeclaredOptions, DeclaredRule, EnforcementMode, OptionSpec,
+    is_kebab_case,
 };
 use rstest::rstest;
 use std::collections::HashSet;
@@ -743,6 +745,28 @@ fn test_doc_summaries_open_with_flags_or_requires() {
         assert!(
             is_one_sentence(summary),
             "Rule {name}: doc summary `{summary}` is not one sentence"
+        );
+    }
+}
+
+/// Every command rule opting into two-step `Deny` → `ForceAsk` escalation (ADR 017) must be
+/// `Opinionated` and declare `doc.when_to_allow` so `omnicoach --explain` documents the narrow
+/// conditions under which `# omni:ask` is appropriate.
+#[test]
+fn test_escalatable_command_rules_are_opinionated_with_when_to_allow() {
+    for rule in COMMAND_RULES {
+        if rule.hook_escalation != HookEscalation::AllowForceAsk {
+            continue;
+        }
+        let name = rule.declaration.name.0;
+        assert_eq!(
+            rule.declaration.classification.consensus,
+            Consensus::Opinionated,
+            "Escalatable command rule `{name}` must have Consensus::Opinionated"
+        );
+        assert!(
+            rule.declaration.doc.when_to_allow.is_some(),
+            "Escalatable command rule `{name}` must declare `doc.when_to_allow`"
         );
     }
 }

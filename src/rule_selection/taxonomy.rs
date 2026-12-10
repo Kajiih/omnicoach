@@ -9,6 +9,7 @@ use tagonomy::{Cardinality, Catalog, Item, ItemId, Selector, Tag, TagGroup, TagS
 use crate::code_lint::contract::RuleTarget;
 use crate::code_lint::rules::CODE_RULES;
 use crate::code_lint::suppression::SUPPRESSION_AUDITS;
+use crate::command_lint::contract::HookEscalation;
 use crate::command_lint::rules::COMMAND_RULES;
 use crate::diagnostic::{Language, RuleName, ViolationTemplate};
 use crate::rule_declaration::{
@@ -72,6 +73,8 @@ pub struct RegisteredRule {
     /// What the rule analyzes, from the registry it is registered in; the source of its
     /// analyzed-input tag.
     pub input: AnalyzedInput,
+    /// Hook escalation policy for command rules; `None` for code rules and suppression audits.
+    hook_escalation: Option<HookEscalation>,
     item: ItemId,
 }
 
@@ -88,6 +91,13 @@ impl RegisteredRule {
     /// The rule's unforgeable [`ItemId`] in [`CATALOG`].
     pub(super) const fn item_id(&self) -> ItemId {
         self.item
+    }
+
+    /// Returns `true` when agent hooks may escalate violations of this rule from `Deny` to
+    /// `ForceAsk` via `# omni:ask[<rule>] -- <reason>`.
+    #[must_use]
+    pub const fn allows_hook_escalation(&self) -> bool {
+        matches!(self.hook_escalation, Some(HookEscalation::AllowForceAsk))
     }
 
     /// Canonical labels for the rule's supported languages, or its analyzed-input label when
@@ -200,13 +210,13 @@ fn registered_catalog() -> Catalog<RegisteredRule> {
 /// Builds a validated [`Catalog`] from `items`, tagged from every topic they use and every
 /// declared and derived facet value; returns formatted error messages otherwise.
 fn build_rule_catalog(
-    items: impl IntoIterator<Item = Item<(DeclaredRule, AnalyzedInput)>>,
+    items: impl IntoIterator<Item = Item<(DeclaredRule, AnalyzedInput, Option<HookEscalation>)>>,
 ) -> Result<Catalog<RegisteredRule>, Vec<String>> {
     let items: Vec<_> = items.into_iter().collect();
     let mut topics: Vec<Tag> = items
         .iter()
         .flat_map(|item| {
-            let (declared, _) = &item.value;
+            let (declared, _, _) = &item.value;
             declared.classification.topics.iter().copied()
         })
         .flat_map(|topic| std::iter::successors(Some(topic), |current| current.parent()))
@@ -227,8 +237,10 @@ fn build_rule_catalog(
                 .filter_map(file_scope_tag),
         );
     let vocabulary = Vocabulary::new(tags).map_err(format_errors)?;
-    Catalog::new_with(vocabulary, items, |item, _, (declared, input)| {
-        RegisteredRule {
+    Catalog::new_with(
+        vocabulary,
+        items,
+        |item, _, (declared, input, hook_escalation)| RegisteredRule {
             name: declared.name,
             doc: declared.doc,
             template: declared.template,
@@ -236,25 +248,27 @@ fn build_rule_catalog(
             languages: declared.languages,
             classification: declared.classification,
             input,
+            hook_escalation,
             item,
-        }
-    })
+        },
+    )
     .map_err(format_errors)
 }
 
 /// Every registered rule item (code rules, suppression audits, command rules), in registry order.
-fn registered_items() -> Vec<Item<(DeclaredRule, AnalyzedInput)>> {
+fn registered_items() -> Vec<Item<(DeclaredRule, AnalyzedInput, Option<HookEscalation>)>> {
     let code = CODE_RULES
         .iter()
-        .map(|rule| rule_item(rule.declaration(), AnalyzedInput::Code, rule.target()));
+        .map(|rule| rule_item(rule.declaration(), AnalyzedInput::Code, rule.target(), None));
     let audits = SUPPRESSION_AUDITS
         .iter()
-        .map(|audit| rule_item(audit.declared(), AnalyzedInput::Code, RuleTarget::All));
+        .map(|audit| rule_item(audit.declared(), AnalyzedInput::Code, RuleTarget::All, None));
     let commands = COMMAND_RULES.iter().map(|rule| {
         rule_item(
             rule.declaration.declared(),
             AnalyzedInput::Command,
             RuleTarget::All,
+            Some(rule.hook_escalation),
         )
     });
     code.chain(audits).chain(commands).collect()
@@ -266,7 +280,8 @@ fn rule_item(
     declared: DeclaredRule,
     input: AnalyzedInput,
     target: RuleTarget,
-) -> Item<(DeclaredRule, AnalyzedInput)> {
+    hook_escalation: Option<HookEscalation>,
+) -> Item<(DeclaredRule, AnalyzedInput, Option<HookEscalation>)> {
     let Classification {
         topics,
         consensus,
@@ -282,7 +297,7 @@ fn rule_item(
         .chain([input_tag(input)])
         .chain(file_scope_tag(target))
         .collect();
-    Item::new(declared.name.0, tags, (declared, input))
+    Item::new(declared.name.0, tags, (declared, input, hook_escalation))
 }
 
 /// Formats `errors` as display strings.

@@ -137,8 +137,20 @@ impl<'a> CommandEnv<'a> {
     }
 }
 
-/// A rule that analyzes intercepted shell commands: its declaration and the function that
-/// finds its violations.
+/// Whether a command rule's hook denial may be escalated to user confirmation (`ForceAsk`)
+/// via an explicit `# omni:ask[<rule>] -- <reason>` shell comment directive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HookEscalation {
+    /// Hook denials cannot be escalated; the agent must rewrite the command.
+    #[default]
+    DenyOnly,
+    /// Hook denials downgrade from `Deny` to `ForceAsk` when the command carries an explicit
+    /// `# omni:ask[<rule>] -- <reason>` directive naming this rule with a non-empty reason.
+    AllowForceAsk,
+}
+
+/// A rule that analyzes intercepted shell commands: its declaration, hook escalation policy, and
+/// the function that finds its violations.
 ///
 /// A command rule file exposes one `pub const` `CommandRule`, listed in `COMMAND_RULES`
 /// (`src/command_lint/rules.rs`) and verified by `command_rule_test!`.
@@ -146,6 +158,8 @@ impl<'a> CommandEnv<'a> {
 pub struct CommandRule {
     /// Name, template, options, classification, and user-facing documentation.
     pub declaration: Declaration<(), &'static [CommandExample]>,
+    /// Whether agent hooks may escalate violations of this rule to `ForceAsk`.
+    pub hook_escalation: HookEscalation,
     /// Finds the rule's violations in a parsed shell command line.
     pub(super) check: fn(&Self, &ParsedCommand, &CommandEnv<'_>) -> Vec<Diagnostic>,
 }
@@ -158,7 +172,11 @@ impl CommandRule {
         declaration: Declaration<(), &'static [CommandExample]>,
         check: fn(&Self, &ParsedCommand, &CommandEnv<'_>) -> Vec<Diagnostic>,
     ) -> Self {
-        Self { declaration, check }
+        Self {
+            declaration,
+            hook_escalation: HookEscalation::DenyOnly,
+            check,
+        }
     }
 
     /// Finds the rule's violations in `parsed`.

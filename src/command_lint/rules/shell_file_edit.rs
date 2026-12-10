@@ -3,7 +3,7 @@
 use crate::command_lint::command::{
     CommandArg, FlagName, InterceptedCommand, ParsedCommand, StrictCliSpec,
 };
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::diagnostic::{
     Diagnostic, RuleName, ViolationTemplate, format_paths, violation_template,
 };
@@ -105,6 +105,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

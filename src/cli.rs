@@ -19,7 +19,7 @@ use crate::command_lint::runner::run_command_lint;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, OutputFormat, print_diagnostics};
 use crate::hook::{AntigravityEvent, run_antigravity_hook};
-use crate::rule_catalog::{DiscoveryArgs, code_report_footer, explain_footer};
+use crate::rule_catalog::{DiscoveryArgs, code_report_footer, command_report_footer};
 use crate::rule_selection::{
     ConfigOverrides, load_command_config, load_config, load_config_for_paths,
 };
@@ -412,7 +412,7 @@ fn render_command_diagnostics(
     if !diagnostics.is_empty() {
         print_diagnostics(diagnostics, format)?;
         if format == OutputFormat::Plain {
-            let footer = explain_footer(CLI_BIN_NAME);
+            let footer = command_report_footer(CLI_BIN_NAME, diagnostics);
             write_stdout_line_ignoring_broken_pipe(&footer)?;
         }
         return Ok(EXIT_VIOLATIONS);

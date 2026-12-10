@@ -231,9 +231,10 @@ define_architecture! {
     Hook                => [CodeLintRunner, CommandLintCommand, CommandLintVcs, CommandLintRunner, RuleSelection, RuleCatalog, Diagnostic, Paths] (modules: {
         event => [],
         approval => [event],
+        escalation => [event],
         warning_queue => [],
         virtual_edit => [event],
-        runner => [approval, event, virtual_edit, warning_queue],
+        runner => [approval, escalation, event, virtual_edit, warning_queue],
         antigravity => [event, runner, warning_queue],
     }),
 

@@ -3,7 +3,7 @@
 use crate::command_lint::command::{
     ParsedCommand, PreSubcommandSpec, SubcommandCliSchema, extract_leading_global_flags,
 };
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::command_lint::vcs::JJ_SUBCOMMAND_CLI_SCHEMA;
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
@@ -62,6 +62,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

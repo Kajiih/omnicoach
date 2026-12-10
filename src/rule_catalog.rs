@@ -109,12 +109,23 @@ pub fn code_report_footer_for_rules<'a>(
     lines.join("\n")
 }
 
-/// The line printed after plain diagnostics, pointing at `--explain`.
+/// The footer note on hook escalation, printed after plain `command` reports when any reported
+/// rule allows `Deny` → `ForceAsk` escalation.
+const COMMAND_ESCALATION_NOTE: &str = "Note: In agent hooks, rules that allow confirmation can be escalated from `deny` to a user prompt (`force_ask`) by appending `# omni:ask[<rule>] -- <reason>` when their `When to allow` conditions hold.";
+
+/// The footer printed after plain `command` diagnostics: `COMMAND_ESCALATION_NOTE` when any
+/// reported rule allows hook escalation, followed by the `--explain` pointer.
 #[must_use]
-pub fn explain_footer(binary: &str) -> String {
-    format!(
-        "For details on a rule (including when to allow and known problems), run: {binary} --explain <rule>..."
-    )
+pub fn command_report_footer(binary: &str, diagnostics: &[Diagnostic]) -> String {
+    let has_escalatable = diagnostics.iter().any(|diagnostic| {
+        find_rule(diagnostic.rule_name.0).is_ok_and(RegisteredRule::allows_hook_escalation)
+    });
+    let explain = explain_footer(binary);
+    if has_escalatable {
+        format!("{COMMAND_ESCALATION_NOTE}\n{explain}")
+    } else {
+        explain
+    }
 }
 
 /// One Markdown bullet per rule, sorted by name: name, languages (or input) and summary.
@@ -197,6 +208,14 @@ pub fn explain_with_config(name: &str, config_toml: &str) -> Result<String, Cata
     Ok(render_rule(rule, &rule_status(config_toml, rule)))
 }
 
+/// The line printed after plain diagnostics, pointing at `--explain`.
+#[must_use]
+fn explain_footer(binary: &str) -> String {
+    format!(
+        "For details on a rule (including when to allow and known problems), run: {binary} --explain <rule>..."
+    )
+}
+
 fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigError>) -> String {
     let doc = rule.doc;
     let template = rule.template;
@@ -226,6 +245,7 @@ fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigE
             String::new(),
         ]);
     }
+    lines.extend(hook_escalation_lines(rule));
     if let Some(known_problems) = doc.known_problems {
         lines.extend([
             "## Known problems".to_owned(),
@@ -306,6 +326,21 @@ fn format_facet_chains(chains: &[Vec<&'static str>]) -> String {
         }
     }
     labels.join(", ")
+}
+
+fn hook_escalation_lines(rule: &RegisteredRule) -> Vec<String> {
+    if !rule.allows_hook_escalation() {
+        return Vec::new();
+    }
+    vec![
+        "## Hook escalation".to_owned(),
+        String::new(),
+        format!(
+            "In agent hooks, append `# omni:ask[{}] -- <reason>` to the command when the conditions above hold to escalate a `deny` into a user confirmation prompt (`force_ask`). Standalone `omnicoach command` still reports the violation.",
+            rule.name
+        ),
+        String::new(),
+    ]
 }
 
 fn example_lines(examples: DeclaredExamples) -> Vec<String> {
@@ -754,6 +789,57 @@ mod tests {
                 "For details on a rule (including when to allow and known problems), run: omnicoach --explain <rule>..."
             ),
             "{footer}"
+        );
+    }
+
+    #[rstest]
+    #[case::escalatable("shared-workspace-rewrite", true)]
+    #[case::deny_only_opinionated("rm-in-scratch", false)]
+    #[case::deny_only_unopinionated("divergent-jj-push", false)]
+    fn command_report_footer_and_explain_surface_hook_escalation_only_for_escalatable_rules(
+        #[case] rule_name: &'static str,
+        #[case] expects_escalation: bool,
+    ) {
+        use crate::diagnostic::{RuleName, SourceLocation, SourceSpan, ViolationMessage};
+
+        let diagnostic = Diagnostic::new(
+            RuleName(rule_name),
+            ViolationMessage::new("Summary.", "Rationale.", "Suggestion."),
+            SourceLocation::virtual_span("<command>", "cmd", SourceSpan::new(0, 3)),
+        );
+        let footer = command_report_footer("omnicoach", &[diagnostic]);
+        let explained = explain(rule_name).unwrap();
+
+        assert_eq!(
+            footer.contains(COMMAND_ESCALATION_NOTE),
+            expects_escalation,
+            "{footer}"
+        );
+        assert_eq!(
+            explained.contains("\n## Hook escalation\n"),
+            expects_escalation,
+            "{explained}"
+        );
+    }
+
+    #[test]
+    fn explain_places_hook_escalation_between_when_to_allow_and_known_problems() {
+        let explained = explain("shared-workspace-rewrite").unwrap();
+        let when_pos = explained
+            .find("\n## When to allow\n")
+            .expect("missing When to allow");
+        let escalation_pos = explained
+            .find("\n## Hook escalation\n")
+            .expect("missing Hook escalation");
+        let known_pos = explained
+            .find("\n## Known problems\n")
+            .expect("missing Known problems");
+
+        assert!(when_pos < escalation_pos);
+        assert!(escalation_pos < known_pos);
+        assert!(
+            explained.contains("# omni:ask[shared-workspace-rewrite] -- <reason>"),
+            "{explained}"
         );
     }
 

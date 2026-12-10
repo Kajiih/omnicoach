@@ -1,7 +1,7 @@
 //! Coaching checks for shell pipelines executed outside the terminal sandbox.
 
 use crate::command_lint::command::{ParsedCommand, ShellScope};
-use crate::command_lint::contract::{CommandEnv, CommandRule, SandboxMode};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation, SandboxMode};
 use crate::diagnostic::{Diagnostic, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, CommandExample, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc,
@@ -77,6 +77,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::DenyOnly,
     check: check_command,
 };
 

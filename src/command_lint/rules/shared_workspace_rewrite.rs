@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::command_lint::command::{InterceptedCommand, ParsedCommand};
-use crate::command_lint::contract::{CommandEnv, CommandRule};
+use crate::command_lint::contract::{CommandEnv, CommandRule, HookEscalation};
 use crate::command_lint::vcs::{
     CommitSummary, JjRepository, descendant_working_copies_revset, parse_jj_invocation,
 };
@@ -79,6 +79,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
+    hook_escalation: HookEscalation::AllowForceAsk,
     check: check_command,
 };
 
