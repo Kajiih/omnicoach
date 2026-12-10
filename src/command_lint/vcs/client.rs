@@ -14,7 +14,7 @@ const COMMIT_SUMMARY_JSONL_TEMPLATE: &str = concat!(
     r#" ++ ",\"conflict\":" ++ json(self.conflict())"#,
     r#" ++ ",\"divergent\":" ++ json(self.divergent())"#,
     r#" ++ ",\"in_other_workspace\":" ++ json(!self.immutable() && (self.contained_in("::(working_copies() ~ present(@))") || self.working_copies().len() > 1))"#,
-    r#" ++ ",\"other_workspaces\":" ++ json(self.working_copies().filter(|w| !w.current_workspace()).map(|w| w.name()))"#,
+    r#" ++ ",\"other_workspaces\":" ++ if(self.current_working_copy(), "[]", json(self.working_copies().map(|w| w.name())))"#,
     r#" ++ "}\n""#,
 );
 

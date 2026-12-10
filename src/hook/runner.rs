@@ -1123,6 +1123,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn escalated_command_rule_returns_force_ask_without_falling_through_to_auto_approve() {
         let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
