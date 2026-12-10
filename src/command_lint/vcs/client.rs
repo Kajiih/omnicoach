@@ -403,17 +403,20 @@ mod tests {
         assert!(status.success());
     }
 
-    /// A snapshotted jj workspace holding one file of each tracking state, including a tracked
-    /// file whose name contains a newline followed by the name of an ignored file.
+    /// A snapshotted jj workspace holding one file of each tracking state. On Unix, `exotic/`
+    /// also holds names Windows forbids: a tracked file whose name contains a newline followed by
+    /// `ignored.txt`, the repo-relative path of an ignored file, and a tracked file whose name
+    /// contains `"`.
     struct TrackingFixture {
         _repo: tempfile::TempDir,
         tracked: PathBuf,
         nested: PathBuf,
-        nested_ignored: PathBuf,
-        nested_newline_named: PathBuf,
         ignored: PathBuf,
-        unquotable: PathBuf,
         created_after_snapshot: PathBuf,
+        #[cfg(unix)]
+        newline_named: PathBuf,
+        #[cfg(unix)]
+        quote_named: PathBuf,
     }
 
     fn snapshotted_tracking_fixture() -> TrackingFixture {
@@ -422,24 +425,25 @@ mod tests {
         let fixture = TrackingFixture {
             tracked: root.join("tracked.txt"),
             nested: root.join("nested/inner.txt"),
-            nested_ignored: root.join("nested/ignored.txt"),
-            nested_newline_named: root.join("nested/evil\nignored.txt"),
             ignored: root.join("ignored.txt"),
-            unquotable: root.join("say \"hi\".txt"),
             created_after_snapshot: root.join("fresh.txt"),
+            #[cfg(unix)]
+            newline_named: root.join("exotic/evil\nignored.txt"),
+            #[cfg(unix)]
+            quote_named: root.join("exotic/say \"hi\".txt"),
             _repo: repo,
         };
         std::fs::create_dir(root.join("nested")).unwrap();
         std::fs::write(root.join(".gitignore"), "ignored.txt\n.isolated_xdg/\n").unwrap();
-        for file in [
-            &fixture.tracked,
-            &fixture.nested,
-            &fixture.nested_ignored,
-            &fixture.nested_newline_named,
-            &fixture.ignored,
-            &fixture.unquotable,
-        ] {
+        for file in [&fixture.tracked, &fixture.nested, &fixture.ignored] {
             std::fs::write(file, "content\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(root.join("exotic")).unwrap();
+            for file in [&fixture.newline_named, &fixture.quote_named] {
+                std::fs::write(file, "content\n").unwrap();
+            }
         }
         run_isolated_jj(&root, &["status"]);
         std::fs::write(&fixture.created_after_snapshot, "content\n").unwrap();
@@ -455,7 +459,6 @@ mod tests {
             fixture.tracked.clone(),
             fixture.nested.clone(),
             fixture.ignored,
-            fixture.unquotable,
             fixture.created_after_snapshot,
             outside_workspace,
         ])
@@ -471,9 +474,30 @@ mod tests {
 
         let listed = tracked_files(&[nested_dir]).expect("jj file list succeeds");
 
+        assert_eq!(listed, HashSet::from([fixture.nested]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tracked_files_skips_paths_unquotable_in_filesets() {
+        let fixture = snapshotted_tracking_fixture();
+
+        let listed = tracked_files(&[fixture.quote_named]).expect("jj file list succeeds");
+
+        assert_eq!(listed, HashSet::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_tracked_files_lists_newline_and_quote_named_files_beneath_a_directory_intact() {
+        let fixture = snapshotted_tracking_fixture();
+        let exotic_dir = fixture.newline_named.parent().unwrap().to_path_buf();
+
+        let listed = tracked_files(&[exotic_dir]).expect("jj file list succeeds");
+
         assert_eq!(
             listed,
-            HashSet::from([fixture.nested, fixture.nested_newline_named])
+            HashSet::from([fixture.newline_named, fixture.quote_named])
         );
     }
 

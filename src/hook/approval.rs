@@ -1584,11 +1584,13 @@ mod tests {
     /// workspace holding `secret.txt`, whose parent holds an untracked `tracked.txt`. The fake jj
     /// also reports `real`, `file_link`, a tracked file named `-f`, and (as a stale snapshot would)
     /// paths beneath `stale_link` and `escape/secret.txt` as tracked, so only the policy's own
-    /// guards can reject them.
+    /// guards can reject them. Commands name the workspace by `command_root`, its uncanonicalized
+    /// path as an agent would type it; the fake reports entries under the canonical `root`.
     struct TrackedWorkspace {
         _temp_dir: tempfile::TempDir,
         _outside_dir: tempfile::TempDir,
         root: PathBuf,
+        command_root: String,
         tracked: HashSet<PathBuf>,
     }
 
@@ -1636,6 +1638,7 @@ mod tests {
             root.join("-f"),
         ]);
         TrackedWorkspace {
+            command_root: shell_path(temp_dir.path()),
             _temp_dir: temp_dir,
             _outside_dir: outside_dir,
             root,
@@ -1659,7 +1662,7 @@ mod tests {
         sandbox_mode: SandboxMode,
         policy: HookRmConfig,
     ) -> PreToolDecision {
-        let command = template.replace("{root}", &shell_path(&workspace.root));
+        let command = template.replace("{root}", &workspace.command_root);
         evaluate_rm_policy_with(
             &ParsedCommand::new(&command),
             Some(&workspace.root),
@@ -1770,7 +1773,7 @@ mod tests {
     #[test]
     fn test_jj_tracked_policy_fails_closed_when_query_fails() {
         let workspace = tracked_workspace();
-        let command = format!("rm {}/tracked.txt", shell_path(&workspace.root));
+        let command = format!("rm {}/tracked.txt", workspace.command_root);
 
         let actual = evaluate_rm_policy_with(
             &ParsedCommand::new(&command),
@@ -1796,7 +1799,7 @@ mod tests {
         #[case] expected_queries: usize,
     ) {
         let workspace = tracked_workspace();
-        let command = template.replace("{root}", &shell_path(&workspace.root));
+        let command = template.replace("{root}", &workspace.command_root);
         let queries = Cell::new(0usize);
 
         let _ = evaluate_rm_policy_with(
