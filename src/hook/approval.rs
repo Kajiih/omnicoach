@@ -1,10 +1,11 @@
-//! Opt-in hook approval automation for standalone, sandboxed `/tmp` deletions (see
-//! `docs/dev/decisions/016_hook_approval_automation.md`).
+//! Opt-in hook approval automation for standalone, sandboxed deletions inside `/tmp` or of
+//! jj-tracked files (see `docs/dev/decisions/016_hook_approval_automation.md`).
 //!
 //! This module automates routine approval prompts inside an OS sandbox; it is not a standalone
 //! security boundary (pre-exec `symlink_metadata` checks are inherently subject to CWE-367 TOCTOU
 //! races bounded by the OS sandbox).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::event::PreToolDecision;
@@ -12,6 +13,7 @@ use crate::command_lint::command::{
     CommandArg, OptionOrder, ParsedCli, ParsedCommand, StrictCliSpec, WordExpansion,
 };
 use crate::command_lint::contract::SandboxMode;
+use crate::command_lint::vcs::tracked_files;
 use crate::config::HookRmConfig;
 #[cfg(any(unix, test))]
 use crate::paths::has_parent_dir_component;
@@ -28,15 +30,21 @@ const MACOS_USER_TEMP_PARENT: &str = "/private/var/folders";
 
 const TRUSTED_BIN_PREFIXES: [&str; 2] = ["/bin/", "/usr/bin/"];
 
-const FORCE_ASK_REASON: &str = "Confirm file deletion outside standalone `/tmp` cleanup (run a \
-    standalone sandboxed `rm`, `rmdir`, or `unlink` targeting a specific `/tmp/...` entry to \
-    auto-approve).";
+const FORCE_ASK_REASON: &str = "Confirm this file deletion: no enabled approval policy covers it.";
 
 const RM_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
     short_flags: "fdrRv",
     long_flags: &["force", "dir", "recursive", "verbose", "one-file-system"],
     allow_glob_positionals: true,
+    ..StrictCliSpec::DEFAULT
+};
+
+/// `rm` options that never delete directories, for approving deletions of individual files.
+const RM_FILES_SPEC: StrictCliSpec = StrictCliSpec {
+    order: OptionOrder::StopAtFirstPositional,
+    short_flags: "fv",
+    long_flags: &["force", "verbose"],
     ..StrictCliSpec::DEFAULT
 };
 
@@ -64,12 +72,13 @@ pub(super) fn evaluate_rm_policy(
     sandbox_mode: SandboxMode,
     policy: HookRmConfig,
 ) -> PreToolDecision {
-    evaluate_rm_policy_with_roots(
+    evaluate_rm_policy_with(
         parsed,
         relative_base_dir,
         sandbox_mode,
         policy,
         default_tmp_roots,
+        tracked_files,
     )
 }
 
@@ -81,18 +90,25 @@ struct AllowedTmpRoot {
     aliases: Vec<PathBuf>,
 }
 
-fn evaluate_rm_policy_with_roots(
+fn evaluate_rm_policy_with(
     parsed: &ParsedCommand,
     relative_base_dir: Option<&Path>,
     sandbox_mode: SandboxMode,
     policy: HookRmConfig,
     load_tmp_roots: impl FnOnce() -> Vec<AllowedTmpRoot>,
+    query_tracked_files: impl FnOnce(&[PathBuf]) -> Result<HashSet<PathBuf>, String>,
 ) -> PreToolDecision {
-    if policy.auto_approve_in_tmp
-        && sandbox_mode == SandboxMode::Sandboxed
-        && can_auto_approve_tmp_delete(parsed, relative_base_dir, load_tmp_roots)
-    {
-        return PreToolDecision::AutoApprove;
+    if sandbox_mode == SandboxMode::Sandboxed {
+        if policy.auto_approve_in_tmp
+            && can_auto_approve_tmp_delete(parsed, relative_base_dir, load_tmp_roots)
+        {
+            return PreToolDecision::AutoApprove;
+        }
+        if policy.auto_approve_jj_tracked
+            && can_auto_approve_tracked_delete(parsed, relative_base_dir, query_tracked_files)
+        {
+            return PreToolDecision::AutoApprove;
+        }
     }
 
     if policy.force_ask_others && invokes_delete_command(parsed) {
@@ -109,19 +125,10 @@ fn can_auto_approve_tmp_delete(
     relative_base_dir: Option<&Path>,
     load_tmp_roots: impl FnOnce() -> Vec<AllowedTmpRoot>,
 ) -> bool {
-    if parsed.source().contains('\0') {
-        return false;
-    }
-    let Some(cmd) = parsed.single_simple_command() else {
+    let Some(delete) = StandaloneDelete::from_parsed(parsed) else {
         return false;
     };
-    if !cmd.env_assignments.is_empty() || !cmd.redirects.is_empty() || cmd.program.is_dynamic() {
-        return false;
-    }
-    let Some(program) = DeleteProgram::from_trusted_program(cmd.program_name()) else {
-        return false;
-    };
-    let Some(parsed_cli) = program.parse_strict(&cmd.arguments) else {
+    let Some(parsed_cli) = delete.program.parse_strict(delete.arguments) else {
         return false;
     };
     if has_unsafe_pre_double_dash_positional(&parsed_cli) {
@@ -134,6 +141,59 @@ fn can_auto_approve_tmp_delete(
     parsed_cli.positionals().iter().all(|arg| {
         operand_strictly_within_tmp_roots(arg, clean_working_dir.as_deref(), &allowed_tmp_roots)
     })
+}
+
+/// Approves deleting files whose loss an unprompted file edit could equally cause: every operand
+/// is a regular file tracked in its jj workspace's working-copy commit, so the deletion shows up
+/// in `jj diff` and `jj restore <path>` reverts it.
+fn can_auto_approve_tracked_delete(
+    parsed: &ParsedCommand,
+    relative_base_dir: Option<&Path>,
+    query_tracked_files: impl FnOnce(&[PathBuf]) -> Result<HashSet<PathBuf>, String>,
+) -> bool {
+    let Some(delete) = StandaloneDelete::from_parsed(parsed) else {
+        return false;
+    };
+    let Some(parsed_cli) = delete.program.parse_files_only(delete.arguments) else {
+        return false;
+    };
+    if has_unsafe_pre_double_dash_positional(&parsed_cli) {
+        return false;
+    }
+    let clean_working_dir = relative_base_dir
+        .filter(|dir| is_rooted_path(dir))
+        .map(lexical_normalize);
+    let Some(files) = parsed_cli
+        .positionals()
+        .iter()
+        .map(|arg| regular_file_operand(arg, clean_working_dir.as_deref()))
+        .collect::<Option<Vec<PathBuf>>>()
+    else {
+        return false;
+    };
+    query_tracked_files(&files).is_ok_and(|tracked| files.iter().all(|file| tracked.contains(file)))
+}
+
+/// Resolves a static operand naming an existing regular file (not a symlink) to its path with
+/// symlinked parent directories resolved, so the tracked check sees the file `rm` deletes.
+///
+/// Operands with a `..` component are rejected: lexical normalization would cancel `link/..`
+/// against `link`, while the kernel resolves `..` from the symlink's target directory.
+fn regular_file_operand(arg: &CommandArg, clean_working_dir: Option<&Path>) -> Option<PathBuf> {
+    if arg.expansion != WordExpansion::Static
+        || arg.text.ends_with('/')
+        || arg.text.split('/').any(|component| component == "..")
+    {
+        return None;
+    }
+    let resolved = try_resolve_against_cwd(Path::new(&arg.text), clean_working_dir)?;
+    let file_name = resolved.file_name()?;
+    let file = std::fs::canonicalize(resolved.parent()?)
+        .ok()?
+        .join(file_name);
+    std::fs::symlink_metadata(&file)
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+        .then_some(file)
 }
 
 /// Rejects pre-`--` positional operands whose static prefix is empty or starts with `-`, so GNU
@@ -335,6 +395,30 @@ fn is_macos_private_alias(alias: &Path, canonical: &Path) -> bool {
 
 // --- Shared delete-program, path & symlink helpers ---
 
+/// A single standalone simple command running a trusted delete program, with no NUL bytes, env
+/// assignments, redirections, or dynamic program name.
+struct StandaloneDelete<'a> {
+    program: DeleteProgram,
+    arguments: &'a [CommandArg],
+}
+
+impl<'a> StandaloneDelete<'a> {
+    fn from_parsed(parsed: &'a ParsedCommand) -> Option<Self> {
+        if parsed.source().contains('\0') {
+            return None;
+        }
+        let cmd = parsed.single_simple_command()?;
+        if !cmd.env_assignments.is_empty() || !cmd.redirects.is_empty() || cmd.program.is_dynamic()
+        {
+            return None;
+        }
+        Some(Self {
+            program: DeleteProgram::from_trusted_program(cmd.program_name())?,
+            arguments: &cmd.arguments,
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeleteProgram {
     Rm,
@@ -368,13 +452,29 @@ impl DeleteProgram {
             Self::Rmdir => RMDIR_SPEC
                 .parse(arguments)
                 .filter(|parsed| !parsed.positionals().is_empty()),
-            Self::Unlink => UNLINK_SPEC.parse(arguments).filter(|parsed| {
-                matches!(
-                    parsed.positionals(),
-                    [only] if only.expansion == WordExpansion::Static
-                )
-            }),
+            Self::Unlink => Self::parse_unlink(arguments),
         }
+    }
+
+    /// Parses invocations that can only delete individual files: `rm` without directory options
+    /// and `unlink`.
+    fn parse_files_only(self, arguments: &[CommandArg]) -> Option<ParsedCli<'_>> {
+        match self {
+            Self::Rm => RM_FILES_SPEC
+                .parse(arguments)
+                .filter(|parsed| !parsed.positionals().is_empty()),
+            Self::Rmdir => None,
+            Self::Unlink => Self::parse_unlink(arguments),
+        }
+    }
+
+    fn parse_unlink(arguments: &[CommandArg]) -> Option<ParsedCli<'_>> {
+        UNLINK_SPEC.parse(arguments).filter(|parsed| {
+            matches!(
+                parsed.positionals(),
+                [only] if only.expansion == WordExpansion::Static
+            )
+        })
     }
 }
 
@@ -428,14 +528,22 @@ mod tests {
 
     const AUTO_ONLY: HookRmConfig = HookRmConfig {
         auto_approve_in_tmp: true,
+        auto_approve_jj_tracked: false,
         force_ask_others: false,
     };
     const AUTO_AND_ASK: HookRmConfig = HookRmConfig {
         auto_approve_in_tmp: true,
+        auto_approve_jj_tracked: false,
         force_ask_others: true,
     };
     const ASK_ONLY: HookRmConfig = HookRmConfig {
         auto_approve_in_tmp: false,
+        auto_approve_jj_tracked: false,
+        force_ask_others: true,
+    };
+    const JJ_AND_ASK: HookRmConfig = HookRmConfig {
+        auto_approve_in_tmp: false,
+        auto_approve_jj_tracked: true,
         force_ask_others: true,
     };
 
@@ -450,9 +558,14 @@ mod tests {
         policy: HookRmConfig,
         roots: &[AllowedTmpRoot],
     ) -> PreToolDecision {
-        evaluate_rm_policy_with_roots(parsed, relative_base_dir, sandbox_mode, policy, || {
-            roots.to_vec()
-        })
+        evaluate_rm_policy_with(
+            parsed,
+            relative_base_dir,
+            sandbox_mode,
+            policy,
+            || roots.to_vec(),
+            |_| Err("jj-tracked approval is disabled in /tmp policy tests".to_owned()),
+        )
     }
 
     fn test_root(dir: &Path) -> Vec<AllowedTmpRoot> {
@@ -642,10 +755,17 @@ mod tests {
     ) {
         let loads = Cell::new(0usize);
         let parsed = ParsedCommand::new(command);
-        let _ = evaluate_rm_policy_with_roots(&parsed, None, sandbox_mode, policy, || {
-            loads.set(loads.get() + 1);
-            Vec::new()
-        });
+        let _ = evaluate_rm_policy_with(
+            &parsed,
+            None,
+            sandbox_mode,
+            policy,
+            || {
+                loads.set(loads.get() + 1);
+                Vec::new()
+            },
+            |_| Err("jj-tracked approval is disabled in /tmp policy tests".to_owned()),
+        );
         assert_eq!(loads.get(), expected_loads);
     }
 
@@ -1366,5 +1486,187 @@ mod tests {
             ),
             PreToolDecision::NoObjection
         );
+    }
+
+    // --- jj-tracked deletions ---
+
+    /// A canonical workspace directory where `tracked.txt`, `other.txt`, and `real/inner.txt` are
+    /// tracked; `untracked.txt` is not; `real/` is a directory; `dir_link` links to `real/`;
+    /// `file_link` links to `tracked.txt`; and `escape` links to a directory outside the workspace
+    /// whose parent holds an untracked `tracked.txt`. The fake jj also reports `real`, `file_link`,
+    /// and a tracked file named `-f` as tracked, so only the policy's own guards can reject them.
+    struct TrackedWorkspace {
+        _temp_dir: tempfile::TempDir,
+        _outside_dir: tempfile::TempDir,
+        root: PathBuf,
+        tracked: HashSet<PathBuf>,
+    }
+
+    fn tracked_workspace() -> TrackedWorkspace {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp_dir.path()).unwrap();
+        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::create_dir(outside.join("deep")).unwrap();
+        std::fs::write(root.join("tracked.txt"), "data").unwrap();
+        std::fs::write(root.join("other.txt"), "data").unwrap();
+        std::fs::write(root.join("untracked.txt"), "data").unwrap();
+        std::fs::write(root.join("real/inner.txt"), "data").unwrap();
+        std::fs::write(root.join("-f"), "data").unwrap();
+        std::fs::write(outside.join("tracked.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real"), root.join("dir_link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("tracked.txt"), root.join("file_link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("deep"), root.join("escape")).unwrap();
+        let tracked = HashSet::from([
+            root.join("tracked.txt"),
+            root.join("other.txt"),
+            root.join("real/inner.txt"),
+            root.join("real"),
+            root.join("file_link"),
+            root.join("-f"),
+        ]);
+        TrackedWorkspace {
+            _temp_dir: temp_dir,
+            _outside_dir: outside_dir,
+            root,
+            tracked,
+        }
+    }
+
+    fn eval_tracked(
+        workspace: &TrackedWorkspace,
+        template: &str,
+        sandbox_mode: SandboxMode,
+        policy: HookRmConfig,
+    ) -> PreToolDecision {
+        let command = template.replace("{root}", &shell_path(&workspace.root));
+        evaluate_rm_policy_with(
+            &ParsedCommand::new(&command),
+            Some(&workspace.root),
+            sandbox_mode,
+            policy,
+            Vec::new,
+            |files| {
+                Ok(files
+                    .iter()
+                    .filter(|file| workspace.tracked.contains(*file))
+                    .cloned()
+                    .collect())
+            },
+        )
+    }
+
+    #[rstest]
+    #[case::tracked_file("rm {root}/tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::several_tracked_files_with_file_flags(
+        "rm -fv {root}/tracked.txt {root}/other.txt",
+        PreToolDecision::AutoApprove
+    )]
+    #[case::long_file_flags(
+        "rm --force --verbose {root}/tracked.txt",
+        PreToolDecision::AutoApprove
+    )]
+    #[case::flag_after_operand("rm {root}/tracked.txt -f", force_ask())]
+    #[case::relative_tracked_file("rm tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::tracked_file_after_double_dash("rm -- tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::unlink_tracked_file("unlink {root}/tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::untracked_file("rm {root}/untracked.txt", force_ask())]
+    #[case::one_untracked_among_tracked("rm {root}/tracked.txt {root}/untracked.txt", force_ask())]
+    #[case::missing_file("rm -f {root}/missing.txt", force_ask())]
+    #[case::recursive_flag("rm -r {root}/tracked.txt", force_ask())]
+    #[case::directory_operand("rm {root}/real", force_ask())]
+    #[case::trailing_slash("rm {root}/tracked.txt/", force_ask())]
+    #[case::rmdir("rmdir {root}/real", force_ask())]
+    #[case::glob_operand("rm {root}/*.txt", force_ask())]
+    #[case::dynamic_operand("rm \"$TARGET\"", force_ask())]
+    #[case::decoded_ansi_c_operand_naming_tracked_file("rm $'{root}/tracked\\x2etxt'", force_ask())]
+    #[case::empty_operand("rm ''", force_ask())]
+    #[case::chained_command("rm {root}/tracked.txt && true", force_ask())]
+    fn test_jj_tracked_policy_cases(#[case] template: &str, #[case] expected: PreToolDecision) {
+        let workspace = tracked_workspace();
+        let actual = eval_tracked(&workspace, template, SandboxMode::Sandboxed, JJ_AND_ASK);
+        assert_eq!(actual, expected, "command: `{template}`");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::tracked_file_through_parent_symlink(
+        "rm {root}/dir_link/inner.txt",
+        PreToolDecision::AutoApprove
+    )]
+    #[case::symlink_leaf_to_tracked_file("rm {root}/file_link", force_ask())]
+    #[case::parent_dir_through_symlink_escapes_workspace(
+        "rm {root}/escape/../tracked.txt",
+        force_ask()
+    )]
+    #[case::relative_parent_dir_through_symlink("rm escape/../tracked.txt", force_ask())]
+    fn test_jj_tracked_policy_resolves_parent_symlinks_but_not_leaf_symlinks(
+        #[case] template: &str,
+        #[case] expected: PreToolDecision,
+    ) {
+        let workspace = tracked_workspace();
+        let actual = eval_tracked(&workspace, template, SandboxMode::Sandboxed, JJ_AND_ASK);
+        assert_eq!(actual, expected, "command: `{template}`");
+    }
+
+    #[rstest]
+    #[case::bypassed_sandbox(SandboxMode::Bypassed, JJ_AND_ASK)]
+    #[case::policy_disabled(SandboxMode::Sandboxed, ASK_ONLY)]
+    fn test_jj_tracked_policy_requires_sandbox_and_opt_in(
+        #[case] sandbox_mode: SandboxMode,
+        #[case] policy: HookRmConfig,
+    ) {
+        let workspace = tracked_workspace();
+        let actual = eval_tracked(&workspace, "rm {root}/tracked.txt", sandbox_mode, policy);
+        assert_eq!(actual, force_ask());
+    }
+
+    #[test]
+    fn test_jj_tracked_policy_fails_closed_when_query_fails() {
+        let workspace = tracked_workspace();
+        let command = format!("rm {}/tracked.txt", shell_path(&workspace.root));
+
+        let actual = evaluate_rm_policy_with(
+            &ParsedCommand::new(&command),
+            None,
+            SandboxMode::Sandboxed,
+            JJ_AND_ASK,
+            Vec::new,
+            |_| Err("jj failed".to_owned()),
+        );
+
+        assert_eq!(actual, force_ask());
+    }
+
+    #[rstest]
+    #[case::tracked_candidate_queries("rm {root}/tracked.txt", 1)]
+    #[case::recursive_delete_skips_query("rm -r {root}/real", 0)]
+    #[case::missing_file_skips_query("rm {root}/missing.txt", 0)]
+    #[case::non_delete_skips_query("ls {root}/tracked.txt", 0)]
+    fn test_jj_tracked_policy_queries_jj_only_for_candidate_deletions(
+        #[case] template: &str,
+        #[case] expected_queries: usize,
+    ) {
+        let workspace = tracked_workspace();
+        let command = template.replace("{root}", &shell_path(&workspace.root));
+        let queries = Cell::new(0usize);
+
+        let _ = evaluate_rm_policy_with(
+            &ParsedCommand::new(&command),
+            None,
+            SandboxMode::Sandboxed,
+            JJ_AND_ASK,
+            Vec::new,
+            |_| {
+                queries.set(queries.get() + 1);
+                Ok(HashSet::new())
+            },
+        );
+
+        assert_eq!(queries.get(), expected_queries);
     }
 }

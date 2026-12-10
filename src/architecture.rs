@@ -228,7 +228,7 @@ define_architecture! {
 
     // --- Agent Lifecycle Hooks (`hook`) ---
     /// Agent-neutral tool-call evaluation, opt-in approval automation, per-agent protocol adapters, deferred warning queue, and in-memory virtual file patching (`hook`).
-    Hook                => [CodeLintRunner, CommandLintCommand, CommandLintRunner, RuleSelection, RuleCatalog, Diagnostic, Paths] (modules: {
+    Hook                => [CodeLintRunner, CommandLintCommand, CommandLintVcs, CommandLintRunner, RuleSelection, RuleCatalog, Diagnostic, Paths] (modules: {
         event => [],
         approval => [event],
         warning_queue => [],

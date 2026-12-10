@@ -17,8 +17,8 @@ Separate **opt-in hook approval automation** (`hook::approval`) from **command c
 | **P1** | **Hook-layer concern, not a lint rule.** | Approval policy lives in `src/hook/approval.rs` and returns `PreToolDecision` (`AutoApprove`, `ForceAsk`, or `NoObjection`). It never emits `Diagnostic`s and never runs in `omnicoach command`. |
 | **P2** | **Coaching always wins.** | `command_lint::runner` runs first on the parsed command. Any diagnostic immediately returns `PreToolDecision::Deny` and is never auto-approved. |
 | **P3** | **Off by default; user-global trust boundary.** | All `[hook]` automation keys default to `false`. `omnicoach hook` loads them **only** from user-global configuration (`~/.config/omnicoach/config.toml` / `$XDG_CONFIG_HOME/omnicoach/config.toml`; `omnicoach hook` does not read `--config`). When discovery falls back to a repository-local `.omnicoach.toml`, `rule_selection` resets `config.hook` to its disabled default and records a warning (explicit `ConfigOverrides::config_path` remains un-stripped for CLI/library validation such as `omnicoach command --config`). |
-| **P4** | **Convenience automation inside an OS sandbox, not a security boundary.** | Auto-approval activates only under `SandboxMode::Sandboxed` on Unix targets (non-Unix targets resolve no default temporary roots). The OS sandbox and the harness's non-overridable permission guardrails remain the security boundary. |
-| **P5** | **Closed-world verification; fail closed on uncertainty.** | Auto-approval requires a single top-level simple command (`ParsedCommand::single_simple_command`), zero NUL bytes, zero env assignments or redirections, a trusted executable name (`rm`, `rmdir`, `unlink`, or their `/bin/` / `/usr/bin/` paths — never `./rm` or arbitrary paths), a closed-world `StrictCliSpec` using `OptionOrder::StopAtFirstPositional` with a pre-`--` positional guard so GNU (permuting) and BSD/macOS (non-permuting) option parsers agree on every operand, and strict containment beneath canonicalized OS-owned temporary roots (`/tmp` and OS-owned `$TMPDIR` inside `/tmp`, `/private/tmp`, or strictly beneath `/private/var/folders`, accepting only un-traversed rooted `$TMPDIR` paths and macOS `/private` mirror aliases). |
+| **P4** | **Convenience automation inside an OS sandbox, not a security boundary.** | Auto-approval activates only under `SandboxMode::Sandboxed`. The OS sandbox and the harness's non-overridable permission guardrails remain the security boundary. |
+| **P5** | **Closed-world verification; fail closed on uncertainty.** | Auto-approval requires a single top-level simple command (`ParsedCommand::single_simple_command`), zero NUL bytes, zero env assignments or redirections, a trusted executable name (`rm`, `rmdir`, `unlink`, or their `/bin/` / `/usr/bin/` paths — never `./rm` or arbitrary paths), a closed-world `StrictCliSpec` using `OptionOrder::StopAtFirstPositional` with a pre-`--` positional guard so GNU (permuting) and BSD/macOS (non-permuting) option parsers agree on every operand, and a per-policy target predicate: strict containment beneath canonicalized OS-owned temporary roots for `/tmp` approval (`/tmp` and OS-owned `$TMPDIR` inside `/tmp`, `/private/tmp`, or strictly beneath `/private/var/folders`, accepting only un-traversed rooted `$TMPDIR` paths and macOS `/private` mirror aliases; non-Unix targets resolve no default temporary roots), or jj-tracked regular files for jj-tracked approval (below). |
 | **P6** | **Delegate parsing; settle meaning once.** | `hook::runner` parses `command_line` once into `ParsedCommand` and passes that AST to both `command_lint::runner` and `hook::approval`. Shared parser facts (`WordExpansion`, `ParsedCommand::single_simple_command`, `StrictCliSpec::allow_glob_positionals`) live in `command_lint::command` ([ADR 012](012_module_placement_by_abstraction.md)). |
 
 ### Wire Protocol and Precedence (`hook::antigravity`)
@@ -35,12 +35,28 @@ Separate **opt-in hook approval automation** (`hook::approval`) from **command c
 - **CWE-88 (Argument injection)**: admits `GlobOnly` operands before `--` only when `static_prefix()` is non-empty and does not start with `'-'`, and rejects trailing `-*` or empty-prefix globs before `--` under `OptionOrder::StopAtFirstPositional`. Uses `CommandArg::static_prefix()` directly (disabling `brush-parser` extended globbing to match default non-interactive Bash) and rejects trailing `'/'` on globs, parent wildcards, `"**"`, `"."` / `".."` dot-glob prefixes, and unprefixed or dotfile globs directly inside a shared temp root (`/tmp/*`, `/tmp/.*`).
 - **CWE-367 (TOCTOU race condition)**: pre-execution `symlink_metadata` checks in a hook necessarily run before `execve`; concurrent symlink swaps by another process are bounded by the OS sandbox rather than the hook.
 
+### jj-Tracked Workspace Deletions (`auto-approve-jj-tracked`)
+
+*Status*: implemented for individual files; recursive directory deletions are tracked in [ROADMAP.md](../../../ROADMAP.md).
+
+Agents can already overwrite any workspace file through their file-editing tools without a prompt, yet deleting a file the user would see in review triggers a destructive-command prompt. The policy auto-approves a deletion when it **destroys nothing an unprompted file edit could not, and jj records it the way it records an edit**:
+
+- **Predicate**: when `auto-approve-jj-tracked = true` and `SandboxMode::Sandboxed`, a standalone `rm` or `unlink` (single simple command, no env assignments or redirections, trusted executable, closed-world `StrictCliSpec` admitting only `rm`'s `-f` and `-v`, static operands only) is auto-approved when every operand is a regular file (not a symlink) tracked in the working-copy commit `@` of its jj workspace. Symlinked parent directories are resolved first, so the check sees the file `rm` actually deletes. Operands with a `..` component are rejected, because lexical normalization would cancel `link/..` against `link` while the kernel resolves `..` from the symlink's target directory.
+- **Tracked check**: each file's workspace is the nearest ancestor holding a `.jj` directory, as `jj` itself resolves it. One read-only `jj file list --ignore-working-copy -r @ root-file:"<path>"...` call per workspace lists the tracked operands; any operand it does not list, or whose path a fileset string literal cannot hold without escapes, falls back to the normal prompt. `--ignore-working-copy` means the hook never snapshots: a snapshot would append an operation and pull stray untracked files into `@`. When `jj` cannot run (for example, with a read-only home directory, where `jj` fails to create its per-repository configuration), the query fails and the deletion keeps its prompt.
+- **Why tracked is the right bar**: a tracked file's last snapshot stays in the operation log, its deletion appears in `jj diff`, and `jj restore <path>` reverts it, exactly like an edit. Edits made since the last snapshot are lost, but an unprompted overwrite would lose them too, so requiring the file to match its snapshot would hold deletion to a stricter bar than editing.
+- **Untracked operands keep the prompt**: without a snapshot, `jj file list` cannot tell a file jj never records (ignored, such as `.env`, build output, or local configuration, or excluded by `snapshot.auto-track`) from a file created since the last snapshot. Files jj never records must keep the prompt, so both do. Agents can discard files they added in `@` with `jj restore <path>` instead: it snapshots first, removes paths that `@-` does not contain, and `jj undo` brings them back (it reverts, rather than deletes, files that already exist in `@-`).
+- **Directories (`rm -r`, follow-up)**: approve a recursive deletion when a symlink-free walk of the directory finds exactly the regular files that `jj file list -r @ <dir>` lists, so nothing untracked or ignored is removed. This applies the per-file rule to every file under the directory.
+- **Precedence**: coaching first (P2, so `rm-in-scratch` still denies deletions inside `scratch/`), then `/tmp` approval, then jj-tracked approval, then `force-ask-others`.
+- **Placement**: the free function `command_lint::vcs::tracked_files`, next to the `JjClient` revision-query trait, owns jj workspace discovery and the tracked-file query ([ADR 012](012_module_placement_by_abstraction.md)); `hook::approval` receives it as an injected closure, so policy tests need no `jj` binary. `Hook` declares a direct dependency on `CommandLintVcs` in `src/architecture.rs`, as it does for `CommandLintCommand`.
+- **Excluded**: glob operands (their matches are only known at execution), `rmdir` (jj does not track directories), sandbox-bypass commands (P4), and repositories without a `.jj` directory. Latency is one `jj` process per workspace, measured at 0.65 s on a CitC jj-on-Piper workspace, and only standalone deletions pay it.
+
 ### Configuration Surface
 
 ```toml
 # ~/.config/omnicoach/config.toml (ignored in repository .omnicoach.toml)
 [hook.rm]
 auto-approve-in-tmp = false
+auto-approve-jj-tracked = false
 force-ask-others = false
 ```
 
@@ -53,9 +69,9 @@ force-ask-others = false
 
 ## 4. Consequences
 
-- Users keep zero behavioral change by default (`[hook.rm]` defaults to `false` / `false`).
+- Users keep zero behavioral change by default (every `[hook.rm]` key defaults to `false`).
 - Any future `[hook.*]` automation policy automatically inherits the repository-origin strip in `rule_selection::load_domain_config_with`.
-- `Hook` depends explicitly on `CommandLintCommand` in `src/architecture.rs` (preserving DAG acyclicity) and owns `hook::approval => [event]`.
+- `Hook` depends explicitly on `CommandLintCommand` and `CommandLintVcs` in `src/architecture.rs` (preserving DAG acyclicity) and owns `hook::approval => [event]`.
 - `rm-in-scratch` (coaching) and `[hook.rm]` (approval) compose cleanly: deleting inside `scratch/` is always denied with coaching feedback, even when `scratch/` itself resides under `/tmp`, while standalone sandboxed `/tmp/...` cleanup can be auto-approved without disabling prompts for workspace deletions.
 
 ## References
@@ -65,3 +81,5 @@ force-ask-others = false
 - **POSIX.1-2024 XBD §4.16 Pathname Resolution** ([pubs.opengroup.org](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html#tag_04_16)) — Establishes that a trailing slash forces resolution of a symlink leaf as a directory.
 - **MITRE CWE-22, CWE-59, CWE-88, and CWE-367** ([CWE-22](https://cwe.mitre.org/data/definitions/22.html), [CWE-59](https://cwe.mitre.org/data/definitions/59.html), [CWE-88](https://cwe.mitre.org/data/definitions/88.html), [CWE-367](https://cwe.mitre.org/data/definitions/367.html)) — Formal definitions of path traversal, link resolution, argument injection, and pre-exec TOCTOU boundaries.
 - **[ADR 012: Module Placement by Abstraction](012_module_placement_by_abstraction.md)** and **[ADR 015: Command Coaching Scope](015_command_coaching_scope.md)** — Repository layering rules and the coaching boundary.
+- **Jujutsu working-copy documentation** ([docs.jj-vcs.dev](https://docs.jj-vcs.dev/latest/working-copy/)) — Explains that jj records working-copy files only when a command snapshots them, and that ignored files are never tracked (basis for the tracked check and the untracked fallback).
+- **Jujutsu CLI reference: `jj file list`, `jj restore`, `jj undo`** ([docs.jj-vcs.dev](https://docs.jj-vcs.dev/latest/cli-reference/)) — Specifies the read-only tracked-path listing, discarding a revision's changes to paths, and operation-log undo.

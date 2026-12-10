@@ -1,8 +1,9 @@
 //! Read-only Jujutsu (`jj`) repository state query client and per-run memoization cache.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
@@ -17,6 +18,8 @@ const COMMIT_SUMMARY_JSONL_TEMPLATE: &str = concat!(
 );
 
 const MAX_QUERIED_REVISIONS: &str = "256";
+
+const WORKSPACE_MARKER_DIR: &str = ".jj";
 
 type RevisionQueryResult = Result<Vec<CommitSummary>, String>;
 type RevisionQueryCache = HashMap<(PathBuf, String), RevisionQueryResult>;
@@ -37,7 +40,7 @@ pub struct CommitSummary {
     pub in_other_workspace: bool,
 }
 
-/// Interface for read-only Jujutsu repository queries.
+/// Interface for read-only Jujutsu revision queries.
 pub trait JjClient {
     /// Evaluates `revset` in `repo_dir` with `--ignore-working-copy` and returns up to the 256 most
     /// recent matching commits.
@@ -54,31 +57,64 @@ pub struct JjCliClient;
 
 impl JjClient for JjCliClient {
     fn query_revisions(&self, repo_dir: &Path, revset: &str) -> Result<Vec<CommitSummary>, String> {
-        let mut command = Command::new("jj");
-        let rev_arg = format!("-r={revset}");
-        command.stdin(Stdio::null()).args([
-            "log",
-            "--no-graph",
-            "--color=never",
-            "--no-pager",
-            "--ignore-working-copy",
-            "--limit",
-            MAX_QUERIED_REVISIONS,
-            &rev_arg,
-            "-T",
-            COMMIT_SUMMARY_JSONL_TEMPLATE,
-        ]);
         let existing_directory = existing_working_directory(repo_dir)
             .ok_or_else(|| format!("working directory does not exist: {}", repo_dir.display()))?;
-        command.current_dir(existing_directory);
-
-        let output = command.output().map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).to_string());
-        }
-
-        parse_commit_summaries_jsonl(&output.stdout)
+        let stdout = run_read_only_jj(
+            existing_directory,
+            &["log"],
+            COMMIT_SUMMARY_JSONL_TEMPLATE,
+            [
+                "--no-graph",
+                "--limit",
+                MAX_QUERIED_REVISIONS,
+                &format!("-r={revset}"),
+            ],
+        )?;
+        parse_commit_summaries_jsonl(&stdout)
     }
+}
+
+/// Returns the subset of `files` tracked in the working-copy commit (`@`) of the jj workspace
+/// containing each file, as recorded by the workspace's last snapshot.
+///
+/// `files` must be absolute paths without symlinked parent directories. A file is untracked when
+/// no ancestor directory holds a `.jj` workspace marker, or when its workspace-relative path cannot
+/// be written as a jj fileset string (non-UTF-8, `"`, `\`, or control characters). Each workspace
+/// is queried with one read-only `jj file list --ignore-working-copy`, so the query never
+/// snapshots the working copy.
+///
+/// # Errors
+///
+/// Returns an error if `jj` fails to spawn or exits unsuccessfully.
+pub fn tracked_files(files: &[PathBuf]) -> Result<HashSet<PathBuf>, String> {
+    let mut files_by_workspace: BTreeMap<&Path, Vec<(&PathBuf, String)>> = BTreeMap::new();
+    for file in files {
+        if let Some(workspace_root) = enclosing_workspace_root(file)
+            && let Some(repo_path) = workspace_relative_fileset_path(file, workspace_root)
+        {
+            files_by_workspace
+                .entry(workspace_root)
+                .or_default()
+                .push((file, repo_path));
+        }
+    }
+
+    let mut tracked = HashSet::new();
+    for (workspace_root, workspace_files) in files_by_workspace {
+        let listed = list_tracked_repo_paths(
+            workspace_root,
+            workspace_files
+                .iter()
+                .map(|(_, repo_path)| repo_path.as_str()),
+        )?;
+        tracked.extend(
+            workspace_files
+                .into_iter()
+                .filter(|(_, repo_path)| listed.contains(repo_path))
+                .map(|(file, _)| file.clone()),
+        );
+    }
+    Ok(tracked)
 }
 
 /// Per-command-lint memoization wrapper around [`JjClient`] deduplicating `(repo_dir, revset)`
@@ -126,6 +162,81 @@ fn parse_commit_summaries_jsonl(stdout: &[u8]) -> Result<Vec<CommitSummary>, Str
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str::<CommitSummary>(line).map_err(|error| error.to_string()))
         .collect()
+}
+
+/// Returns the nearest ancestor of `file` holding a `.jj` workspace marker directory, matching how
+/// `jj` itself discovers the workspace of its working directory.
+fn enclosing_workspace_root(file: &Path) -> Option<&Path> {
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(WORKSPACE_MARKER_DIR).is_dir())
+}
+
+/// Converts `file` to the `/`-separated workspace-relative path that `jj` prints and that a
+/// double-quoted fileset string literal can hold without escapes.
+fn workspace_relative_fileset_path(file: &Path, workspace_root: &Path) -> Option<String> {
+    let segments = file
+        .strip_prefix(workspace_root)
+        .ok()?
+        .components()
+        .map(|component| match component {
+            Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    let repo_path = segments.join("/");
+    let is_literal_safe = !repo_path.is_empty()
+        && !repo_path
+            .chars()
+            .any(|character| matches!(character, '"' | '\\') || character.is_control());
+    is_literal_safe.then_some(repo_path)
+}
+
+fn list_tracked_repo_paths<'a>(
+    workspace_root: &Path,
+    repo_paths: impl Iterator<Item = &'a str>,
+) -> Result<HashSet<String>, String> {
+    let fileset_args = repo_paths.map(|repo_path| format!("root-file:\"{repo_path}\""));
+    let stdout = run_read_only_jj(
+        workspace_root,
+        &["file", "list"],
+        r#"path ++ "\n""#,
+        ["-r", "@", "--"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(fileset_args),
+    )?;
+    let text = String::from_utf8(stdout).map_err(|error| error.to_string())?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+/// Runs `jj <subcommand> --no-pager --color=never --ignore-working-copy -T <template> <args>` in
+/// `working_dir` and returns its stdout. `--ignore-working-copy` keeps the query read-only: it
+/// reads the last snapshot instead of snapshotting the working copy.
+fn run_read_only_jj(
+    working_dir: &Path,
+    subcommand: &[&str],
+    template: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Vec<u8>, String> {
+    let output = Command::new("jj")
+        .stdin(Stdio::null())
+        .current_dir(working_dir)
+        .args(subcommand)
+        .args([
+            "--no-pager",
+            "--color=never",
+            "--ignore-working-copy",
+            "-T",
+            template,
+        ])
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -265,23 +376,94 @@ mod tests {
 
     fn init_temp_jj_repo() -> tempfile::TempDir {
         let temp_repo = tempfile::tempdir().unwrap();
-        let isolated_xdg = temp_repo.path().join(".isolated_xdg");
-        let status = Command::new("jj")
-            .args([
+        run_isolated_jj(
+            temp_repo.path(),
+            &[
                 "git",
                 "init",
                 "--config",
                 "user.name=\"Test\"",
                 "--config",
                 "user.email=\"test@example.com\"",
-            ])
+            ],
+        );
+        temp_repo
+    }
+
+    fn run_isolated_jj(repo_dir: &Path, args: &[&str]) {
+        let isolated_xdg = repo_dir.join(".isolated_xdg");
+        let status = Command::new("jj")
+            .args(args)
             .env("XDG_CONFIG_HOME", &isolated_xdg)
             .stdin(Stdio::null())
-            .current_dir(temp_repo.path())
+            .current_dir(repo_dir)
             .output()
-            .expect("jj git init")
+            .expect("jj runs")
             .status;
         assert!(status.success());
-        temp_repo
+    }
+
+    /// A snapshotted jj workspace holding one file of each tracking state.
+    struct TrackingFixture {
+        _repo: tempfile::TempDir,
+        tracked: PathBuf,
+        nested: PathBuf,
+        ignored: PathBuf,
+        unquotable: PathBuf,
+        created_after_snapshot: PathBuf,
+    }
+
+    fn snapshotted_tracking_fixture() -> TrackingFixture {
+        let repo = init_temp_jj_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        let fixture = TrackingFixture {
+            tracked: root.join("tracked.txt"),
+            nested: root.join("nested/inner.txt"),
+            ignored: root.join("ignored.txt"),
+            unquotable: root.join("say \"hi\".txt"),
+            created_after_snapshot: root.join("fresh.txt"),
+            _repo: repo,
+        };
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n.isolated_xdg/\n").unwrap();
+        for file in [
+            &fixture.tracked,
+            &fixture.nested,
+            &fixture.ignored,
+            &fixture.unquotable,
+        ] {
+            std::fs::write(file, "content\n").unwrap();
+        }
+        run_isolated_jj(&root, &["status"]);
+        std::fs::write(&fixture.created_after_snapshot, "content\n").unwrap();
+        fixture
+    }
+
+    #[test]
+    fn test_tracked_files_lists_only_files_recorded_in_working_copy_snapshot() {
+        let fixture = snapshotted_tracking_fixture();
+        let outside_workspace = tempfile::tempdir().unwrap().path().join("outside.txt");
+
+        let listed = tracked_files(&[
+            fixture.tracked.clone(),
+            fixture.nested.clone(),
+            fixture.ignored,
+            fixture.unquotable,
+            fixture.created_after_snapshot,
+            outside_workspace,
+        ])
+        .expect("jj file list succeeds");
+
+        assert_eq!(listed, HashSet::from([fixture.tracked, fixture.nested]));
+    }
+
+    #[test]
+    fn test_tracked_files_reports_jj_failure_for_invalid_workspace_marker() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp_dir.path().join(WORKSPACE_MARKER_DIR)).unwrap();
+        let file = temp_dir.path().join("file.txt");
+        std::fs::write(&file, "content\n").unwrap();
+
+        assert!(tracked_files(&[file]).is_err());
     }
 }

@@ -1179,7 +1179,7 @@ mod tests {
               |
             2 | auto-approve = true
               | ^^^^^^^^^^^^
-            unknown field `auto-approve`, expected `auto-approve-in-tmp` or `force-ask-others`"}
+            unknown field `auto-approve`, expected one of `auto-approve-in-tmp`, `auto-approve-jj-tracked`, `force-ask-others`"}
     )]
     #[case::forward_architecture_dependency(
         indoc::indoc! {r#"
@@ -1582,6 +1582,7 @@ mod tests {
             loaded.hook.rm,
             crate::config::HookRmConfig {
                 auto_approve_in_tmp: true,
+                auto_approve_jj_tracked: false,
                 force_ask_others: true,
             }
         );

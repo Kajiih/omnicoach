@@ -51,8 +51,12 @@ pub struct HookRmConfig {
     /// targeting entries strictly beneath `/tmp` (and OS-owned `$TMPDIR`).
     #[serde(default)]
     pub auto_approve_in_tmp: bool,
+    /// Auto-approve strictly verified, standalone, sandboxed `rm` or `unlink` calls deleting
+    /// regular files tracked in the working-copy commit (`@`) of their jj workspace.
+    #[serde(default)]
+    pub auto_approve_jj_tracked: bool,
     /// Emit `force_ask` for any `rm`, `rmdir`, or `unlink` command that was neither denied by a
-    /// coaching rule nor auto-approved under `auto-approve-in-tmp`.
+    /// coaching rule nor auto-approved.
     #[serde(default)]
     pub force_ask_others: bool,
 }

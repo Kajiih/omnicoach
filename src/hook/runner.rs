@@ -1067,6 +1067,7 @@ mod tests {
             hook: HookConfig {
                 rm: HookRmConfig {
                     auto_approve_in_tmp: true,
+                    auto_approve_jj_tracked: false,
                     force_ask_others: true,
                 },
             },
@@ -1107,6 +1108,7 @@ mod tests {
             hook: HookConfig {
                 rm: HookRmConfig {
                     auto_approve_in_tmp: false,
+                    auto_approve_jj_tracked: false,
                     force_ask_others: true,
                 },
             },
