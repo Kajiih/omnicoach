@@ -1078,7 +1078,7 @@ fn test_command_lint_multi_workspace_shared_rewrite_cd_and_repo_flag() {
         "{private_out}"
     );
     assert!(
-        shared_out.contains("[shared-workspace-rewrite]"),
+        shared_out.contains("Jujutsu workspace `secondary_ws`"),
         "{shared_out}"
     );
     assert!(cd_out.contains("[shared-workspace-rewrite]"), "{cd_out}");

@@ -132,6 +132,16 @@ pub(super) fn format_bookmark_revset(pattern: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| format!("bookmarks({trimmed})"))
 }
 
+/// Formats `(change_id(<change_id>)::) & working_copies()` for querying active workspaces whose
+/// working-copy commit is or descends from `change_id`, returning `None` when `change_id` is empty
+/// or contains non-alphanumeric characters that could break revset syntax.
+#[must_use]
+pub fn descendant_working_copies_revset(change_id: &str) -> Option<String> {
+    let is_safe_change_id =
+        !change_id.is_empty() && change_id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_safe_change_id.then(|| format!("(change_id({change_id})::) & working_copies()"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RevsetExpr<'a> {
     Symbol,
@@ -555,5 +565,21 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(format_bookmark_revset(pattern).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::short_change_id("xszkspru", Some("(change_id(xszkspru)::) & working_copies()"))]
+    #[case::alphanumeric_id("abc123XY", Some("(change_id(abc123XY)::) & working_copies()"))]
+    #[case::empty("", None)]
+    #[case::punctuation("bad)id", None)]
+    #[case::whitespace("abc def", None)]
+    fn descendant_working_copies_revset_validates_change_id(
+        #[case] change_id: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            descendant_working_copies_revset(change_id).as_deref(),
+            expected
+        );
     }
 }

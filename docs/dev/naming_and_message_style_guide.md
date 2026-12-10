@@ -106,6 +106,7 @@ Templates use a fixed vocabulary so the same thing has the same name in every me
 | `{duplicates}` | Parameters grouped by shared type | bare; each group carries its own backticks, as in `` `source, target: int` `` |
 | `{rule}` | A rule name inside a suppression directive | `` `{rule}` `` |
 | `{revision}` | A VCS revision | `` `{revision}` `` |
+| `{workspaces}` | One or more VCS workspace names built on a revision, with their own backticks (or fallback prose when names are unavailable) | bare |
 | `{command}` | The flagged shell command invocation, as written in the source | `` `{command}` `` |
 | `{program}` | The invoked executable name as written in the command (preferred over `{command}` when the command span can cover multiple lines, such as a here-document) | `` `{program}` `` |
 | `{path}` | A file or directory path referenced by the flagged construct | `` `{path}` `` |

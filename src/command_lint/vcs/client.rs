@@ -14,6 +14,7 @@ const COMMIT_SUMMARY_JSONL_TEMPLATE: &str = concat!(
     r#" ++ ",\"conflict\":" ++ json(self.conflict())"#,
     r#" ++ ",\"divergent\":" ++ json(self.divergent())"#,
     r#" ++ ",\"in_other_workspace\":" ++ json(!self.immutable() && (self.contained_in("::(working_copies() ~ present(@))") || self.working_copies().len() > 1))"#,
+    r#" ++ ",\"other_workspaces\":" ++ json(self.working_copies().filter(|w| !w.current_workspace()).map(|w| w.name()))"#,
     r#" ++ "}\n""#,
 );
 
@@ -38,6 +39,8 @@ pub struct CommitSummary {
     pub divergent: bool,
     /// Whether this commit is mutable and checked out by or an ancestor of another workspace's `@`.
     pub in_other_workspace: bool,
+    /// Names of non-current Jujutsu workspaces whose working-copy commit is this commit.
+    pub other_workspaces: Vec<String>,
 }
 
 /// Interface for read-only Jujutsu revision queries.
@@ -270,8 +273,8 @@ mod tests {
     #[case::empty_stdout(b"", vec![])]
     #[case::multiple_commits(
         indoc::indoc! {br#"
-            {"change_id":"kpqxywon","description":"feat: title\n\nbody with \"quotes\"","conflict":false,"divergent":true,"in_other_workspace":false}
-            {"change_id":"zyultkup","description":"","conflict":true,"divergent":false,"in_other_workspace":true}
+            {"change_id":"kpqxywon","description":"feat: title\n\nbody with \"quotes\"","conflict":false,"divergent":true,"in_other_workspace":false,"other_workspaces":[]}
+            {"change_id":"zyultkup","description":"","conflict":true,"divergent":false,"in_other_workspace":true,"other_workspaces":["agent-a","review-b"]}
         "#},
         vec![
             CommitSummary {
@@ -284,6 +287,7 @@ mod tests {
                 conflict: false,
                 divergent: true,
                 in_other_workspace: false,
+                other_workspaces: Vec::new(),
             },
             CommitSummary {
                 change_id: "zyultkup".to_owned(),
@@ -291,6 +295,7 @@ mod tests {
                 conflict: true,
                 divergent: false,
                 in_other_workspace: true,
+                other_workspaces: vec!["agent-a".to_owned(), "review-b".to_owned()],
             },
         ]
     )]
@@ -305,7 +310,8 @@ mod tests {
     #[rstest::rstest]
     #[case::malformed_json(b"{not-json}\n")]
     #[case::missing_required_field(br#"{"change_id":"kpqxywon"}"#)]
-    #[case::unknown_field(br#"{"change_id":"kpqxywon","description":"","conflict":false,"divergent":false,"in_other_workspace":false,"extra":1}"#)]
+    #[case::missing_other_workspaces(br#"{"change_id":"kpqxywon","description":"","conflict":false,"divergent":false,"in_other_workspace":false}"#)]
+    #[case::unknown_field(br#"{"change_id":"kpqxywon","description":"","conflict":false,"divergent":false,"in_other_workspace":false,"other_workspaces":[],"extra":1}"#)]
     fn test_parse_commit_summaries_jsonl_rejects_invalid_records(#[case] raw_stdout: &[u8]) {
         assert!(parse_commit_summaries_jsonl(raw_stdout).is_err());
     }
@@ -361,6 +367,32 @@ mod tests {
     }
 
     #[test]
+    fn test_jj_cli_client_reports_other_workspace_names_on_descendant_working_copies() {
+        let (_parent, main_ws) = init_multi_workspace_jj_repo("agent-ws");
+        let base = JjCliClient
+            .query_revisions(&main_ws, "@-")
+            .expect("base resolves");
+        let current = JjCliClient
+            .query_revisions(&main_ws, "@")
+            .expect("current working copy resolves");
+        let descendant_revset =
+            super::super::revset::descendant_working_copies_revset(&base[0].change_id)
+                .expect("change id is valid");
+        let working_copy_commits = JjCliClient
+            .query_revisions(&main_ws, &descendant_revset)
+            .expect("working copies resolve");
+        let other_names: Vec<&str> = working_copy_commits
+            .iter()
+            .flat_map(|commit| commit.other_workspaces.iter().map(String::as_str))
+            .collect();
+
+        assert!(base[0].in_other_workspace);
+        assert_eq!(base[0].other_workspaces, Vec::<String>::new());
+        assert_eq!(current[0].other_workspaces, Vec::<String>::new());
+        assert_eq!(other_names, vec!["agent-ws"]);
+    }
+
+    #[test]
     fn test_jj_cli_client_returns_error_on_unknown_revision_or_missing_directory() {
         let temp_repo = init_temp_jj_repo();
 
@@ -388,6 +420,39 @@ mod tests {
             ],
         );
         temp_repo
+    }
+
+    fn init_multi_workspace_jj_repo(secondary_name: &str) -> (tempfile::TempDir, PathBuf) {
+        let parent = tempfile::tempdir().unwrap();
+        let main_ws = parent.path().join("main_ws");
+        let secondary_ws = parent.path().join("secondary_ws");
+        std::fs::create_dir(&main_ws).unwrap();
+        run_isolated_jj(
+            &main_ws,
+            &[
+                "git",
+                "init",
+                "--config",
+                "user.name=\"Test\"",
+                "--config",
+                "user.email=\"test@example.com\"",
+            ],
+        );
+        std::fs::write(main_ws.join("shared.txt"), "base\n").unwrap();
+        run_isolated_jj(&main_ws, &["commit", "-m", "feat: shared base"]);
+        run_isolated_jj(
+            &main_ws,
+            &[
+                "workspace",
+                "add",
+                "-r",
+                "@-",
+                "--name",
+                secondary_name,
+                secondary_ws.to_str().unwrap(),
+            ],
+        );
+        (parent, main_ws)
     }
 
     fn run_isolated_jj(repo_dir: &Path, args: &[&str]) {
