@@ -15,7 +15,7 @@ pub(super) use self::cli_args::{
 pub(crate) use self::cli_args::{OptionOrder, ParsedCli, StrictCliSpec};
 pub use self::model::{
     CommandArg, CommandRedirect, EnvAssignment, InterceptedCommand, RedirectKind, RedirectTarget,
-    ShellScope, WordExpansion,
+    ShellComment, ShellScope, WordExpansion,
 };
 pub(super) use self::model::{
     ExecutionUnit, FdRedirect, FileWriteMode, FileWriteTarget, STDIN_FD, STDOUT_FD,

@@ -14,6 +14,18 @@ pub(in crate::command_lint) const STDOUT_FD: u32 = 1;
 
 const VIRTUAL_DEVICE_ROOTS: &[&str] = &["dev", "proc", "sys"];
 
+/// A POSIX §2.3 Rule 9 shell comment (`# ...` to end of line) parsed from the outer script.
+///
+/// Extracted outside words, quotes, command substitutions, arithmetic headers, and here-document
+/// bodies (including comments inside compound blocks, subshells, and process substitutions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellComment {
+    /// UTF-8 byte span starting at `#` and excluding any trailing `\r` or `\n`.
+    pub span: SourceSpan,
+    /// Raw comment text starting with `#` (excluding trailing line endings).
+    pub text: String,
+}
+
 /// Representation of a single intercepted CLI command invocation within a
 /// [`crate::command_lint::command::ParsedCommand`].
 #[derive(Debug, Clone, PartialEq, Eq)]

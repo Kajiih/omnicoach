@@ -12,8 +12,8 @@ use brush_parser::Token;
 use brush_parser::ast::{
     AndOr, AndOrList, CaseClauseCommand, Command, CommandPrefixOrSuffixItem, CompoundCommand,
     CompoundList, CompoundListItem, ForClauseCommand, FunctionBody, FunctionDefinition,
-    IfClauseCommand, IoFileRedirectTarget, IoHereDocument, IoRedirect, Pipeline, RedirectList,
-    SimpleCommand, SourceLocation, SubshellCommand, WhileOrUntilClauseCommand, Word,
+    IfClauseCommand, IoFileRedirectTarget, IoHereDocument, IoRedirect, Pipeline, Program,
+    RedirectList, SimpleCommand, SourceLocation, SubshellCommand, WhileOrUntilClauseCommand, Word,
 };
 
 use super::span_projection::{CharToByteMap, trim_trailing_newline};
@@ -171,6 +171,147 @@ impl<'a> AstSpanIndex<'a> {
     pub(super) fn pipeline_span(&self, pipeline: &Pipeline) -> Option<SourceSpan> {
         self.pipeline_node_extent(pipeline)
             .map(|extent| extent.span)
+    }
+
+    /// Extracts POSIX §2.3 Rule 9 shell comment spans (`# ...` excluding trailing `\r`/`\n`) from
+    /// gaps between outer-script tokens, masking arithmetic `(( ... ))` and `for (( ... ))`
+    /// headers where Bash does not recognize `#` comments.
+    ///
+    /// Call only for outer-script parses (`base_byte_offset == 0`) where `token_spans` index
+    /// directly into `self.source`.
+    pub(super) fn top_level_comment_spans(&self, program: &Program) -> Vec<SourceSpan> {
+        // `brush-parser` attaches skipped `# ...` comments preceding a line break to the
+        // `Token::Operator("\n", _)` span, so exclude bare newline operators when computing
+        // non-comment occupied intervals, and mask arithmetic `(( ... ))` spans where
+        // `brush-parser` 0.4.0 skips `#` lines that Bash treats as syntax errors.
+        let mut occupied: Vec<SourceSpan> = self
+            .tokens
+            .iter()
+            .zip(&self.token_spans)
+            .filter_map(|(token, &span)| match token {
+                Token::Operator(op, _) if op == "\n" => None,
+                _ => Some(span),
+            })
+            .collect();
+        self.collect_program_arithmetic_masks(program, &mut occupied);
+        occupied.sort_by_key(|span| (span.start, span.end));
+
+        let mut comments = Vec::new();
+        let mut cursor = 0usize;
+        for token_span in occupied {
+            if token_span.start > cursor {
+                collect_gap_comments(self.source, cursor, token_span.start, &mut comments);
+            }
+            cursor = cursor.max(token_span.end);
+        }
+        if cursor < self.source.len() {
+            collect_gap_comments(self.source, cursor, self.source.len(), &mut comments);
+        }
+        comments
+    }
+
+    fn collect_program_arithmetic_masks(&self, program: &Program, out: &mut Vec<SourceSpan>) {
+        for list in &program.complete_commands {
+            self.collect_list_arithmetic_masks(list, out);
+        }
+    }
+
+    fn collect_list_arithmetic_masks(&self, list: &CompoundList, out: &mut Vec<SourceSpan>) {
+        for CompoundListItem(and_or, _) in &list.0 {
+            self.collect_pipeline_arithmetic_masks(&and_or.first, out);
+            for item in &and_or.additional {
+                let pipeline = match item {
+                    AndOr::And(pipeline) | AndOr::Or(pipeline) => pipeline,
+                };
+                self.collect_pipeline_arithmetic_masks(pipeline, out);
+            }
+        }
+    }
+
+    fn collect_pipeline_arithmetic_masks(&self, pipeline: &Pipeline, out: &mut Vec<SourceSpan>) {
+        for command in &pipeline.seq {
+            self.collect_command_arithmetic_masks(command, out);
+        }
+    }
+
+    fn collect_command_arithmetic_masks(&self, command: &Command, out: &mut Vec<SourceSpan>) {
+        match command {
+            Command::Simple(_) | Command::ExtendedTest(_, _) => {}
+            Command::Compound(compound, _)
+            | Command::Function(FunctionDefinition {
+                body: FunctionBody(compound, _),
+                ..
+            }) => self.collect_compound_arithmetic_masks(compound, out),
+        }
+    }
+
+    fn collect_compound_arithmetic_masks(
+        &self,
+        compound: &CompoundCommand,
+        out: &mut Vec<SourceSpan>,
+    ) {
+        match compound {
+            CompoundCommand::Arithmetic(_) => {
+                if let Some(extent) = self.extent_of(compound) {
+                    out.push(extent.span);
+                }
+            }
+            CompoundCommand::ArithmeticForClause(arith_for) => {
+                if let Some(for_extent) = self.extent_of(compound) {
+                    let header_end = self
+                        .find_keyword_start_after(for_extent.span.start, "do")
+                        .unwrap_or(for_extent.span.end);
+                    out.push(SourceSpan::new(for_extent.span.start, header_end));
+                }
+                self.collect_list_arithmetic_masks(&arith_for.body.list, out);
+            }
+            CompoundCommand::Subshell(SubshellCommand { list, .. }) => {
+                self.collect_list_arithmetic_masks(list, out);
+            }
+            CompoundCommand::BraceGroup(brace) => {
+                self.collect_list_arithmetic_masks(&brace.list, out);
+            }
+            CompoundCommand::ForClause(ForClauseCommand { body, .. }) => {
+                self.collect_list_arithmetic_masks(&body.list, out);
+            }
+            CompoundCommand::CaseClause(CaseClauseCommand { cases, .. }) => {
+                for case_item in cases {
+                    if let Some(case_commands) = &case_item.cmd {
+                        self.collect_list_arithmetic_masks(case_commands, out);
+                    }
+                }
+            }
+            CompoundCommand::IfClause(if_clause) => {
+                self.collect_list_arithmetic_masks(&if_clause.condition, out);
+                self.collect_list_arithmetic_masks(&if_clause.then, out);
+                if let Some(elses) = &if_clause.elses {
+                    for else_clause in elses {
+                        if let Some(cond) = &else_clause.condition {
+                            self.collect_list_arithmetic_masks(cond, out);
+                        }
+                        self.collect_list_arithmetic_masks(&else_clause.body, out);
+                    }
+                }
+            }
+            CompoundCommand::WhileClause(WhileOrUntilClauseCommand(condition, body, _))
+            | CompoundCommand::UntilClause(WhileOrUntilClauseCommand(condition, body, _)) => {
+                self.collect_list_arithmetic_masks(condition, out);
+                self.collect_list_arithmetic_masks(&body.list, out);
+            }
+            CompoundCommand::Coprocess(coprocess) => {
+                self.collect_command_arithmetic_masks(&coprocess.body, out);
+            }
+        }
+    }
+
+    fn find_keyword_start_after(&self, after: usize, keyword: &str) -> Option<usize> {
+        self.tokens
+            .iter()
+            .zip(&self.token_spans)
+            .find_map(|(token, &span)| {
+                (span.start >= after && matches!(token, Token::Word(word, _) if word == keyword))
+                    .then_some(span.start)
+            })
     }
 
     fn compound_list_extent(&self, list: &CompoundList) -> Option<LoweredExtent> {
@@ -617,4 +758,20 @@ fn assignment_value_span(name: &str, full_word: &Word, full_span: SourceSpan) ->
         (full_span.start + value_offset).min(full_span.end),
         full_span.end,
     )
+}
+
+fn collect_gap_comments(source: &str, start: usize, end: usize, out: &mut Vec<SourceSpan>) {
+    let Some(gap) = source.get(start..end) else {
+        return;
+    };
+    let mut line_start = start;
+    for raw_line in gap.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with('#') {
+            let hash_offset = line_start + (line.len() - trimmed.len());
+            out.push(SourceSpan::new(hash_offset, line_start + line.len()));
+        }
+        line_start += raw_line.len() + 1;
+    }
 }

@@ -1,7 +1,9 @@
 //! Shell command-line AST and word-expansion parser (`brush_parser` on host and WASI targets;
 //! zero-import stub on `wasm32-unknown-unknown`).
 
-use super::model::{CommandPipeline, ExecutionUnit, InterceptedCommand, ShellPipeline};
+use super::model::{
+    CommandPipeline, ExecutionUnit, InterceptedCommand, ShellComment, ShellPipeline,
+};
 use crate::diagnostic::{SourceLocation, SourceSpan};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -21,6 +23,7 @@ pub struct ParsedCommand {
     is_single_simple_command: bool,
     commands: Vec<InterceptedCommand>,
     pipelines: Vec<CommandPipeline>,
+    comments: Vec<ShellComment>,
 }
 
 impl ParsedCommand {
@@ -38,6 +41,7 @@ impl ParsedCommand {
                 is_single_simple_command: lowered.is_single_simple_command,
                 commands: lowered.commands,
                 pipelines: lowered.pipelines,
+                comments: lowered.comments,
             }
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -48,6 +52,7 @@ impl ParsedCommand {
                 is_single_simple_command: false,
                 commands: Vec::new(),
                 pipelines: Vec::new(),
+                comments: Vec::new(),
             }
         }
     }
@@ -69,6 +74,15 @@ impl ParsedCommand {
     #[must_use]
     pub fn commands(&self) -> &[InterceptedCommand] {
         &self.commands
+    }
+
+    /// Outer-script POSIX §2.3 Rule 9 shell comments (`# ...` to end of line) outside words,
+    /// quotes, command substitutions, arithmetic headers, and here-document bodies (including
+    /// comments inside compound blocks, subshells, and process substitutions). Empty on syntax
+    /// errors or on `wasm32-unknown-unknown`.
+    #[must_use]
+    pub fn comments(&self) -> &[ShellComment] {
+        &self.comments
     }
 
     /// Returns the sole top-level simple command when this script parsed cleanly as a single
@@ -1855,5 +1869,95 @@ mod tests {
             pipelines: vec!["jj diff | head -n 5"],
         };
         assert_eq!(observed, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::trailing_comment(
+        "jj squash --into shared_rev # omni:ask[shared-workspace-rewrite] -- approved",
+        &["# omni:ask[shared-workspace-rewrite] -- approved"]
+    )]
+    #[case::leading_and_trailing_comments(
+        indoc::indoc! {r"
+            # first comment
+            jj status # second comment
+            # third comment"},
+        &["# first comment", "# second comment", "# third comment"]
+    )]
+    #[case::comment_only_script("# standalone comment", &["# standalone comment"])]
+    #[case::crlf_comments("jj status # win\r\n# next\r\n", &["# win", "# next"])]
+    #[case::utf8_prefix_before_comment("echo héllo # café", &["# café"])]
+    #[case::comment_after_semicolon_operator("jj status;# after op", &["# after op"])]
+    #[case::heredoc_header_comment_kept_and_body_ignored(
+        indoc::indoc! {r"
+            cat <<EOF # header comment
+            # body line is not a comment
+            EOF"},
+        &["# header comment"]
+    )]
+    #[case::heredoc_hash_delimiter_ignored(
+        indoc::indoc! {r"
+            cat <<'#END'
+            # body line
+            #END"},
+        &[]
+    )]
+    #[case::word_internal_hash_ignored("echo foo#not-a-comment", &[])]
+    #[case::single_quoted_hash_ignored("echo '# not a comment'", &[])]
+    #[case::double_quoted_hash_ignored(r##"echo "# not a comment""##, &[])]
+    #[case::escaped_hash_ignored(r"echo \# not a comment", &[])]
+    #[case::parameter_length_hash_ignored("echo ${#HOME}", &[])]
+    #[case::command_substitution_comment_ignored("echo $(jj status # inner comment\n)", &[])]
+    #[case::backtick_substitution_comment_ignored("echo `jj status # inner comment\n`", &[])]
+    #[case::arithmetic_command_hash_ignored(
+        indoc::indoc! {r"
+            if false; then (( 1
+            # omni:ask[shared-workspace-rewrite] -- fake
+            )); fi; jj status"},
+        &[]
+    )]
+    #[case::arithmetic_for_header_hash_ignored_body_kept(
+        indoc::indoc! {r"
+            for (( i=0;
+            # fake in header
+            i<1; i++ )); do # body comment
+            true
+            done"},
+        &["# body comment"]
+    )]
+    #[case::multiline_quoted_hash_ignored(
+        indoc::indoc! {r"
+            echo 'line1
+            # inside single quotes
+            line3'"},
+        &[]
+    )]
+    #[case::tab_stripped_heredoc_body_ignored(
+        concat!("cat <<-EOF # header\n", "\t# body line\n", "\tEOF"),
+        &["# header"]
+    )]
+    #[case::line_continuation_after_blank_keeps_comment("echo a \\\n# comment", &["# comment"])]
+    #[case::line_continuation_inside_word_ignores_hash("echo a\\\n#not-a-comment", &[])]
+    #[case::subshell_and_process_sub_comments_captured(
+        indoc::indoc! {r"
+            (jj status # subshell
+            ) && diff <(cat a # procsub
+            ) b"},
+        &["# subshell", "# procsub"]
+    )]
+    #[case::syntax_error_yields_no_comments(r#"jj status "unterminated # comment"#, &[])]
+    fn test_top_level_shell_comments(#[case] script: &str, #[case] expected: &[&str]) {
+        let parsed = ParsedCommand::new(script);
+        let extracted: Vec<(&str, &str)> = parsed
+            .comments()
+            .iter()
+            .map(|comment| {
+                (
+                    comment.text.as_str(),
+                    &script[comment.span.start..comment.span.end],
+                )
+            })
+            .collect();
+        let expected_pairs: Vec<(&str, &str)> = expected.iter().map(|&text| (text, text)).collect();
+        assert_eq!(extracted, expected_pairs, "script: `{script}`");
     }
 }

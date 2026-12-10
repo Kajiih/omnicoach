@@ -15,8 +15,8 @@ use brush_parser::{ParserOptions, TokenizerOptions};
 
 use super::super::model::{
     CommandArg, CommandPipeline, CommandRedirect, EnvAssignment, InterceptedCommand,
-    PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellScope, WordExpansion,
-    WorkingDirState,
+    PipelineMembership, RedirectKind, RedirectTarget, STDOUT_FD, ShellComment, ShellScope,
+    WordExpansion, WorkingDirState,
 };
 use super::super::wrappers::{CdEffect, classify_cd_effect};
 use super::ast_spans::{
@@ -30,11 +30,14 @@ pub(super) struct LoweredScript {
     pub(super) is_single_simple_command: bool,
     pub(super) commands: Vec<InterceptedCommand>,
     pub(super) pipelines: Vec<CommandPipeline>,
+    pub(super) comments: Vec<ShellComment>,
 }
 
-/// Tokenizes and parses `source`, returning all extracted [`InterceptedCommand`]s and pipelines.
+/// Tokenizes and parses `source`, returning all extracted [`InterceptedCommand`]s, pipelines, and
+/// outer-script [`ShellComment`]s.
 pub(super) fn lower_script(source: &str) -> LoweredScript {
     let mut sink = LoweredSink::new();
+    let mut comments = Vec::new();
     let top_level_single = parse_script_into(
         source,
         0,
@@ -42,6 +45,7 @@ pub(super) fn lower_script(source: &str) -> LoweredScript {
         &WorkingDirState::initial(),
         false,
         &mut sink,
+        Some(&mut comments),
     );
     let has_syntax_error = top_level_single.is_none();
     let is_single_simple_command = top_level_single == Some(true) && sink.commands.len() == 1;
@@ -50,6 +54,7 @@ pub(super) fn lower_script(source: &str) -> LoweredScript {
         is_single_simple_command,
         commands: sink.commands,
         pipelines: sink.pipelines,
+        comments,
     }
 }
 
@@ -62,6 +67,7 @@ fn parse_script_into(
     initial_cwd: &WorkingDirState,
     stdout_diverted: bool,
     out: &mut LoweredSink,
+    comments_out: Option<&mut Vec<ShellComment>>,
 ) -> Option<bool> {
     let parser_options = ParserOptions {
         enable_extended_globbing: false,
@@ -76,6 +82,20 @@ fn parse_script_into(
     let is_single_simple = is_top_level_single_simple_command(&program);
 
     let context = LoweringContext::from_tokens(source, base_byte_offset, tokens, parser_options);
+    if let Some(comments) = comments_out {
+        comments.extend(
+            context
+                .spans
+                .top_level_comment_spans(&program)
+                .into_iter()
+                .filter_map(|span| {
+                    source.get(span.start..span.end).map(|text| ShellComment {
+                        span,
+                        text: text.to_owned(),
+                    })
+                }),
+        );
+    }
     let walker = ScriptWalker { context: &context };
     let mut cwd = initial_cwd.clone();
     walker.walk_program(&program, scopes, &mut cwd, stdout_diverted, out);
@@ -1043,6 +1063,7 @@ impl ScriptWalker<'_> {
             sink.cwd,
             true,
             sink.out,
+            None,
         );
         if pushed {
             sink.scopes.pop();
