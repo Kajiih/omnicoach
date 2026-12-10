@@ -1352,9 +1352,25 @@ fn run_rm_approval_hook_case(
     let command_line = command_template
         .replace("{tmp}", &tmp_posix)
         .replace("{artifact}", &artifact_posix);
+    run_antigravity_pre_tool_use(
+        &repo_dir,
+        &artifact_dir,
+        &xdg_dir,
+        &command_line,
+        bypass_sandbox,
+    )
+}
+
+fn run_antigravity_pre_tool_use(
+    workspace_dir: &std::path::Path,
+    artifact_dir: &std::path::Path,
+    xdg_dir: &std::path::Path,
+    command_line: &str,
+    bypass_sandbox: bool,
+) -> String {
     let payload = serde_json::json!({
-        "workspacePaths": [&repo_dir],
-        "artifactDirectoryPath": &artifact_dir,
+        "workspacePaths": [workspace_dir],
+        "artifactDirectoryPath": artifact_dir,
         "toolCall": {
             "name": "run_command",
             "args": {
@@ -1368,12 +1384,113 @@ fn run_rm_approval_hook_case(
     let mut command = Command::cargo_bin(BIN_NAME).unwrap();
     command
         .args(["hook", "antigravity", "pre-tool-use"])
-        .current_dir(&repo_dir)
-        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .current_dir(workspace_dir)
+        .env("XDG_CONFIG_HOME", xdg_dir)
         .write_stdin(payload);
     let output = command.output().unwrap();
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// A snapshotted jj workspace where `src/` holds only tracked files, `build/` holds an ignored
+/// file, and `fresh.txt` was created after the last snapshot, with a user-global config that
+/// enables jj-tracked deletion approval.
+#[cfg(unix)]
+struct JjTrackedRmFixture {
+    temp_dir: tempfile::TempDir,
+    repo_dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+fn jj_tracked_rm_fixture() -> JjTrackedRmFixture {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let repo_dir = temp_dir.path().join("repo");
+    fs::create_dir_all(repo_dir.join("src/nested")).unwrap();
+    fs::create_dir_all(repo_dir.join("build")).unwrap();
+    run_jj_in(&repo_dir, &["git", "init"]);
+    fs::write(repo_dir.join(".gitignore"), "build/\n").unwrap();
+    fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo_dir.join("src/nested/lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(repo_dir.join("build/out.o"), "binary\n").unwrap();
+    run_jj_in(&repo_dir, &["status"]);
+    fs::write(repo_dir.join("fresh.txt"), "new\n").unwrap();
+    write_jj_tracked_hook_config(temp_dir.path());
+    JjTrackedRmFixture { temp_dir, repo_dir }
+}
+
+/// Writes a user-global config under `<base>/xdg` that enables jj-tracked deletion approval.
+#[cfg(unix)]
+fn write_jj_tracked_hook_config(base: &std::path::Path) {
+    fs::create_dir_all(base.join("xdg/omnicoach")).unwrap();
+    let hook_toml = indoc! {"
+        [hook.rm]
+        auto-approve-jj-tracked = true
+        force-ask-others = true
+    "};
+    fs::write(base.join("xdg/omnicoach/config.toml"), hook_toml).unwrap();
+}
+
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::tracked_file("rm {repo}/src/main.rs", r#"{"decision":"auto_approve"}"#)]
+#[case::tracked_tree("rm -rf {repo}/src/", r#"{"decision":"auto_approve"}"#)]
+#[case::ignored_tree("rm -rf {repo}/build", r#"{"decision":"force_ask""#)]
+#[case::file_created_after_snapshot("rm {repo}/fresh.txt", r#"{"decision":"force_ask""#)]
+fn test_hook_antigravity_jj_tracked_rm_approval_end_to_end(
+    #[case] command_template: &str,
+    #[case] expected_prefix: &str,
+) {
+    let fixture = jj_tracked_rm_fixture();
+    let repo_posix = fixture.repo_dir.to_string_lossy().replace('\\', "/");
+    let command_line = command_template.replace("{repo}", &repo_posix);
+
+    let stdout = run_antigravity_pre_tool_use(
+        &fixture.repo_dir,
+        &fixture.temp_dir.path().join("brain"),
+        &fixture.temp_dir.path().join("xdg"),
+        &command_line,
+        false,
+    );
+
+    assert!(
+        stdout.trim().starts_with(expected_prefix),
+        "`{command_line}` produced `{stdout}`"
+    );
+}
+
+/// Deleting a whole workspace never qualifies, even when every working-copy file is tracked: no
+/// ancestor of the workspace root holds a `.jj` directory, so jj tracks nothing for the operand,
+/// and its own `.jj` metadata is untracked anyway.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::tracked_subtree("rm -rf {repo}/src", r#"{"decision":"auto_approve"}"#)]
+#[case::whole_workspace("rm -rf {repo}", r#"{"decision":"force_ask""#)]
+fn test_hook_antigravity_jj_tracked_rm_never_approves_deleting_a_workspace(
+    #[case] command_template: &str,
+    #[case] expected_prefix: &str,
+) {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let repo_dir = temp_dir.path().join("repo");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    run_jj_in(&repo_dir, &["git", "init"]);
+    fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    run_jj_in(&repo_dir, &["status"]);
+    write_jj_tracked_hook_config(temp_dir.path());
+    let repo_posix = repo_dir.to_string_lossy().replace('\\', "/");
+    let command_line = command_template.replace("{repo}", &repo_posix);
+
+    let stdout = run_antigravity_pre_tool_use(
+        &repo_dir,
+        &temp_dir.path().join("brain"),
+        &temp_dir.path().join("xdg"),
+        &command_line,
+        false,
+    );
+
+    assert!(
+        stdout.trim().starts_with(expected_prefix),
+        "`{command_line}` produced `{stdout}`"
+    );
 }
 
 fn run_with_closed_stdout_pipe(args: &[&str]) -> (Option<i32>, String) {

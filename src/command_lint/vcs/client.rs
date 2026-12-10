@@ -74,44 +74,40 @@ impl JjClient for JjCliClient {
     }
 }
 
-/// Returns the subset of `files` tracked in the working-copy commit (`@`) of the jj workspace
-/// containing each file, as recorded by the workspace's last snapshot.
+/// Returns the files tracked in the working-copy commit (`@`) of their jj workspace that lie at or
+/// beneath any of `paths`, as recorded by the workspace's last snapshot.
 ///
-/// `files` must be absolute paths without symlinked parent directories. A file is untracked when
-/// no ancestor directory holds a `.jj` workspace marker, or when its workspace-relative path cannot
-/// be written as a jj fileset string (non-UTF-8, `"`, `\`, or control characters). Each workspace
-/// is queried with one read-only `jj file list --ignore-working-copy`, so the query never
+/// `paths` must be absolute, without symlinked parent directories; a file path yields itself when
+/// tracked, and a directory path yields every tracked file beneath it. A path contributes nothing
+/// when no ancestor directory holds a `.jj` workspace marker, or when its workspace-relative path
+/// cannot be written as a jj fileset string (non-UTF-8, `"`, `\`, or control characters). Each
+/// workspace is queried with one read-only `jj file list --ignore-working-copy`, so the query never
 /// snapshots the working copy.
 ///
 /// # Errors
 ///
 /// Returns an error if `jj` fails to spawn or exits unsuccessfully.
-pub fn tracked_files(files: &[PathBuf]) -> Result<HashSet<PathBuf>, String> {
-    let mut files_by_workspace: BTreeMap<&Path, Vec<(&PathBuf, String)>> = BTreeMap::new();
-    for file in files {
-        if let Some(workspace_root) = enclosing_workspace_root(file)
-            && let Some(repo_path) = workspace_relative_fileset_path(file, workspace_root)
+pub fn tracked_files(paths: &[PathBuf]) -> Result<HashSet<PathBuf>, String> {
+    let mut repo_paths_by_workspace: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+    for path in paths {
+        if let Some(workspace_root) = enclosing_workspace_root(path)
+            && let Some(repo_path) = workspace_relative_fileset_path(path, workspace_root)
         {
-            files_by_workspace
+            repo_paths_by_workspace
                 .entry(workspace_root)
                 .or_default()
-                .push((file, repo_path));
+                .push(repo_path);
         }
     }
 
     let mut tracked = HashSet::new();
-    for (workspace_root, workspace_files) in files_by_workspace {
-        let listed = list_tracked_repo_paths(
-            workspace_root,
-            workspace_files
-                .iter()
-                .map(|(_, repo_path)| repo_path.as_str()),
-        )?;
+    for (workspace_root, repo_paths) in repo_paths_by_workspace {
+        let listed =
+            list_tracked_repo_paths(workspace_root, repo_paths.iter().map(String::as_str))?;
         tracked.extend(
-            workspace_files
-                .into_iter()
-                .filter(|(_, repo_path)| listed.contains(repo_path))
-                .map(|(file, _)| file.clone()),
+            listed
+                .iter()
+                .map(|repo_path| workspace_root.join(repo_path)),
         );
     }
     Ok(tracked)
@@ -164,18 +160,18 @@ fn parse_commit_summaries_jsonl(stdout: &[u8]) -> Result<Vec<CommitSummary>, Str
         .collect()
 }
 
-/// Returns the nearest ancestor of `file` holding a `.jj` workspace marker directory, matching how
+/// Returns the nearest ancestor of `path` holding a `.jj` workspace marker directory, matching how
 /// `jj` itself discovers the workspace of its working directory.
-fn enclosing_workspace_root(file: &Path) -> Option<&Path> {
-    file.ancestors()
+fn enclosing_workspace_root(path: &Path) -> Option<&Path> {
+    path.ancestors()
         .skip(1)
         .find(|dir| dir.join(WORKSPACE_MARKER_DIR).is_dir())
 }
 
-/// Converts `file` to the `/`-separated workspace-relative path that `jj` prints and that a
+/// Converts `path` to the `/`-separated workspace-relative path that `jj` prints and that a
 /// double-quoted fileset string literal can hold without escapes.
-fn workspace_relative_fileset_path(file: &Path, workspace_root: &Path) -> Option<String> {
-    let segments = file
+fn workspace_relative_fileset_path(path: &Path, workspace_root: &Path) -> Option<String> {
+    let segments = path
         .strip_prefix(workspace_root)
         .ok()?
         .components()
@@ -196,18 +192,22 @@ fn list_tracked_repo_paths<'a>(
     workspace_root: &Path,
     repo_paths: impl Iterator<Item = &'a str>,
 ) -> Result<HashSet<String>, String> {
-    let fileset_args = repo_paths.map(|repo_path| format!("root-file:\"{repo_path}\""));
+    // `root:` matches the path itself and everything beneath it, so one pattern serves both file
+    // and directory paths.
+    let fileset_args = repo_paths.map(|repo_path| format!("root:\"{repo_path}\""));
     let stdout = run_read_only_jj(
         workspace_root,
         &["file", "list"],
-        r#"path ++ "\n""#,
+        // NUL-terminated, because paths may contain newlines; splitting on lines would turn one
+        // tracked path into several fake ones.
+        r#"path ++ "\0""#,
         ["-r", "@", "--"]
             .map(str::to_owned)
             .into_iter()
             .chain(fileset_args),
     )?;
     let text = String::from_utf8(stdout).map_err(|error| error.to_string())?;
-    Ok(text.lines().map(str::to_owned).collect())
+    Ok(text.split_terminator('\0').map(str::to_owned).collect())
 }
 
 /// Runs `jj <subcommand> --no-pager --color=never --ignore-working-copy -T <template> <args>` in
@@ -403,11 +403,14 @@ mod tests {
         assert!(status.success());
     }
 
-    /// A snapshotted jj workspace holding one file of each tracking state.
+    /// A snapshotted jj workspace holding one file of each tracking state, including a tracked
+    /// file whose name contains a newline followed by the name of an ignored file.
     struct TrackingFixture {
         _repo: tempfile::TempDir,
         tracked: PathBuf,
         nested: PathBuf,
+        nested_ignored: PathBuf,
+        nested_newline_named: PathBuf,
         ignored: PathBuf,
         unquotable: PathBuf,
         created_after_snapshot: PathBuf,
@@ -419,6 +422,8 @@ mod tests {
         let fixture = TrackingFixture {
             tracked: root.join("tracked.txt"),
             nested: root.join("nested/inner.txt"),
+            nested_ignored: root.join("nested/ignored.txt"),
+            nested_newline_named: root.join("nested/evil\nignored.txt"),
             ignored: root.join("ignored.txt"),
             unquotable: root.join("say \"hi\".txt"),
             created_after_snapshot: root.join("fresh.txt"),
@@ -429,6 +434,8 @@ mod tests {
         for file in [
             &fixture.tracked,
             &fixture.nested,
+            &fixture.nested_ignored,
+            &fixture.nested_newline_named,
             &fixture.ignored,
             &fixture.unquotable,
         ] {
@@ -455,6 +462,19 @@ mod tests {
         .expect("jj file list succeeds");
 
         assert_eq!(listed, HashSet::from([fixture.tracked, fixture.nested]));
+    }
+
+    #[test]
+    fn test_tracked_files_lists_tracked_files_beneath_a_directory() {
+        let fixture = snapshotted_tracking_fixture();
+        let nested_dir = fixture.nested.parent().unwrap().to_path_buf();
+
+        let listed = tracked_files(&[nested_dir]).expect("jj file list succeeds");
+
+        assert_eq!(
+            listed,
+            HashSet::from([fixture.nested, fixture.nested_newline_named])
+        );
     }
 
     #[test]

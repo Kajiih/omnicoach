@@ -40,13 +40,20 @@ const RM_SPEC: StrictCliSpec = StrictCliSpec {
     ..StrictCliSpec::DEFAULT
 };
 
-/// `rm` options that never delete directories, for approving deletions of individual files.
-const RM_FILES_SPEC: StrictCliSpec = StrictCliSpec {
+/// `rm` options admitted when approving deletions of jj-tracked files and directory trees. A
+/// directory operand without `-r` makes `rm` fail without deleting anything, so one spec serves
+/// both shapes.
+const RM_TRACKED_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
-    short_flags: "fv",
-    long_flags: &["force", "verbose"],
+    short_flags: "frRv",
+    long_flags: &["force", "recursive", "verbose"],
     ..StrictCliSpec::DEFAULT
 };
+
+/// Directory entries a recursive tracked-file deletion may walk before it keeps the prompt, so a
+/// huge tree on a slow network filesystem cannot stall the hook in the walk. The `jj` listing that
+/// precedes the walk is not bounded.
+const MAX_WALKED_TREE_ENTRIES: usize = 10_000;
 
 const RMDIR_SPEC: StrictCliSpec = StrictCliSpec {
     order: OptionOrder::StopAtFirstPositional,
@@ -143,9 +150,10 @@ fn can_auto_approve_tmp_delete(
     })
 }
 
-/// Approves deleting files whose loss an unprompted file edit could equally cause: every operand
-/// is a regular file tracked in its jj workspace's working-copy commit, so the deletion shows up
-/// in `jj diff` and `jj restore <path>` reverts it.
+/// Approves deleting files whose loss an unprompted file edit could equally cause: every file the
+/// deletion removes (each file operand, and with `rm -r` everything beneath each directory operand)
+/// is tracked in its jj workspace's working-copy commit, so the deletion shows up in `jj diff` and
+/// `jj restore <path>` reverts it.
 fn can_auto_approve_tracked_delete(
     parsed: &ParsedCommand,
     relative_base_dir: Option<&Path>,
@@ -154,7 +162,7 @@ fn can_auto_approve_tracked_delete(
     let Some(delete) = StandaloneDelete::from_parsed(parsed) else {
         return false;
     };
-    let Some(parsed_cli) = delete.program.parse_files_only(delete.arguments) else {
+    let Some(parsed_cli) = delete.program.parse_tracked(delete.arguments) else {
         return false;
     };
     if has_unsafe_pre_double_dash_positional(&parsed_cli) {
@@ -163,37 +171,115 @@ fn can_auto_approve_tracked_delete(
     let clean_working_dir = relative_base_dir
         .filter(|dir| is_rooted_path(dir))
         .map(lexical_normalize);
-    let Some(files) = parsed_cli
+    let Some(targets) = parsed_cli
         .positionals()
         .iter()
-        .map(|arg| regular_file_operand(arg, clean_working_dir.as_deref()))
-        .collect::<Option<Vec<PathBuf>>>()
+        .map(|arg| deletion_target(arg, clean_working_dir.as_deref()))
+        .collect::<Option<Vec<DeletionTarget>>>()
     else {
         return false;
     };
-    query_tracked_files(&files).is_ok_and(|tracked| files.iter().all(|file| tracked.contains(file)))
+    let paths: Vec<PathBuf> = targets
+        .iter()
+        .map(|target| target.path().to_path_buf())
+        .collect();
+    query_tracked_files(&paths).is_ok_and(|tracked| {
+        targets
+            .iter()
+            .all(|target| target.is_fully_tracked(&tracked))
+    })
 }
 
-/// Resolves a static operand naming an existing regular file (not a symlink) to its path with
-/// symlinked parent directories resolved, so the tracked check sees the file `rm` deletes.
+/// An existing operand of a tracked-file deletion, with symlinked parent directories resolved.
+enum DeletionTarget {
+    File(PathBuf),
+    Tree(PathBuf),
+}
+
+impl DeletionTarget {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::Tree(path) => path,
+        }
+    }
+
+    /// Returns `true` when jj records everything the deletion removes: the file itself, or every
+    /// file and symlink beneath the directory. Directories are implicit in jj, so empty
+    /// subdirectories lose nothing, but a tree must hold at least one tracked file: jj records no
+    /// empty directory, so deleting one is left to the prompt, like `rmdir`.
+    fn is_fully_tracked(&self, tracked: &HashSet<PathBuf>) -> bool {
+        match self {
+            Self::File(file) => tracked.contains(file),
+            Self::Tree(dir) => {
+                tracked.iter().any(|path| path.starts_with(dir))
+                    && tree_is_fully_tracked(dir, tracked, MAX_WALKED_TREE_ENTRIES)
+            }
+        }
+    }
+}
+
+/// Resolves a static operand naming an existing regular file or directory (neither a symlink),
+/// with symlinked parent directories resolved, so the tracked check sees what `rm` deletes.
 ///
 /// Operands with a `..` component are rejected: lexical normalization would cancel `link/..`
-/// against `link`, while the kernel resolves `..` from the symlink's target directory.
-fn regular_file_operand(arg: &CommandArg, clean_working_dir: Option<&Path>) -> Option<PathBuf> {
+/// against `link` while the kernel resolves `..` from the symlink's target directory. A final `.`
+/// is rejected because `rm` refuses to remove it; inner `.` components are harmless. A trailing
+/// `/` is accepted only on a directory.
+fn deletion_target(arg: &CommandArg, clean_working_dir: Option<&Path>) -> Option<DeletionTarget> {
+    let trimmed = arg.text.trim_end_matches('/');
     if arg.expansion != WordExpansion::Static
-        || arg.text.ends_with('/')
-        || arg.text.split('/').any(|component| component == "..")
+        || trimmed.is_empty()
+        || trimmed.rsplit('/').next() == Some(".")
+        || trimmed.split('/').any(|component| component == "..")
     {
         return None;
     }
-    let resolved = try_resolve_against_cwd(Path::new(&arg.text), clean_working_dir)?;
+    let resolved = try_resolve_against_cwd(Path::new(trimmed), clean_working_dir)?;
     let file_name = resolved.file_name()?;
-    let file = std::fs::canonicalize(resolved.parent()?)
+    let path = std::fs::canonicalize(resolved.parent()?)
         .ok()?
         .join(file_name);
-    std::fs::symlink_metadata(&file)
-        .is_ok_and(|metadata| metadata.file_type().is_file())
-        .then_some(file)
+    let file_type = std::fs::symlink_metadata(&path).ok()?.file_type();
+    if file_type.is_file() && !arg.text.ends_with('/') {
+        Some(DeletionTarget::File(path))
+    } else if file_type.is_dir() {
+        Some(DeletionTarget::Tree(path))
+    } else {
+        None
+    }
+}
+
+/// Walks `dir` without following symlinks and returns `true` when every file and symlink in it is
+/// in `tracked`. Stops at the first untracked or unreadable entry, so deleting an ignored build
+/// tree costs a few directory reads, and gives up beyond [`MAX_WALKED_TREE_ENTRIES`] so a huge
+/// tree keeps the prompt instead of stalling the hook.
+fn tree_is_fully_tracked(dir: &Path, tracked: &HashSet<PathBuf>, max_entries: usize) -> bool {
+    let mut pending = vec![dir.to_path_buf()];
+    let mut walked = 0_usize;
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return false;
+        };
+        for entry in entries {
+            walked += 1;
+            if walked > max_entries {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                return false;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if !(file_type.is_file() || file_type.is_symlink()) || !tracked.contains(&path) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Rejects pre-`--` positional operands whose static prefix is empty or starts with `-`, so GNU
@@ -456,11 +542,11 @@ impl DeleteProgram {
         }
     }
 
-    /// Parses invocations that can only delete individual files: `rm` without directory options
-    /// and `unlink`.
-    fn parse_files_only(self, arguments: &[CommandArg]) -> Option<ParsedCli<'_>> {
+    /// Parses invocations whose operands the jj-tracked policy checks: `rm` with only
+    /// [`RM_TRACKED_SPEC`] options, and `unlink`.
+    fn parse_tracked(self, arguments: &[CommandArg]) -> Option<ParsedCli<'_>> {
         match self {
-            Self::Rm => RM_FILES_SPEC
+            Self::Rm => RM_TRACKED_SPEC
                 .parse(arguments)
                 .filter(|parsed| !parsed.positionals().is_empty()),
             Self::Rmdir => None,
@@ -1491,10 +1577,14 @@ mod tests {
     // --- jj-tracked deletions ---
 
     /// A canonical workspace directory where `tracked.txt`, `other.txt`, and `real/inner.txt` are
-    /// tracked; `untracked.txt` is not; `real/` is a directory; `dir_link` links to `real/`;
-    /// `file_link` links to `tracked.txt`; and `escape` links to a directory outside the workspace
-    /// whose parent holds an untracked `tracked.txt`. The fake jj also reports `real`, `file_link`,
-    /// and a tracked file named `-f` as tracked, so only the policy's own guards can reject them.
+    /// tracked; `untracked.txt` is not; `real/` is a directory that also holds an empty
+    /// subdirectory and (on Unix) a tracked symlink; `mixed/` holds one tracked and one untracked
+    /// file; `untracked_link_dir/` holds an untracked symlink; `dir_link` and `stale_link` link to
+    /// `real/`; `file_link` links to `tracked.txt`; and `escape` links to a directory outside the
+    /// workspace holding `secret.txt`, whose parent holds an untracked `tracked.txt`. The fake jj
+    /// also reports `real`, `file_link`, a tracked file named `-f`, and (as a stale snapshot would)
+    /// paths beneath `stale_link` and `escape/secret.txt` as tracked, so only the policy's own
+    /// guards can reject them.
     struct TrackedWorkspace {
         _temp_dir: tempfile::TempDir,
         _outside_dir: tempfile::TempDir,
@@ -1507,26 +1597,42 @@ mod tests {
         let outside_dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp_dir.path()).unwrap();
         let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
-        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("real/empty")).unwrap();
+        std::fs::create_dir(root.join("mixed")).unwrap();
+        std::fs::create_dir(root.join("untracked_link_dir")).unwrap();
         std::fs::create_dir(outside.join("deep")).unwrap();
         std::fs::write(root.join("tracked.txt"), "data").unwrap();
         std::fs::write(root.join("other.txt"), "data").unwrap();
         std::fs::write(root.join("untracked.txt"), "data").unwrap();
         std::fs::write(root.join("real/inner.txt"), "data").unwrap();
+        std::fs::write(root.join("mixed/tracked.txt"), "data").unwrap();
+        std::fs::write(root.join("mixed/untracked.txt"), "data").unwrap();
         std::fs::write(root.join("-f"), "data").unwrap();
         std::fs::write(outside.join("tracked.txt"), "secret").unwrap();
+        std::fs::write(outside.join("deep/secret.txt"), "secret").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("real"), root.join("dir_link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real"), root.join("stale_link")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("tracked.txt"), root.join("file_link")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outside.join("deep"), root.join("escape")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("inner.txt", root.join("real/inner_link")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../tracked.txt", root.join("untracked_link_dir/link")).unwrap();
         let tracked = HashSet::from([
             root.join("tracked.txt"),
             root.join("other.txt"),
             root.join("real/inner.txt"),
+            root.join("real/inner_link"),
             root.join("real"),
+            root.join("mixed/tracked.txt"),
             root.join("file_link"),
+            root.join("stale_link/inner.txt"),
+            root.join("stale_link/inner_link"),
+            root.join("escape/secret.txt"),
             root.join("-f"),
         ]);
         TrackedWorkspace {
@@ -1535,6 +1641,16 @@ mod tests {
             root,
             tracked,
         }
+    }
+
+    /// Fakes `tracked_files`: the tracked entries at or beneath any queried path.
+    fn fake_tracked_files(workspace: &TrackedWorkspace, paths: &[PathBuf]) -> HashSet<PathBuf> {
+        workspace
+            .tracked
+            .iter()
+            .filter(|entry| paths.iter().any(|path| entry.starts_with(path)))
+            .cloned()
+            .collect()
     }
 
     fn eval_tracked(
@@ -1550,13 +1666,7 @@ mod tests {
             sandbox_mode,
             policy,
             Vec::new,
-            |files| {
-                Ok(files
-                    .iter()
-                    .filter(|file| workspace.tracked.contains(*file))
-                    .cloned()
-                    .collect())
-            },
+            |paths| Ok(fake_tracked_files(workspace, paths)),
         )
     }
 
@@ -1572,17 +1682,42 @@ mod tests {
     )]
     #[case::flag_after_operand("rm {root}/tracked.txt -f", force_ask())]
     #[case::relative_tracked_file("rm tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::dot_slash_tracked_file("rm ./tracked.txt", PreToolDecision::AutoApprove)]
+    #[case::inner_dot_component("rm {root}/real/./inner.txt", PreToolDecision::AutoApprove)]
     #[case::tracked_file_after_double_dash("rm -- tracked.txt", PreToolDecision::AutoApprove)]
     #[case::unlink_tracked_file("unlink {root}/tracked.txt", PreToolDecision::AutoApprove)]
     #[case::untracked_file("rm {root}/untracked.txt", force_ask())]
     #[case::one_untracked_among_tracked("rm {root}/tracked.txt {root}/untracked.txt", force_ask())]
     #[case::missing_file("rm -f {root}/missing.txt", force_ask())]
-    #[case::recursive_flag("rm -r {root}/tracked.txt", force_ask())]
-    #[case::directory_operand("rm {root}/real", force_ask())]
+    #[case::recursive_flag_on_tracked_file(
+        "rm -r {root}/tracked.txt",
+        PreToolDecision::AutoApprove
+    )]
+    #[case::directory_operand_without_recursive_flag(
+        "rm {root}/real",
+        PreToolDecision::AutoApprove
+    )]
     #[case::trailing_slash("rm {root}/tracked.txt/", force_ask())]
     #[case::rmdir("rmdir {root}/real", force_ask())]
+    #[case::tracked_tree("rm -r {root}/real", PreToolDecision::AutoApprove)]
+    #[case::tracked_tree_with_trailing_slash("rm -rf {root}/real/", PreToolDecision::AutoApprove)]
+    #[case::tracked_tree_and_file_with_long_flags(
+        "rm --recursive --verbose {root}/real {root}/tracked.txt",
+        PreToolDecision::AutoApprove
+    )]
+    #[case::tree_with_untracked_file("rm -R {root}/mixed", force_ask())]
+    #[case::tracked_tree_among_untracked_tree("rm -r {root}/real {root}/mixed", force_ask())]
+    #[case::workspace_root_tree("rm -rf {root}", force_ask())]
+    #[case::filesystem_root("rm -rf /", force_ask())]
+    #[case::current_directory_component("rm -r {root}/real/.", force_ask())]
+    #[case::tree_without_tracked_files("rm -r {root}/real/empty", force_ask())]
+    #[case::empty_directory_flag("rm -d {root}/real/empty", force_ask())]
     #[case::glob_operand("rm {root}/*.txt", force_ask())]
     #[case::dynamic_operand("rm \"$TARGET\"", force_ask())]
+    #[case::decoded_ansi_c_operand_after_double_dash(
+        "rm -- $'{root}/tracked\\x2etxt'",
+        force_ask()
+    )]
     #[case::decoded_ansi_c_operand_naming_tracked_file("rm $'{root}/tracked\\x2etxt'", force_ask())]
     #[case::empty_operand("rm ''", force_ask())]
     #[case::chained_command("rm {root}/tracked.txt && true", force_ask())]
@@ -1599,6 +1734,13 @@ mod tests {
         PreToolDecision::AutoApprove
     )]
     #[case::symlink_leaf_to_tracked_file("rm {root}/file_link", force_ask())]
+    #[case::recursive_symlink_leaf_to_tracked_tree("rm -r {root}/stale_link", force_ask())]
+    #[case::recursive_symlink_with_trailing_slash("rm -r {root}/stale_link/", force_ask())]
+    #[case::stale_tracked_path_through_symlink_leaving_workspace(
+        "rm {root}/escape/secret.txt",
+        force_ask()
+    )]
+    #[case::tree_with_untracked_symlink("rm -r {root}/untracked_link_dir", force_ask())]
     #[case::parent_dir_through_symlink_escapes_workspace(
         "rm {root}/escape/../tracked.txt",
         force_ask()
@@ -1644,7 +1786,9 @@ mod tests {
 
     #[rstest]
     #[case::tracked_candidate_queries("rm {root}/tracked.txt", 1)]
-    #[case::recursive_delete_skips_query("rm -r {root}/real", 0)]
+    #[case::recursive_candidate_queries("rm -r {root}/real", 1)]
+    #[case::missing_directory_skips_query("rm -r {root}/missing_dir", 0)]
+    #[case::empty_directory_flag_skips_query("rm -d {root}/real/empty", 0)]
     #[case::missing_file_skips_query("rm {root}/missing.txt", 0)]
     #[case::non_delete_skips_query("ls {root}/tracked.txt", 0)]
     fn test_jj_tracked_policy_queries_jj_only_for_candidate_deletions(
@@ -1668,5 +1812,42 @@ mod tests {
         );
 
         assert_eq!(queries.get(), expected_queries);
+    }
+
+    #[test]
+    fn test_jj_tracked_policy_rejects_empty_operand_in_fully_tracked_working_directory() {
+        let workspace = tracked_workspace();
+        let fully_tracked_dir = workspace.root.join("real");
+
+        let actual = evaluate_rm_policy_with(
+            &ParsedCommand::new("rm -r -- ''"),
+            Some(&fully_tracked_dir),
+            SandboxMode::Sandboxed,
+            JJ_AND_ASK,
+            Vec::new,
+            |paths| Ok(fake_tracked_files(&workspace, paths)),
+        );
+
+        assert_eq!(actual, force_ask());
+    }
+
+    #[rstest]
+    #[case::limit_covers_every_entry(2, true)]
+    #[case::limit_one_short(1, false)]
+    fn test_tree_walk_keeps_the_prompt_beyond_the_entry_limit(
+        #[case] max_entries: usize,
+        #[case] expected: bool,
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let first = temp_dir.path().join("a.txt");
+        let second = temp_dir.path().join("b.txt");
+        std::fs::write(&first, "data").unwrap();
+        std::fs::write(&second, "data").unwrap();
+        let tracked = HashSet::from([first, second]);
+
+        assert_eq!(
+            tree_is_fully_tracked(temp_dir.path(), &tracked, max_entries),
+            expected
+        );
     }
 }
