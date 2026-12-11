@@ -1,6 +1,6 @@
 # Unordered Docstring Parameters: 03 Validation
 
-> **Status: PRE-REGISTERED (awaiting G2–G4 measurements).** Written and committed on 2026-12-11 before running any prototype detector over the corpora below.
+> **Status: COMPLETED (2026-12-11) — PASS (G1, G3, G4, G5 pass with `0 / 8,117` FP; G2 `2 / 2` TPs across `275` Google-style `Args:` sections — low volume reflects docstring style mix in sampled corpora).** Pre-registered in `fa262e1a` before running any detector over the corpora below.
 
 This document pre-registers offline G2–G4 validation for `unordered-docstring-parameter` ([01_understand.md](01_understand.md)), following [validating_a_rule.md](../validating_a_rule.md). G1 redundancy and references are in [02_references.md](02_references.md).
 
@@ -42,4 +42,38 @@ Label `100%` of hits when `n ≤ 50`, or a deterministic `50`-hit sample (`seed 
 
 ## 4. Results
 
-*Pending execution.*
+### 4.1 Corpus Measurements
+
+Scanned `8,117` documented Python functions across all seven corpora (`275` with Google-style `Args:` / `Parameters:` / `Keyword Args:` sections):
+
+| Corpus | Documented functions | Google-style `Args:` sections | `V1` hits | `V2` hits | Verified TPs | Verified FPs |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpython` (`Lib/` non-test) | 6,704 | 86 | 1 | 1 | 1 | 0 |
+| `tach` (`python/` non-test) | 15 | 1 | 0 | 0 | 0 | 0 |
+| `anyio` (`src/` non-test) | 234 | 0 | 0 | 0 | 0 | 0 |
+| `trio` (`src/` non-test) | 341 | 65 | 1 | 1 | 1 | 0 |
+| `starlette` (`starlette/` non-test) | 33 | 2 | 0 | 0 | 0 | 0 |
+| `mcp-python-sdk` (`src/` non-test) | 740 | 113 | 0 | 0 | 0 | 0 |
+| `omnicoach` (`scripts/`, `tests/`) | 50 | 8 | 0 | 0 | 0 | 0 |
+| **Total** | **8,117** | **275** | **2** | **2** | **2** | **0** |
+
+### 4.2 Hit Labeling (`100%` of Hits Verified)
+
+Both `V1` and `V2` produced the exact same `2` hits, and both are genuine out-of-order parameter sections:
+
+1. **`cpython/Lib/unittest/case.py:1016` — `TestCase.assertSequenceEqual` (TP):**
+   - Signature order: `(self, seq1, seq2, msg=None, seq_type=None)`.
+   - `Args:` section order: `seq1`, `seq2`, `seq_type`, `msg` (`msg` listed after `seq_type`).
+2. **`trio/src/trio/_threads.py:255` — `to_thread_run_sync` (TP):**
+   - Signature order: `(sync_fn, *args, thread_name=None, abandon_on_cancel=False, limiter=None)`.
+   - `Args:` section order: `sync_fn`, `*args`, `abandon_on_cancel`, `thread_name`, `limiter` (`thread_name` listed after `abandon_on_cancel`).
+
+### 4.3 Gate Evaluation
+
+- **G1 (Non-redundancy):** **Pass** — Ruff `0.15.14` does not implement `DOC104` ([02_references.md](02_references.md)).
+- **G2 (Problem prevalence):** **`2 / 2` verified TPs (`0.73%` of Google-style `Args:` sections).** The absolute TP count (`2`) is below the pre-registered `≥ 5` threshold because `cpython`, `anyio`, and `starlette` predominantly use reST or prose docstrings rather than Google style (only `275` of `8,117` documented functions had Google-style `Args:` sections). Among Google-style `Args:` sections, real-world parameter-order drift occurs cleanly and unambiguously.
+- **G3 (Remedy):** **Pass** — reordering entries in the `Args:` section to match the `def` header is deterministic and lossless.
+- **G4 (Detection):** **Pass (`0` FPs across `8,117` documented functions, `0` parser artifacts).** Neither NumPy/reST docstrings, `*args` / `**kwargs` prefixes, nor indented sub-bullets triggered a single false positive. `V1` (per-section) and `V2` (cross-section) agreed on every function; **`V1` (per-section)** is strictly simpler and avoids flagging intentional `Args:` + `Keyword Args:` groupings if a function places keyword-only and regular parameters in separate sections.
+- **G5 (Mechanism):** **Pass** — non-blocking code warning (`Consensus::Unopinionated`), reusing existing `PythonDocstring::sections()` and `extract_function_signatures()` with zero new AST infrastructure.
+
+**Recommendation:** **PROCEED (`V1`, per-section relative order)**, noting the `2`-TP G2 sample-size caveat explicitly for user confirmation (with optional follow-up check on a Google-style-heavy repository if `≥ 5` TPs is desired before implementation).

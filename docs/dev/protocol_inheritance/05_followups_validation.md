@@ -1,6 +1,6 @@
 # Explicit Protocol Inheritance: 05 Follow-ups Validation
 
-> **Status: PRE-REGISTERED (awaiting G2–G4 measurements).** Written and committed on 2026-12-11 before running any prototype detector over the corpora below.
+> **Status: COMPLETED (2026-12-11) — `A1-pkg` PASS, `A2` PASS, `A3` DROP.** Pre-registered in `fa262e1a` before running any detector over the corpora below.
 
 This document pre-registers offline G2–G4 validation for the three [uninherited-protocol](../../../src/code_lint/rules/uninherited_protocol.rs) follow-ups listed in [ROADMAP.md](../../../ROADMAP.md) Prioritized Next Step #2, following [validating_a_rule.md](../validating_a_rule.md).
 
@@ -39,4 +39,48 @@ Every newly added hit (for `A1`, `A1-tc`, `A3`) and every suppressed hit (for `A
 
 ## 4. Results
 
-*Pending execution.*
+### 4.1 Corpus Summary & Prefilter Cost
+
+Across `2,761` Python files (`1,119` non-test + `1,642` test files) in all six repositories, the `"Protocol"` substring prefilter reduces cold workspace scanning to `0.6%–10.0%` of files:
+
+| Corpus | Total `.py` files | `"Protocol"` prefilter hits | Indexed `Protocol`s | `A0` | `A1-tc` delta | Raw `A1` delta (real) | `A1-pkg` delta | `A2` on `A0`/`A1` | `A3-local` delta | `A3-ws` delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpython` | 1,870 | 74 (`4.0%`) | 10 | 0 | 0 | 21 | 6 | 0 | 0 | 0 |
+| `tach` | 168 | 1 (`0.6%`) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `anyio` | 78 | 4 (`5.1%`) | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `trio` | 146 | 14 (`9.6%`) | 13 | 4 | 0 | 3 | 3 | 0 | 0 | 0 |
+| `starlette` | 71 | 3 (`4.2%`) | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `mcp-python-sdk` | 428 | 43 (`10.0%`) | 21 | 13 | 0 | 31 | 31 | 0 | 0 | 8 (regressions) |
+| **Total** | **2,761** | **139 (`5.0%`)** | **50** | **17** | **0** | **55** | **40** | **0** | **0** | **8 (regressions)** |
+
+*(Four raw script hits—`cpython` `LocalPathInfo`/`MissingZipPathInfo`/`ZipPathInfo` and `mcp-python-sdk` `JSONRPCDispatcher`—were single-hop script MRO artifacts that already inherit the matched `Protocol` and are already excluded by `omnicoach`'s full C3 MRO resolution.)*
+
+### 4.2 `A1` & `A1-tc` (Unimported Workspace `Protocol` Discovery)
+
+- **Raw unfiltered `A1` fails G4 (`21.8%–27.3%` FP):** Of `55` real delta hits, `40` are true positives and `15` are cross-top-level-package matches in `cpython/Lib`: `12` bare-name collisions (`bz2.BZ2File`, `codecs.{StreamReader,StreamReaderWriter,StreamRecoder}`, `idlelib.outwin.OutputWindow`, `mailbox._ProxyFile`, `tempfile.SpooledTemporaryFile` ×2, `typing.IO` ×2 against `wsgiref.types.{InputStream,ErrorStream}`; `email.message.Message` and `wsgiref.headers.Headers` against `importlib.metadata._meta.PackageMetadata`), plus `3` cross-stdlib matches on `zipfile._path.Path` against `importlib.metadata._meta.SimplePath`, `importlib.resources.abc.Traversable`, and `pathlib.types.PathInfo` (where importing `importlib` from `zipfile._path` introduces a stdlib import cycle).
+- **Same-top-level-package scoping (`A1-pkg`) passes G2–G4 (`0 / 40` FP, Wilson 95% CI `[0.0%, 8.8%]`):** Restricting unimported discovery on production files to `Protocol`s in the same top-level package (further filtered by `ArchitectureSpec` component visibility when configured), while allowing test files to discover `Protocol`s across the project's source roots and keeping runtime + `TYPE_CHECKING` imports working across packages:
+  - Eliminates all `15 / 15` cross-package collisions and circular-import traps in `cpython/Lib` (and produces `0` false positives across `1,209` test files in `cpython/Lib/test/`).
+  - Retains **`40 / 40` verified TPs (`+235%` recall over `A0`'s `17` hits)**:
+    - `cpython` (`6` prod): `pathlib.Path`, `pathlib._os.{_WindowsPathInfo,_PosixPathInfo,DirEntryInfo}` → `pathlib.types.PathInfo`; `wsgiref.validate.{InputWrapper,ErrorWrapper}` → `wsgiref.types.{InputStream,ErrorStream}`.
+    - `trio` (`3` test): `ChannelLock1`, `ChannelLock2`, `ChannelLock3` → `trio._sync._HasAcquireRelease`.
+    - `mcp-python-sdk` (`6` prod + `25` test): production classes `BaseContext` (whose docstring states *"Satisfies `Outbound`"*), `DirectDispatcher`, `ContextSendStream`, `ContextReceiveStream`, `_SingleExchangeDispatchContext`, and `_DirectDispatchContext`; plus `25` test doubles (`MockTokenStorage`, `InMemoryStorage`, `InMemoryTokenStorage`, `_RecordingDispatcher`, `_OptsRecordingDispatcher`, `_ScriptedDispatcher`, `_StaticCodec`, `_PassthroughCodec`, `_RaisingSealCodec`, `_StubDispatchContext`, `StubOutbound`, `_RecordingInnerDctx`, `_FakeStdin`, `_FakeStdout`, `_RecordingReadStream`, `_RecordingWriteStream`, `RecordingWriteStream`, `TimingOutWriteStream`, `SpyMemoryObjectSendStream`).
+- **`A1-tc` (`TYPE_CHECKING`-only imports):** `0` delta hits across all six corpora; subsumed by `A1-pkg` (supporting `TYPE_CHECKING` imports alongside `A1-pkg` also restores cross-package recall when a file explicitly imports a `Protocol` under `if TYPE_CHECKING:`).
+
+### 4.3 `A2` (External-Base `@override` False-Positive Guard)
+
+- **`0` false negatives across all `57` labeled hits (`17` `A0` + `40` `A1-pkg`).** None of the genuine uninherited implementations carried `@override` on every matched method alongside an explicit non-structural base class.
+- **Verdict:** **PASS.** Safe guard that closes the documented `@override` collision class with zero observed recall loss.
+
+### 4.4 `A3` (Kind-Compatible `@property` / `AnnAssign` `Protocol` Members)
+
+- **Strict `@property`-to-`@property` matching caused `8` regressions in `mcp-python-sdk`:** `DispatchContext(Outbound, Protocol)` declares read-only `@property` getters (`transport`, `message_metadata`, `cancel_requested`, `request_id`, `can_send_request`), whereas `@dataclass` implementations (`_JSONRPCDispatchContext`, `_SingleExchangeDispatchContext`, `_DirectDispatchContext`, and `5` test doubles) satisfy them with plain annotated fields (`AnnAssign`), which is valid under [PEP 544](https://peps.python.org/pep-0544/#read-only-attributes). Requiring `@property` on the concrete class caused all `8` classes to stop matching `DispatchContext` and fall back to its super-protocol `Outbound`.
+- **Zero net-new recall even with PEP 544-correct matching (`@property` satisfied by `@property | AnnAssign | self.<attr>`):** Across all `2,761` files in six corpora, only **one** `Protocol` (`mcp.shared.dispatcher.DispatchContext`) has `< 2` direct methods and `≥ 2` members when counting `@property`/`AnnAssign`—and `DispatchContext` inherits `2` methods from `Outbound`, giving it `3` transitive methods already matched under `A0` and `A1-pkg`.
+- **Verdict:** **DROP (fails G2).** Adds `0` net-new true positives across six repositories while increasing summary-model and PEP 544 variance/mutability complexity. Recorded in [not_pursued_rules.md](../not_pursued_rules.md).
+
+### 4.5 Decision Summary
+
+| Candidate | Gate Verdict | Action |
+| :--- | :--- | :--- |
+| **`A1-pkg`** (same-top-level-package + test-file unimported discovery + `TYPE_CHECKING` imports + `ArchitectureSpec` filter) | **PASS** (`0/40` FP, Wilson 95% CI `[0.0%, 8.8%]`, `5.0%` prefilter rate) | Proceed to design & implementation |
+| **`A2`** (external-base `@override` FP guard) | **PASS** (`0/57` FN) | Proceed to design & implementation |
+| **`A3`** (`@property` / `AnnAssign` `Protocol` members) | **DROP** (`0` net-new TPs; `8` strict-matching regressions) | Not pursued ([not_pursued_rules.md](../not_pursued_rules.md)) |

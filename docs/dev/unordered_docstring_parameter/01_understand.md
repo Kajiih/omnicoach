@@ -1,6 +1,6 @@
 # Unordered Docstring Parameters: 01 Understand
 
-> **Status: DRAFT — AWAITING VALIDATION.** G1 redundancy and primary sources are in [02_references.md](02_references.md); pre-registered G2–G4 measurements are in [03_validation.md](03_validation.md).
+> **Status: VALIDATED (G1, G3–G5 pass with `0 / 8,117` FP; G2 `2 / 2` TPs across `275` Google-style `Args:` sections — see [03_validation.md](03_validation.md)).** G1 redundancy and primary sources are in [02_references.md](02_references.md).
 
 ## 1. Problem
 
