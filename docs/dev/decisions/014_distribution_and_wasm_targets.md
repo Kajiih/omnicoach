@@ -20,7 +20,7 @@ The measurements behind this decision are in [01b_macos_santa_probe.md](../wheel
 
 - **The wheel loads Rust as a Python extension, not as an executable.** Santa `Lockdown` gates `execve` rather than `dlopen`, so an allowlisted Python interpreter loads the linker-signed `.abi3.so` without per-release approval or `codesign`. One `abi3` wheel per platform covers CPython 3.10 and later.
 - **No CLI logic in Python.** The Python package only forwards `argv` and maps `KeyboardInterrupt` to exit code 130. The extension releases the GIL while the CLI runs and checks for signals afterwards. `run_from_args` therefore never calls `std::process::exit` and treats a closed stdout as a normal early exit.
-- **The browser module stays dependency-free.** `brush-parser` is excluded from `wasm32-unknown-unknown` builds; shell parsing lives in the cfg-gated [shell/brush_backend.rs](../../../src/command_lint/command/shell/brush_backend.rs), while command rules stay registered so `--explain` and config selectors keep working. CI fails if the module gains any import ([verify_wasm.mjs](../../../playground/tests/verify_wasm.mjs)).
+- **The browser module stays dependency-free.** `brush-parser` is excluded from `wasm32-unknown-unknown` builds; shell parsing lives in the cfg-gated [shell.rs](../../../src/command_lint/command/shell.rs) facade and its submodules, while command rules stay registered so `--explain` and config selectors keep working. CI fails if the module gains any import ([verify_wasm.mjs](../../../playground/tests/verify_wasm.mjs)).
 
 ## 3. Rejected and Deferred Options
 

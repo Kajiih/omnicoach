@@ -1,4 +1,4 @@
-//! Validation of intercepted shell and VCS commands.
+//! Cooperative command-coaching domain for shell and VCS invocations.
 
 pub mod command;
 pub mod contract;

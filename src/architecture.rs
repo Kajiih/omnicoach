@@ -195,7 +195,7 @@ define_architecture! {
         render => [index, model],
     }),
 
-    // --- Command Safety Domain (`command_lint`) ---
+    // --- Command Coaching Domain (`command_lint`) ---
     /// The intercepted command parser: shell input to commands and their arguments (`command_lint::command`).
     CommandLintCommand  => [Diagnostic, Paths] (owns_external: ["brush_parser"]) (modules: {
         model => [],
@@ -215,7 +215,7 @@ define_architecture! {
     }),
     /// The command rule contract: a declaration and a check over a parsed command (`command_lint::contract`).
     CommandLintContract => [CommandLintCommand, CommandLintVcs, RuleDeclaration],
-    /// Concrete command safety linting rules (`command_lint::rules`).
+    /// Concrete command coaching lint rules (`command_lint::rules`).
     CommandLintRules    => [CommandLintContract, RuleDeclaration],
     /// Command linting orchestration and interception runner (`command_lint::runner`).
     CommandLintRunner   => [CommandLintRules, Config],
