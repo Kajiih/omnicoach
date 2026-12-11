@@ -14,7 +14,7 @@ The measurements behind this decision are in [01b_macos_santa_probe.md](../wheel
 
 | Channel | Artifact | Entry point | Startup |
 | :--- | :--- | :--- | :--- |
-| PyPI (`uv tool install`, `uv add`, `pipx`) | `cp310-abi3` wheel per OS/architecture containing `_omnicoach.abi3.so` / `.pyd` ([crates/omnicoach-py](../../../crates/omnicoach-py/src/lib.rs)) | Python console script and `python -m omnicoach`, calling `run_from_args` in-process | ~20–30 ms |
+| PyPI (`uv tool install`, `uv add`, `pipx`) | `cp310-abi3` wheel per OS/architecture containing `_omnicoach.abi3.so` ([crates/omnicoach-py](../../../crates/omnicoach-py/src/lib.rs)) | Python console script and `python -m omnicoach`, calling `run_from_args` in-process | ~20–30 ms |
 | GitHub Releases, `cargo binstall`, crates.io | Standalone native binary ([src/bin/omnicoach.rs](../../../src/bin/omnicoach.rs)); static `musl` on Linux | Direct `execve` | ~3 ms |
 | GitHub Pages | `omnicoach_playground.wasm` for `wasm32-unknown-unknown`, zero host imports | [playground/www/omnicoach.js](../../../playground/www/omnicoach.js) | Browser only |
 
@@ -33,4 +33,4 @@ The measurements behind this decision are in [01b_macos_santa_probe.md](../wheel
 - A release publishes the wheels and sdist to PyPI, the standalone archives and playground module to GitHub Releases, and missing workspace crate versions (`tagonomy`, `omnicoach`) to crates.io via [publish_crates.py](../../../scripts/publish_crates.py), all from one tag ([releasing.md](../releasing.md)); `[workspace.package]` keeps `omnicoach` and `omnicoach-py` versions identical while `crates/tagonomy` versions independently.
 - Code reachable from `run_from_args` must not call `std::process::exit` (it would end the host Python process) or `println!` (it panics when stdout is closed).
 - Dependencies added to code compiled for the playground must not pull in `wasm-bindgen` on `wasm32-unknown-unknown`; gate them as `brush-parser` is gated.
-- The `omnicoach-py` crate has no Rust tests of its own; CI covers it by building and running the wheel on Linux, macOS, and Windows with [verify_wheel.py](../../../scripts/verify_wheel.py).
+- The `omnicoach-py` crate has no Rust tests of its own; CI covers it by building and running the wheel on Linux and Apple Silicon macOS with [tests/wheel/test_wheel.py](../../../tests/wheel/test_wheel.py).

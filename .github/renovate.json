@@ -1,0 +1,31 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>Kajiih/CrabForge"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep unicode-ident capped at <1.0.25 until ra-ap-rustc_lexer / unicode-properties catch up (see Cargo.toml).",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "unicode-ident"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Update lockstep Ruff Python AST/parser crates together so workspace builds stay compilable.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "ruff_python_ast",
+        "ruff_python_parser",
+        "ruff_text_size"
+      ],
+      "groupName": "Ruff Python parser",
+      "commitMessagePrefix": "chore(deps):"
+    }
+  ]
+}

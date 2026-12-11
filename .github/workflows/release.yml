@@ -13,170 +13,32 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-# Publishing workflows build from scratch: no sccache / rust-cache, so a cache
-# written by another ref cannot end up in released artifacts (zizmor `cache-poisoning`).
+env:
+  CRATE_NAME: "omnicoach"
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: 10
+
+# Publishing jobs live in this file rather than in a reusable workflow: PyPI trusted publishing
+# rejects reusable workflows, and PyPI and crates.io both bind trust to this workflow filename
+# (`release.yml`) and its environment. Release builds start from scratch with no shared caches
+# (`zizmor` cache-poisoning rule).
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  build:
+    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@15a24e061f3e09073d17eac1a62c585088c9727d # v0.3.2
     permissions:
       contents: read
-    strategy:
-      matrix:
-        target: [x86_64, aarch64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-          manylinux: auto
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-linux-${{ matrix.target }}
-          path: dist
-
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        target: [aarch64, x86_64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-macos-${{ matrix.target }}
-          path: dist
-
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        target: [x64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-windows-${{ matrix.target }}
-          path: dist
-
-  sdist:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          command: sdist
-          args: --out dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-sdist
-          path: dist
-
-  binaries:
-    name: Standalone Binary (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_NET_RETRY: 10
-      CARGO_TERM_COLOR: always
-      RUSTUP_MAX_RETRIES: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-          - runner: macos-latest
-            target: x86_64-apple-darwin
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install musl toolchain
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Install Rust toolchain
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - name: Build standalone binary
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release --bin omnicoach --target "$TARGET"
-      - name: Smoke-test standalone binary
-        if: matrix.target != 'x86_64-apple-darwin'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: ./target/"$TARGET"/release/omnicoach --version
-      - name: Package standalone archive (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          mkdir -p dist
-          tar -C "target/$TARGET/release" -czf "dist/omnicoach-$TARGET.tar.gz" omnicoach
-      - name: Package standalone archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "target/$env:TARGET/release/omnicoach.exe" -DestinationPath "dist/omnicoach-$env:TARGET.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: binaries-${{ matrix.target }}
-          path: dist
+    with:
+      bin_name: "omnicoach"
+      build_wheels: true
 
   wasm:
+    name: Build WASM Playground
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_NET_RETRY: 10
-      CARGO_TERM_COLOR: always
-      RUSTUP_MAX_RETRIES: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -193,37 +55,47 @@ jobs:
   github-release:
     name: Create GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries, wasm]
+    needs: [build, wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write # create the GitHub Release and upload its assets
       actions: write # dispatch `pages.yml` to publish the release's WASM
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Registries skip versions they already have, so a tag without a matching version bump
+      # would otherwise succeed without publishing anything new.
+      - name: Check that the tag matches the crate version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r --arg name "$CRATE_NAME" '.packages[] | select(.name == $name) | .version')"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match $CRATE_NAME version '$version'" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: wheels-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: binaries-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-wasm
-          path: dist
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          if (( ${#files[@]} == 0 )) || [[ ! -f dist/omnicoach_playground.wasm ]]; then
+            echo "Expected release artifacts including omnicoach_playground.wasm in dist/" >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${files[@]}" --clobber
           else
-            gh release create "$TAG" dist/* --generate-notes --title "$TAG"
+            gh release create "$TAG" "${files[@]}" --generate-notes --title "$TAG"
           fi
       # A release created with `GITHUB_TOKEN` triggers no workflow, so dispatch Pages explicitly.
       - name: Redeploy Pages with the new release
@@ -234,8 +106,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries, wasm]
+    needs: [github-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -253,8 +124,7 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, windows, sdist, binaries, wasm, github-release]
+    needs: [github-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io

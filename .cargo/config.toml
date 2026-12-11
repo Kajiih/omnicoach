@@ -1,4 +1,5 @@
 [target.'cfg(target_arch = "wasm32")']
 # Disable `ra_ap_syntax::Parse<T>::drop`'s background `ParseNodeDropper` thread on `wasm32`,
-# where `std::thread::Builder::spawn` is unsupported and panics.
-rustflags = ["--cfg", "no_salsa_async_drops"]
+# where `std::thread::Builder::spawn` is unsupported and panics, and strip WASM symbols here
+# instead of in `[profile.release]` (which stays unstripped to preserve macOS `LC_CODE_SIGNATURE`).
+rustflags = ["--cfg", "no_salsa_async_drops", "-C", "strip=symbols"]

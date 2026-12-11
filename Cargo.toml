@@ -13,18 +13,15 @@ default-run = "omnicoach"
 autobins = false
 
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
-bin-dir = "{ bin }{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }"
 pkg-fmt = "tgz"
 
 [package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl{ archive-suffix }"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux-musl.tar.gz"
 
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl{ archive-suffix }"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
 [workspace]
 members = [".", "crates/omnicoach-py", "crates/tagonomy", "playground"]
@@ -127,11 +124,12 @@ brush-parser = "0.4.0"
 [lints]
 workspace = true
 
+# Do not set `strip = "symbols"` here: Apple Silicon Mach-O binaries and PyO3 cdylibs require an
+# intact linker `LC_CODE_SIGNATURE`. Linux release binaries/wheels are stripped in
+# `rust-release-artifacts.yml`, and `wasm32` builds are stripped in `.cargo/config.toml`.
 [profile.release]
-strip = "symbols"
 lto = "fat"
 
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
-strip = "none"
