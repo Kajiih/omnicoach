@@ -1,6 +1,6 @@
 # Structured-Concurrency Service Lifecycle Rules: 01 Understand
 
-> **Status: DRAFT — AWAITING VALIDATION.** Pre-registered evidence gates are in [03_validation.md](03_validation.md); G1 redundancy and primary sources are in [02_references.md](02_references.md). Design documents are written only for candidates that pass G2–G5.
+> **Status: DECIDED — DROPPED AT VALIDATION.** All five candidates failed G2–G5 in [03_validation.md](03_validation.md) and are recorded in [not_pursued_rules.md](../not_pursued_rules.md). G1 redundancy and primary sources are in [02_references.md](02_references.md).
 
 This document scopes the structured-concurrency service lifecycle rule candidates listed under Prioritized Next Steps #2 in [ROADMAP.md](../../../ROADMAP.md), complementing [unstructured-task](../../../src/code_lint/rules/unstructured_task.rs) (`Topic::CONCURRENCY`).
 
