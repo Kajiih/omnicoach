@@ -1,6 +1,6 @@
 # Declaration Lookups via Text Search: 02 References
 
-This document records the sources that shaped the design in [03_design.md](03_design.md) and what each establishes. Scope and evidence are in [01_understand.md](01_understand.md).
+This document records the sources that shaped the design in [04_design.md](04_design.md) and what each establishes. Scope and evidence are in [01_understand.md](01_understand.md).
 
 ## 1. External References
 
@@ -19,7 +19,7 @@ This document records the sources that shaped the design in [03_design.md](03_de
 | Reference | Relevance |
 | :--- | :--- |
 | [ADR 015](../decisions/015_command_coaching_scope.md) | P2 (interpret only as far as needed), P3 (silent when unsure), P4 (no launcher unwrapping), P5 (rules never parse shell text by hand). |
-| [rule_design_guide.md](../rule_design_guide.md) §7 | The intent, pit-of-success, abstraction, exceptions, redesign method applied in 03_design.md §1. |
+| [rule_design_guide.md](../rule_design_guide.md) §7 | The intent, pit-of-success, abstraction, exceptions, redesign method applied in 04_design.md §1. |
 | [naming_and_message_style_guide.md](../naming_and_message_style_guide.md) | Rule naming and message form. |
 | [shell_file_read.rs](../../../src/command_lint/rules/shell_file_read.rs) | Model for rule-local `StrictCliSpec`s (`CAT_SPEC`, `HEAD_TAIL_SPEC`) and for analyzing an argument's content (`sed -n` scripts) without parsing shell text. |
 | [graph/query.rs](../../../src/code_lint/graph/query.rs) | `graph find` matches one literal substring against declaration names and signatures, ranks matches, and already holds each file's source (`LanguageQueryIndex::sources_by_file`) next to each declaration's span. |

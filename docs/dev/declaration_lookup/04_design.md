@@ -1,4 +1,6 @@
-# Declaration Lookups via Text Search: 03 Design
+# Declaration Lookups via Text Search: 04 Design
+
+> **Status: PENDING VALIDATION.** Implement only the parts that [03_validation.md](03_validation.md) decides to proceed with.
 
 This document designs the `declaration-body-text-search` command rule and the `omnicoach graph find --body` option it depends on. Scope and evidence are in [01_understand.md](01_understand.md); sources are in [02_references.md](02_references.md).
 
@@ -85,7 +87,7 @@ Mixed text-and-declaration searches, history and piped input, directory operands
 | Several names | `find` accepts several patterns. |
 | Listing declarations (`graph <file> --depth full`) as a separate rule | A listing-specific harm is shown in transcripts (7 listings in 30 days today). |
 | Leading decorators, attributes, and doc comments in `graph` spans (LSP `range` vs `selectionRange`), then admitting `-B`/`-C` | Any `graph` consumer needs leading trivia; 8 of the 19 replayed declarations have some. |
-| Directory operands and language filters | Directory body reads grow beyond the 2 replay successes in 30 days, with a scoping design for monorepo clients (one google3 directory took 12.5 s cold). |
+| Directory operands and language filters | Directory body reads grow beyond the 2 replay successes in 30 days, with a scoping design for monorepo clients (one monorepo directory took 12.5 s cold). |
 | `git grep` on the working tree | Comparable volume to `rg` (about 4 working-tree searches in 30 days). |
 | Indexing trait-impl members, trait items, inline-module items, test code, and nested or conditional definitions in `graph find` | Any rule or user relies on exact lookups of those kinds; the not-indexed notice then fires less. |
 

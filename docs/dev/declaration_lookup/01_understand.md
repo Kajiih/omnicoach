@@ -55,7 +55,7 @@ Mixed patterns, which combine declaration terms with plain text (`grep -n 'def \
 
 - **D1. The rule keys on the *pattern* being purely a declaration query**, not on the presence of a declaration keyword. Keyword presence alone would flag the 47% of mixed searches (N1).
 - **D2. Language is confirmed from the command itself** (file operand extensions consistent with the declaration keyword), never by probing the filesystem.
-- **Q1. Body reads:** should `graph find` gain an option that prints each match's source, so G2 holds, or should the rule stay silent on `-A`/`-C` searches? *(Resolved in [03_design.md](03_design.md) D2: `find --body` for exact matches; v1 covers body reads only.)*
-- **Q2. Target scope:** how should the rule treat directory operands, such as dependency crates under `~/.cargo/registry/src` (fast per crate, over three minutes for the whole registry)? *(Resolved in 03_design.md D3: file operands only; directories deferred.)*
-- **Q3. Several names:** `graph find` takes one pattern. Should the suggestion list one `find` per name, or should `find` accept several patterns? *(Resolved in 03_design.md D4: silent on alternation; deferred until `find` accepts several patterns.)*
-- **Q4. `git grep` on the working tree** (no revision operand): include it, or defer it? *(Resolved in 03_design.md §4: deferred.)*
+- **Q1. Body reads:** should `graph find` gain an option that prints each match's source, so G2 holds, or should the rule stay silent on `-A`/`-C` searches? *(Resolved in [04_design.md](04_design.md) D2: `find --body` for exact matches; v1 covers body reads only.)*
+- **Q2. Target scope:** how should the rule treat directory operands, such as dependency crates under `~/.cargo/registry/src` (fast per crate, over three minutes for the whole registry)? *(Resolved in 04_design.md D3: file operands only; directories deferred.)*
+- **Q3. Several names:** `graph find` takes one pattern. Should the suggestion list one `find` per name, or should `find` accept several patterns? *(Resolved in 04_design.md D4: silent on alternation; deferred until `find` accepts several patterns.)*
+- **Q4. `git grep` on the working tree** (no revision operand): include it, or defer it? *(Resolved in 04_design.md §4: deferred.)*
