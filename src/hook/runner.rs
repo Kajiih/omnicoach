@@ -93,26 +93,30 @@ fn check_command(
         context = context.with_scratch_dir(dir);
     }
     let parsed = ParsedCommand::new(command_line);
-    evaluate_command_decision(&parsed, relative_base_dir, &config, &context, run_lint)
+    evaluate_command_decision(
+        &parsed,
+        |parsed_cmd| run_lint(parsed_cmd, &config, &context),
+        |parsed_cmd| {
+            evaluate_rm_policy(
+                parsed_cmd,
+                relative_base_dir,
+                context.sandbox_mode(),
+                config.hook.rm,
+            )
+        },
+    )
 }
 
 fn evaluate_command_decision(
     parsed: &ParsedCommand,
-    relative_base_dir: Option<&Path>,
-    config: &Config,
-    context: &CommandContext,
-    run_lint: impl FnOnce(&ParsedCommand, &Config, &CommandContext) -> Vec<Diagnostic>,
+    run_lint: impl FnOnce(&ParsedCommand) -> Vec<Diagnostic>,
+    evaluate_approval: impl FnOnce(&ParsedCommand) -> PreToolDecision,
 ) -> PreToolDecision {
-    let diagnostics = run_lint(parsed, config, context);
+    let diagnostics = run_lint(parsed);
     if !diagnostics.is_empty() {
         return evaluate_command_diagnostics(parsed, &diagnostics);
     }
-    evaluate_rm_policy(
-        parsed,
-        relative_base_dir,
-        context.sandbox_mode(),
-        config.hook.rm,
-    )
+    evaluate_approval(parsed)
 }
 
 fn raw_working_dir_has_parent_dir(raw_cwd: &Path, workspace_paths: &[PathBuf]) -> bool {
@@ -1060,17 +1064,27 @@ mod tests {
 
         let denied = evaluate_command_decision(
             &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &with_scratch,
-            run_command_lint_parsed,
+            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &with_scratch),
+            |parsed_cmd| {
+                evaluate_rm_policy(
+                    parsed_cmd,
+                    Some(temp_dir.path()),
+                    with_scratch.sandbox_mode(),
+                    config.hook.rm,
+                )
+            },
         );
         let approved = evaluate_command_decision(
             &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &without_scratch,
-            run_command_lint_parsed,
+            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &without_scratch),
+            |parsed_cmd| {
+                evaluate_rm_policy(
+                    parsed_cmd,
+                    Some(temp_dir.path()),
+                    without_scratch.sandbox_mode(),
+                    config.hook.rm,
+                )
+            },
         );
         assert!(
             matches!(denied, PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")),
@@ -1101,17 +1115,27 @@ mod tests {
 
         let denied = evaluate_command_decision(
             &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &with_scratch,
-            run_command_lint_parsed,
+            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &with_scratch),
+            |parsed_cmd| {
+                evaluate_rm_policy(
+                    parsed_cmd,
+                    Some(temp_dir.path()),
+                    with_scratch.sandbox_mode(),
+                    config.hook.rm,
+                )
+            },
         );
         let asked = evaluate_command_decision(
             &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &without_scratch,
-            run_command_lint_parsed,
+            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &without_scratch),
+            |parsed_cmd| {
+                evaluate_rm_policy(
+                    parsed_cmd,
+                    Some(temp_dir.path()),
+                    without_scratch.sandbox_mode(),
+                    config.hook.rm,
+                )
+            },
         );
         assert!(
             matches!(denied, PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")),
@@ -1123,32 +1147,13 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn escalated_command_rule_returns_force_ask_without_falling_through_to_auto_approve() {
-        let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
-        let target = temp_dir.path().join("out.txt");
-        let target_posix = target.to_string_lossy().replace('\\', "/");
-        let command_line =
-            format!("rm -f {target_posix} # omni:ask[shared-workspace-rewrite] -- coordinated");
-        let config = Config {
-            hook: HookConfig {
-                rm: HookRmConfig {
-                    auto_approve_in_tmp: true,
-                    auto_approve_jj_tracked: false,
-                    force_ask_others: false,
-                },
-            },
-            ..Config::default()
-        };
-        let parsed = ParsedCommand::new(&command_line);
-        let context = CommandContext::new(temp_dir.path());
+        let parsed =
+            ParsedCommand::new("rm -f out.txt # omni:ask[shared-workspace-rewrite] -- coordinated");
         let escalated = evaluate_command_decision(
             &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &context,
-            |parsed_cmd, _, _| {
+            |parsed_cmd| {
                 vec![Diagnostic::new(
                     RuleName("shared-workspace-rewrite"),
                     crate::diagnostic::ViolationMessage::new(
@@ -1159,14 +1164,10 @@ mod tests {
                     parsed_cmd.to_source_location(crate::diagnostic::SourceSpan::new(0, 2)),
                 )]
             },
+            |_| PreToolDecision::AutoApprove,
         );
-        let unflagged_control = evaluate_command_decision(
-            &parsed,
-            Some(temp_dir.path()),
-            &config,
-            &context,
-            |_, _, _| Vec::new(),
-        );
+        let unflagged_control =
+            evaluate_command_decision(&parsed, |_| Vec::new(), |_| PreToolDecision::AutoApprove);
         assert_eq!(
             escalated,
             PreToolDecision::ForceAsk {
