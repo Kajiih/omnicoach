@@ -94,7 +94,7 @@ An exception is a design signal, not only a cost. Before adding one, check that 
 
 ## 8. Where the Mechanics Live
 
-This guide is about *why*. For the steps to add a rule, follow [adding_a_rule.md](adding_a_rule.md). The contracts live next to the code, so they cannot drift from it:
+This guide is about *why*. Whether a candidate is worth building at all is decided first, by the gates in [validating_a_rule.md](validating_a_rule.md). For the steps to add a rule, follow [adding_a_rule.md](adding_a_rule.md). The contracts live next to the code, so they cannot drift from it:
 
 | Topic | Reference |
 | :--- | :--- |

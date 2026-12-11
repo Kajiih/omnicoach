@@ -6,7 +6,7 @@
 ## Roles
 
 - **Lead**: owns scope, shared files, decisions, integration and the final review. Acts as the user for workers, but escalates to the real user any decision that changes scope, drops a rule, or touches the framework.
-- **Worker**: one per rule. Runs the 7 phases (`01_understand.md` … `07_learn.md`) in `docs/dev/<slug>/` and implements the rule.
+- **Worker**: one per rule. Validates the candidate through the gates in [validating_a_rule.md](validating_a_rule.md), then runs the remaining phases in `docs/dev/<slug>/` and implements the rule.
 - **Reviewers**: two independent, read-only agents per batch: one for code and tests, one for user-facing text and docs. They review the batch as a whole, not rule by rule.
 
 ## Phases
