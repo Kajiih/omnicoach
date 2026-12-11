@@ -64,10 +64,12 @@ pub const RULE: CommandRule = CommandRule {
 
                 Queries inspect at most the 256 most recent commits matching the target revset.
                 When two workspaces already share the exact same working-copy commit (`@`),
-                rewriting `@` itself is flagged, while rewriting a strict ancestor below that
-                shared `@` is not detected by `working_copies() ~ present(@)`. If a flagged commit
-                is divergent, resolving affected workspace names via `change_id(<id>)::` may
-                include workspaces building on a sibling commit with the same change ID."}),
+                rewriting `@` itself is flagged (falling back to generic wording rather than
+                naming the sibling workspace, for compatibility with `jj <= 0.46`), while
+                rewriting a strict ancestor below that shared `@` is not detected by
+                `working_copies() ~ present(@)`. If a flagged commit is divergent, resolving
+                affected workspace names via `change_id(<id>)::` may include workspaces building
+                on a sibling commit with the same change ID."}),
             references: &[Reference {
                 title: "Jujutsu: Working copy & Workspaces",
                 url: "https://docs.jj-vcs.dev/latest/working-copy/",

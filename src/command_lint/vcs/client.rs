@@ -14,6 +14,10 @@ const COMMIT_SUMMARY_JSONL_TEMPLATE: &str = concat!(
     r#" ++ ",\"conflict\":" ++ json(self.conflict())"#,
     r#" ++ ",\"divergent\":" ++ json(self.divergent())"#,
     r#" ++ ",\"in_other_workspace\":" ++ json(!self.immutable() && (self.contained_in("::(working_copies() ~ present(@))") || self.working_copies().len() > 1))"#,
+    // Compatibility with `jj <= 0.46`: `WorkspaceRef::current_workspace()` was added in `jj 0.47.0`.
+    // When two workspaces share `@`, `in_other_workspace` still flags it while `other_workspaces`
+    // degrades to `[]`. Switch back to `working_copies().filter(|w| !w.current_workspace())` once
+    // minimum supported `jj` is `>= 0.47`.
     r#" ++ ",\"other_workspaces\":" ++ if(self.current_working_copy(), "[]", json(self.working_copies().map(|w| w.name())))"#,
     r#" ++ "}\n""#,
 );
@@ -39,7 +43,8 @@ pub struct CommitSummary {
     pub divergent: bool,
     /// Whether this commit is mutable and checked out by or an ancestor of another workspace's `@`.
     pub in_other_workspace: bool,
-    /// Names of non-current Jujutsu workspaces whose working-copy commit is this commit.
+    /// Names of Jujutsu workspaces whose working-copy commit is this commit, or empty when this
+    /// commit is the current workspace's `@` (for compatibility with `jj <= 0.46`).
     pub other_workspaces: Vec<String>,
 }
 
