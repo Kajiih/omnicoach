@@ -1,6 +1,6 @@
 # Declaration Lookups via Text Search: 04 Design
 
-> **Status: PENDING VALIDATION.** Implement only the parts that [03_validation.md](03_validation.md) decides to proceed with.
+> **Status: NOT IMPLEMENTED — DROPPED AT VALIDATION.** Both `graph find --body` (v1) and `declaration-body-text-search` failed offline gates G3, G4, and G5 in [03_validation.md](03_validation.md) and are recorded in [not_pursued_rules.md](../not_pursued_rules.md). Kept as design context if the graph indexing and trivia triggers are met later.
 
 This document designs the `declaration-body-text-search` command rule and the `omnicoach graph find --body` option it depends on. Scope and evidence are in [01_understand.md](01_understand.md); sources are in [02_references.md](02_references.md).
 

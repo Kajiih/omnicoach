@@ -41,6 +41,7 @@ Write the hypotheses, the primary metric, the guardrail metrics, and the decisio
 - **Measure the outcome, not the candidate's own design choice.** The primary metric is what users care about: task success, cost-weighted tokens, wall time, or approval prompts. A proxy that the candidate optimizes by construction only screens candidates. For example, counting lines printed by a body-reading tool versus `rg -A N` measures the tool's own output policy, not whether agents finish tasks faster.
 - **Always include the do-nothing baseline and the simplest alternative**, such as a documentation or tool change without a rule, so the rule must prove that its added cost pays off.
 - **Separate tuning data from scoring data.** Instances inspected while designing the detector or the message never score it; keep disjoint calibration, development, and holdout sets ([agent_coaching/02_references_and_corpus_split.md](agent_coaching/02_references_and_corpus_split.md)).
+- **Pair transcript hits with a uniform corpus sample** when the remedy can fail on syntax kinds underrepresented in past commands (in [declaration_lookup/03_validation.md](declaration_lookup/03_validation.md) §5.1, transcript hits missed `5.6%` of declarations while a four-corpus sample missed `28%`).
 - **Keep evidence reproducible.** Record the query or script, the date window, and the corpus behind every count, and record negative results with the same care as positive ones.
 
 ## 3. Per-Hit Cost Model
@@ -55,7 +56,7 @@ value per hit = P(remedy followed) × saving − hit cost − P(remedy fails) ×
 - **hit cost**: for a denied command, the cost-weighted tokens of one extra turn at the observed context size (formula `MD1` in [abstraction_graph/11_stage_d_design.md](abstraction_graph/11_stage_d_design.md) §1.3) plus its latency.
 - **recovery cost**: the extra calls when the remedy returns nothing or the wrong answer, such as a declaration kind the suggested tool does not index.
 
-Command rules can only deny today; a non-blocking command channel would need its own hook design. When the value of `Deny` is negative or uncertain, prefer improving the remedy or its documentation over shipping the rule.
+Command rules can only deny today; a non-blocking command channel would need its own hook design. In practice, a denied mid-conversation turn costs tens of thousands of `MD1` tokens (`~35k–42k` median in [declaration_lookup/03_validation.md](declaration_lookup/03_validation.md) §5.3), whereas trimming tens of lines of command output saves `< 1k MD1` even over hundreds of remaining turns. A blocking `Deny` rule therefore cannot break even on output-size reduction alone: it needs each hit to prevent a hazard (destructive VCS rewrite, approval prompt, failed command) or save more than one full follow-up turn in expectation. Otherwise, prefer improving the remedy or its documentation over shipping the rule.
 
 ## 4. When a Live Benchmark Is Required
 
