@@ -34,3 +34,13 @@ When an existing narrow module (`ast/rust/returns.rs` or `ast/python/returns.rs`
 
 - Move the general type-annotation helpers into `ast/<lang>/annotations.rs` so `returns.rs` imports from `annotations.rs`, never the reverse. A helper whose contract is stated in terms of general type annotations (`ast::Type` or `Expr`) belongs in `annotations.rs` even if `returns.rs` was its first caller.
 - Keep threshold policies out of `ast` extractors ([ADR 012](../decisions/012_module_placement_by_abstraction.md) P6): when `positional_tuple_arity` hardcoded `arity >= 2` inside `ast`, it shadowed the rule's own `arity >= min_elements` (`default: 2`) guard and produced a surviving mutant under `cargo mutants`. Reporting the general syntactic fact from `ast` (any non-unit fixed-length tuple, `arity >= 1`) and enforcing `arity >= min_elements` in the rules eliminated the duplicated threshold and made the rule guard 100% mutation-tested.
+
+---
+
+## 5. Keep Diagnostic Suggestions Out of Matching Predicates so Nominal Types Stay the Pit of Success
+
+When extending `adhoc-type-annotation` to inspect explicit type aliases (`TypeAlias`, PEP 695 `type`, Rust `type`), resist adding an automatic exemption for aliases whose name matches the `=> <replacement>` suffix:
+
+- **Flag thin aliases by default**: For patterns such as `tuple[Width, Height] => Dimensions` or `(Width, Height) => Dimensions`, the intended abstraction is a nominal type (`struct Dimensions`, `NamedTuple`, frozen dataclass, or `Protocol`) that carries field names and invariants, not a transparent alias (`type Dimensions = (Width, Height);`). Automatically exempting same-named aliases lets a thin alias bypass the rule without creating a real domain type.
+- **Keep `=> <replacement>` purely diagnostic**: Suggestion text can be prose (`a dedicated domain type`), a qualified path (`collections.abc.Iterator`), or a generic signature (`Result<T, AppError>`). Reusing it as a matching or exemption predicate forces heuristic identifier parsing, standard-library exclusion lists, and alias-origin metadata on `TypeAnnotationCandidate`—none of which belong in `ast` or `semantic`.
+- **Use explicit single-site suppression for intentional centralized aliases**: When a project's intended replacement is genuinely one centralized type alias (such as `type ResponseFactory = Callable[..., httpx.Response]` or `pub type AppResult<T> = Result<T, AppError>;`), suppressing that single site with `omni:ignore[adhoc-type-annotation] -- <reason>` (guided by `RuleDoc::when_to_allow`) keeps the decision visible and auditable without weakening the default.
