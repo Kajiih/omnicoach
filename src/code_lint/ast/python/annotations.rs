@@ -1,6 +1,6 @@
 //! Python type annotation unwrapping, constructor resolution, union flattening, and collection type vocabularies.
 
-use super::classes::{extract_classes, is_interface_method};
+use super::classes::extract_classes;
 use super::functions::{PythonParameterKind, extract_function_signatures};
 use super::names::written_name;
 use super::tree::find_expr;
@@ -601,7 +601,7 @@ pub fn positional_tuple_return_arity(return_type_node: &AstNode<'_>) -> Option<u
 pub fn collect_parameter_annotations(file: &ParsedFile) -> Vec<ParameterAnnotation<'_>> {
     let mut out = Vec::new();
     for signature in extract_function_signatures(file) {
-        if signature.has_imposed_signature() || is_interface_method(&signature) {
+        if signature.has_imposed_signature() {
             continue;
         }
         for parameter in signature.parameters {
@@ -627,9 +627,6 @@ pub fn collect_parameter_annotations(file: &ParsedFile) -> Vec<ParameterAnnotati
 pub fn collect_attribute_annotations(file: &ParsedFile) -> Vec<AttributeAnnotation<'_>> {
     let mut out = Vec::new();
     for class in extract_classes(file) {
-        if class.is_interface() {
-            continue;
-        }
         for (name, type_node) in class.class_body_attribute_annotations() {
             let positional_tuple_arity = positional_tuple_type_arity(&type_node);
             out.push(AttributeAnnotation {

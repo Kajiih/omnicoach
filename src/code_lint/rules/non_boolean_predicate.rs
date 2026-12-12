@@ -49,8 +49,8 @@ pub const RULE: CodeRule = CodeRule {
                 returning nothing (`()` in Rust; in Python, when the body never returns a value),
                 but an unannotated Python function that returns a value is not checked.
                 Signatures imposed from outside are skipped: Python `@override`, `@overload`,
-                `@abstractmethod`, data-model dunders and `Protocol` / `ABC` members, and Rust trait
-                items and trait implementations."},
+                fixtures, `@register`, property setters, data-model dunders other than `__init__`,
+                `__new__` and `__call__`, and Rust trait implementations."},
             why_is_this_bad: indoc::indoc! {r"
                 A predicate name tells callers to write `if is_active(id):`. When the function
                 returns a value instead (`has_report() -> Option<u32>`), the caller either discards
@@ -183,16 +183,27 @@ crate::test_utils::rule_test!(
                         ...
                 ",
                 imposed_signature_exempt => r"
-                    from typing import Protocol, override
+                    from typing import override
 
                     class Job(BaseJob):
                         @override
                         def is_ready(self) -> int:
                             return 1
+                ",
+                protocol_unannotated_stub_exempt => r"
+                    from typing import Protocol
 
                     class Readiness(Protocol):
-                        def is_ready(self) -> int: ...
+                        def is_ready(self): ...
                 ",
+                abstractmethod_non_stub_hook_unannotated_exempt => r#"
+                    from abc import ABC, abstractmethod
+
+                    class BaseJob(ABC):
+                        @abstractmethod
+                        def is_ready(self):
+                            log("checking readiness")
+                "#,
             ],
             fail: [
                 optional_value_return => r"
@@ -224,6 +235,26 @@ crate::test_utils::rule_test!(
                     def contains(text: str, word: str) -> int:
                         return text.count(word)
                 " => "contains",
+                protocol_predicate_non_bool => r"
+                    from typing import Protocol
+
+                    class Readiness(Protocol):
+                        def is_ready(self) -> int: ...
+                " => "is_ready",
+                abc_predicate_non_bool => r"
+                    from abc import ABC
+
+                    class BaseJob(ABC):
+                        def is_ready(self) -> int:
+                            return 1
+                " => "is_ready",
+                abstractmethod_predicate_non_bool => r"
+                    from abc import abstractmethod
+
+                    class BaseJob:
+                        @abstractmethod
+                        def is_ready(self) -> int: ...
+                " => "is_ready",
             ],
         },
         Rust => {
@@ -260,11 +291,7 @@ crate::test_utils::rule_test!(
                         Vec::new()
                     }
                 ",
-                trait_contract_exempt => r"
-                    trait Activity {
-                        fn is_active(&self) -> Option<u32>;
-                    }
-
+                trait_impl_exempt => r"
                     impl Activity for Package {
                         fn is_active(&self) -> Option<u32> {
                             None
@@ -304,6 +331,16 @@ crate::test_utils::rule_test!(
                 validator_returning_unit_result => r"
                     fn is_valid(value: i32) -> Result<(), String> {
                         if value < 0 { Err(value.to_string()) } else { Ok(()) }
+                    }
+                " => "is_valid",
+                trait_predicate_non_bool => r"
+                    trait Activity {
+                        fn is_active(&self) -> Option<u32>;
+                    }
+                " => "is_active",
+                trait_predicate_unit_return => r"
+                    trait Validator {
+                        fn is_valid(&self);
                     }
                 " => "is_valid",
             ],

@@ -44,7 +44,7 @@ pub const RULE: CodeRule = CodeRule {
                 Flags public class and instance attributes annotated with an abstract mutable
                 collection type (`MutableSequence`, `MutableMapping` or `MutableSet`) that no method
                 of the class mutates in place, such as `self.tags: MutableSet[str]` that is only
-                read. Attributes of `Protocol` and `ABC` classes are skipped."},
+                read. Attributes of `Protocol` and `TypedDict` classes are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 On a `@dataclass` or public class interface, annotating a read-only field as
                 `MutableSequence`, `MutableMapping`, or `MutableSet` makes its type invariant,
@@ -102,7 +102,7 @@ pub const RULE: CodeRule = CodeRule {
 fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for class in extract_classes(file) {
-        if class.is_interface() || class.is_typed_dict() {
+        if class.is_protocol() || class.is_typed_dict() {
             continue;
         }
         for attribute in class.annotated_attributes() {
@@ -186,12 +186,15 @@ crate::test_utils::rule_test!(
                     class HasBuffer(Protocol):
                         buffer: MutableSequence[str]
                 "#,
-                abc_class_exempt => r#"
+                abc_mutated_mutable_attribute => r#"
                     import abc
                     from collections.abc import MutableSequence
 
                     class BaseCollector(abc.ABC):
                         items: MutableSequence[str]
+
+                        def add(self, item: str) -> None:
+                            self.items.append(item)
                 "#,
                 typed_dict_keys_exempt => r#"
                     from collections.abc import MutableSequence
@@ -236,6 +239,13 @@ crate::test_utils::rule_test!(
                         def __init__(self) -> None:
                             self.tags: MutableSet[str] = set()
                 "# => "MutableSet[str]",
+                abc_unmutated_mutable_attribute => r#"
+                    import abc
+                    from collections.abc import MutableSequence
+
+                    class BaseCollector(abc.ABC):
+                        items: MutableSequence[str]
+                "# => "MutableSequence[str]",
             ],
         },
     }

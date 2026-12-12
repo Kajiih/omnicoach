@@ -54,8 +54,8 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
                 `Cow<'_, (A, B)>`).
 
                 A homogeneous `tuple[int, ...]`, a tuple inside a collection (`list[tuple[int, str]]`,
-                `Vec<(u32, u32)>`), unnamed tuple-struct fields (`struct Pair(u32, u32)`), and
-                attributes of Python `Protocol` and `ABC` classes are not flagged."},
+                `Vec<(u32, u32)>`), and unnamed tuple-struct fields (`struct Pair(u32, u32)`) are not
+                flagged."},
             why_is_this_bad: indoc::indoc! {r"
                 Storing a multi-element tuple on a class or struct pushes positional indexing
                 (`window.size[0]`, `window.size.1`) into every method and caller that reads or
@@ -199,18 +199,6 @@ crate::test_utils::rule_test!(
                     class Config:
                         port: Annotated[int, tuple[int, int]]
                 ",
-                protocol_class_attribute_exempt => r"
-                    from typing import Protocol
-
-                    class HasBounds(Protocol):
-                        bounds: tuple[int, int]
-                ",
-                abc_class_attribute_exempt => r"
-                    from abc import ABC
-
-                    class AbstractShape(ABC):
-                        bounds: tuple[int, int]
-                ",
                 module_variable_annotation_exempt => r"
                     DEFAULT_BOUNDS: tuple[int, int] = (0, 100)
                 ",
@@ -285,6 +273,18 @@ crate::test_utils::rule_test!(
                     class EventPayload(TypedDict):
                         coords: NotRequired[tuple[float, float]]
                 " => "NotRequired[tuple[float, float]]",
+                protocol_class_tuple_attribute => r"
+                    from typing import Protocol
+
+                    class HasBounds(Protocol):
+                        bounds: tuple[int, int]
+                " => "tuple[int, int]",
+                abc_class_tuple_attribute => r"
+                    from abc import ABC
+
+                    class AbstractShape(ABC):
+                        bounds: tuple[int, int]
+                " => "tuple[int, int]",
             ],
         },
         Rust => {

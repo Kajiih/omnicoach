@@ -55,7 +55,12 @@ pub const RULE: CodeRule<ListOption> = CodeRule {
                 any single type argument, `...` matches a literal ellipsis in variadic
                 `tuple[T, ...]` or `Callable[..., R]` annotations, unions (`A | B`, `Optional[A]`,
                 `Union[A, B]`) match regardless of branch order, and type constructors are resolved
-                through the file's imports."#},
+                through the file's imports.
+
+                Signatures imposed from outside are skipped: Python `@override`, `@overload`,
+                fixtures, `@register`, property setters, data-model dunders other than `__init__`,
+                `__new__` and `__call__`, and Rust trait-implementation methods and associated
+                types."#},
             why_is_this_bad: indoc::indoc! {r"
                 Recurring composite annotations such as `tuple[Width, Height]` or
                 `Generator[T, None, None]` encode a domain concept or protocol by repeating its
@@ -180,12 +185,6 @@ crate::test_utils::rule_test!(
                         @override
                         def resize(self, target: tuple[Width, Height]) -> None:
                             pass
-                ",
-                protocol_class_exempt => r"
-                    from typing import Protocol
-
-                    class Resizable(Protocol):
-                        size: tuple[Width, Height]
                 ",
                 local_variable_annotation_exempt => r"
                     def compute() -> None:
@@ -343,6 +342,32 @@ crate::test_utils::rule_test!(
 
                     Dimensions: TypeAlias = list[tuple[Width, Height]]
                 " => "tuple[Width, Height]",
+                protocol_class_attribute => r"
+                    from typing import Protocol
+
+                    class Resizable(Protocol):
+                        size: tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                protocol_method_parameter => r"
+                    from typing import Protocol
+
+                    class Resizable(Protocol):
+                        def resize(self, target: tuple[Width, Height]) -> None: ...
+                " => "tuple[Width, Height]",
+                abc_method_return => r"
+                    from abc import ABC
+
+                    class BaseCanvas(ABC):
+                        def measure(self) -> tuple[Width, Height]:
+                            raise NotImplementedError
+                " => "tuple[Width, Height]",
+                abstractmethod_parameter => r"
+                    from abc import abstractmethod
+
+                    class BaseCanvas:
+                        @abstractmethod
+                        def resize(self, target: tuple[Width, Height]) -> None: ...
+                " => "tuple[Width, Height]",
             ],
         },
         Rust => {
@@ -446,6 +471,16 @@ crate::test_utils::rule_test!(
                 trait_default_associated_type => r"
                     trait Sizable {
                         type Size = (Width, Height);
+                    }
+                " => "(Width, Height)",
+                trait_method_parameter => r"
+                    trait Resizable {
+                        fn resize(&mut self, target: (Width, Height));
+                    }
+                " => "(Width, Height)",
+                trait_method_return => r"
+                    trait Resizable {
+                        fn measure(&self) -> (Width, Height);
                     }
                 " => "(Width, Height)",
             ],

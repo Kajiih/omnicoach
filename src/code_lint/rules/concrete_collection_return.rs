@@ -6,7 +6,7 @@ use crate::code_lint::ast::python::{
     collect_collection_types, extract_function_signatures,
 };
 use crate::code_lint::contract::{CodeRule, RuleTarget};
-use crate::code_lint::policy::{is_exempt_from_signature_rules, read_only_collection_replacements};
+use crate::code_lint::policy::read_only_collection_replacements;
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, Consensus, Declaration, Example, ImpactedQuality, Reference, RuleDoc,
@@ -40,9 +40,9 @@ pub const RULE: CodeRule = CodeRule {
                 inside covariant wrappers such as `Sequence[list[str]]`. Fixed-length tuple
                 annotations (`tuple[str, int]`, `tuple[int]`, `tuple[()]`; see
                 `positional-tuple-return`) and variadic class-object tuples
-                (`tuple[type[Exception], ...]`) are not flagged here. Methods that cannot freely
-                change their signature, such as `@override` methods, `Protocol` and `ABC` members
-                and most dunder methods, are skipped."},
+                (`tuple[type[Exception], ...]`) are not flagged here. Methods whose signature is
+                imposed from outside, such as `@override` and `@overload` methods and most dunder
+                methods, are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 Returning a concrete `list`, `dict`, `set`, `tuple[T, ...]`, or `frozenset` couples
                 the signature to a specific container representation—and, for `list`, `dict`, and
@@ -94,7 +94,7 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
     let mut diagnostics = Vec::new();
 
     for signature in extract_function_signatures(file) {
-        if is_exempt_from_signature_rules(&signature) {
+        if signature.has_imposed_signature() {
             continue;
         }
         let Some(ref return_type_node) = signature.return_type_node else {
@@ -180,20 +180,6 @@ crate::test_utils::rule_test!(
                     def legacy_errors() -> Tuple[Type[Exception], ...]:
                         return (ValueError,)
                 "#,
-                protocol_class_exempt => r#"
-                    from typing import Protocol
-
-                    class P(Protocol):
-                        def items(self) -> list[str]: ...
-                "#,
-                abstractmethod_exempt => r#"
-                    import abc
-
-                    class Base:
-                        @abc.abstractmethod
-                        def keys(self) -> set[str]:
-                            pass
-                "#,
                 override_exempt => r#"
                     from typing import override
 
@@ -255,6 +241,27 @@ crate::test_utils::rule_test!(
                     def fetch_tags() -> Awaitable[set[str]]:
                         raise NotImplementedError
                 "# => "Awaitable[set[str]]",
+                protocol_method_return => r#"
+                    from typing import Protocol
+
+                    class Store(Protocol):
+                        def items(self) -> list[str]: ...
+                "# => "list[str]",
+                abc_method_return => r#"
+                    import abc
+
+                    class BaseStore(abc.ABC):
+                        def items(self) -> list[str]:
+                            return []
+                "# => "list[str]",
+                abstractmethod_return => r#"
+                    import abc
+
+                    class Base:
+                        @abc.abstractmethod
+                        def keys(self) -> set[str]:
+                            pass
+                "# => "set[str]",
             ],
         },
     }

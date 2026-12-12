@@ -1,7 +1,6 @@
 //! Parameter, field, and type-alias type contracts and structural [`TypeShape`] extraction for Rust (`ra_ap_syntax`).
 
 use super::names::compact_path_text;
-use super::returns::is_trait_or_trait_impl_function;
 use super::tree::{cast_at_span, is_trait_impl_assoc_item};
 use crate::code_lint::ast::imports::QualifiedName;
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
@@ -36,8 +35,7 @@ pub fn collect_parameter_annotations(file: &ParsedFile) -> Vec<ParameterAnnotati
         .filter_map(ast::Fn::cast)
     {
         let node = AstNode::from_span(file, span_from_rowan_range(function.syntax().text_range()));
-        let is_trait_or_trait_impl = is_trait_or_trait_impl_function(&function);
-        if is_trait_or_trait_impl || node.is_in_rust_inline_test() {
+        if is_trait_impl_assoc_item(function.syntax()) || node.is_in_rust_inline_test() {
             continue;
         }
         let Some(name_node) = function.name() else {

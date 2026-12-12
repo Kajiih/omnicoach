@@ -50,9 +50,9 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
 
                 A homogeneous `tuple[int, ...]` and a tuple inside a collection
                 (`list[tuple[int, str]]`, `Vec<(u32, u32)>`) are not flagged. Signatures imposed
-                from outside are skipped: Python `@override`, `@overload`, `@abstractmethod`,
-                data-model dunders and `Protocol` / `ABC` members, and Rust trait items and trait
-                implementations."},
+                from outside are skipped: Python `@override`, `@overload`, fixtures, `@register`,
+                property setters, data-model dunders other than `__init__`, `__new__` and
+                `__call__`, and Rust trait implementations."},
             why_is_this_bad: indoc::indoc! {r"
                 A tuple's type states what each element is, not what it means: `tuple[str, str]`
                 and `(PathBuf, PathBuf)` leave callers to remember which position is which. Every
@@ -249,6 +249,26 @@ crate::test_utils::rule_test!(
                         def size(self) -> tuple[int, int]:
                             return 3, 4
                 " => "size",
+                protocol_method_tuple_return => r"
+                    from typing import Protocol
+
+                    class GridProtocol(Protocol):
+                        def size(self) -> tuple[int, int]: ...
+                " => "size",
+                abc_method_tuple_return => r"
+                    from abc import ABC
+
+                    class BaseGrid(ABC):
+                        def size(self) -> tuple[int, int]:
+                            return 3, 4
+                " => "size",
+                abstractmethod_tuple_return => r"
+                    from abc import abstractmethod
+
+                    class BaseGrid:
+                        @abstractmethod
+                        def size(self) -> tuple[int, int]: ...
+                " => "size",
             ],
         },
         Rust => {
@@ -286,11 +306,7 @@ crate::test_utils::rule_test!(
                         items.iter().cloned().enumerate().collect()
                     }
                 ",
-                trait_contract_exempt => r"
-                    trait Bounds {
-                        fn bounds(&self) -> (u32, u32);
-                    }
-
+                trait_impl_exempt => r"
                     impl Bounds for Range {
                         fn bounds(&self) -> (u32, u32) {
                             (self.start, self.end)
@@ -338,6 +354,11 @@ crate::test_utils::rule_test!(
                         }
                     }
                 " => "size",
+                trait_declaration_tuple_return => r"
+                    trait Bounds {
+                        fn bounds(&self) -> (u32, u32);
+                    }
+                " => "bounds",
             ],
         },
     }

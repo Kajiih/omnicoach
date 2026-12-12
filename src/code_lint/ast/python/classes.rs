@@ -473,13 +473,6 @@ impl<'a> PythonClassInfo<'a> {
         unchanged_self_copies(&constructor.definition.body, &receiver, &parameter_names)
     }
 
-    /// Returns true if the class is a `Protocol` or an `ABC`, so its members declare an
-    /// interface rather than implement one.
-    #[must_use]
-    pub(in crate::code_lint) fn is_interface(&self) -> bool {
-        self.is_protocol() || self.is_abc()
-    }
-
     /// Returns true if a direct base class resolves to `TypedDict`, so the class-body
     /// annotations declare dictionary keys.
     #[must_use]
@@ -570,13 +563,6 @@ pub fn enclosing_class<'a>(signature: &PythonFunctionSignature<'a>) -> Option<Py
     signature
         .enclosing_class
         .map(|class_def| PythonClassInfo::from_ast(class_def, signature.name_node.file))
-}
-
-/// Returns true if the function of `signature` is a method of an interface class
-/// ([`PythonClassInfo::is_interface`]: `Protocol` or `ABC`).
-#[must_use]
-pub fn is_interface_method(signature: &PythonFunctionSignature<'_>) -> bool {
-    enclosing_class(signature).is_some_and(|class| class.is_interface())
 }
 
 /// Returns true if the function of `signature` is a constructor (`__init__` or `__new__`) whose
@@ -1381,27 +1367,20 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::protocol_class(
-        "class P(Protocol):\n    def f(self, x: list[int]) -> None: pass",
-        true
-    )]
-    #[case::generic_protocol_class(
-        "class P(typing.Protocol[T]):\n    def f(self, x: list[int]) -> None: pass",
-        true
-    )]
-    #[case::abc_class("class A(abc.ABC):\n    def f(self, x: list[int]) -> None: pass", true)]
-    #[case::abc_meta_class(
-        "class A(metaclass=abc.ABCMeta):\n    def f(self, x: list[int]) -> None: pass",
-        true
-    )]
-    #[case::regular_class("class C:\n    def f(self, x: list[int]) -> None: pass", false)]
-    fn is_interface_method_detects_protocol_and_abc_methods(
+    #[case::protocol_class("class P(Protocol):\n    pass", true, false)]
+    #[case::generic_protocol_class("class P(typing.Protocol[T]):\n    pass", true, false)]
+    #[case::abc_class("class A(abc.ABC):\n    pass", false, true)]
+    #[case::abc_meta_class("class A(metaclass=abc.ABCMeta):\n    pass", false, true)]
+    #[case::regular_class("class C:\n    pass", false, false)]
+    fn is_protocol_and_is_abc_classify_interface_bases(
         #[case] source: &str,
-        #[case] expected: bool,
+        #[case] expected_protocol: bool,
+        #[case] expected_abc: bool,
     ) {
         let file = ParsedFile::new(source, Language::Python);
-        let signatures = super::super::extract_function_signatures(&file);
-        assert_eq!(is_interface_method(&signatures[0]), expected);
+        let classes = extract_classes(&file);
+        assert_eq!(classes[0].is_protocol(), expected_protocol);
+        assert_eq!(classes[0].is_abc(), expected_abc);
     }
 
     #[test]
@@ -1536,7 +1515,7 @@ mod tests {
                         attribute.name,
                         attribute.is_in_class_body,
                         attribute.is_mutated_in_class,
-                        class.is_interface(),
+                        class.is_protocol(),
                     )
                 })
             })

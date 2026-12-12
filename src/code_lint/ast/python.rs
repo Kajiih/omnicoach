@@ -43,7 +43,7 @@ pub use self::classes::{
 };
 pub(in crate::code_lint) use self::classes::{
     PythonAttributeDefinition, collect_frozen_dataclass_field_init_spans, enclosing_class,
-    is_documented_by_enclosing_class, is_interface_method,
+    is_documented_by_enclosing_class,
 };
 pub(super) use self::declaration_order::{
     collect_declaration_scopes, collect_intra_file_ref_sites,

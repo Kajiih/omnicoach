@@ -52,8 +52,8 @@ pub const RULE: CodeRule = CodeRule {
                 `Iterable` when the function only iterates them once, or `Collection` when it
                 iterates a `Sequence` several times or checks its length, membership or truthiness.
                 Parameters passed to a function other than an iterating builtin such as `sum` are
-                not flagged, nor are those of methods that cannot freely change their signature,
-                such as `@override` methods, `Protocol` and `ABC` members and most dunder
+                not flagged, nor are those of imposed signatures (`@override`, `@overload`, most
+                dunder methods), stub bodies, `@abstractmethod` declarations or `Protocol`
                 methods."},
             why_is_this_bad: indoc::indoc! {r"
                 Annotating a parameter as `Sequence[T]` when the function only iterates over it once
@@ -277,13 +277,12 @@ crate::test_utils::rule_test!(
                             return sum(items)
                 ",
 
-                abc_class_exempt => r"
+                abc_stub_method_exempt => r"
                     import abc
                     from collections.abc import Sequence
 
                     class BaseRunner(abc.ABC):
-                        def run(self, items: Sequence[int]) -> int:
-                            return sum(items)
+                        def run(self, items: Sequence[int]) -> int: ...
                 ",
 
                 override_exempt => r"
@@ -392,6 +391,15 @@ crate::test_utils::rule_test!(
                     def size(items: typing.Sequence[int]) -> int:
                         return len(items)
                 " => "typing.Sequence[int]",
+
+                abc_concrete_method_suggests_iterable => r"
+                    import abc
+                    from collections.abc import Sequence
+
+                    class BaseRunner(abc.ABC):
+                        def run(self, items: Sequence[int]) -> int:
+                            return sum(items)
+                " => "Sequence[int]",
             ]
         }
     }

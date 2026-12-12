@@ -9,19 +9,19 @@
 //!
 //! Two tests separate a fact from policy:
 //! 1. **Vocabulary**: a fact is stated and named in terms of the language or standard library
-//!    (`has_imposed_signature`, `is_interface_method`, `has_stub_body`, `is_documented_elsewhere`),
-//!    never in terms of rules ("exempt", "skip", "allowed").
+//!    (`has_imposed_signature`, `is_abstract_method`, `has_stub_body`, `is_protocol`,
+//!    `is_documented_elsewhere`), never in terms of rules ("exempt", "skip", "allowed").
 //! 2. **Rule disagreement**: when two rules can reasonably want different answers (for example,
-//!    `identical-positional-types` skips `has_imposed_signature()` while collection signature
-//!    rules also skip `is_interface_method`), the grouping is policy and the pieces underneath are
-//!    facts.
+//!    signature rules skip only `has_imposed_signature()`, while body-usage parameter rules also
+//!    skip stubs, `@abstractmethod`, and `Protocol` methods whose bodies do not govern all
+//!    implementations), the grouping is policy and the pieces underneath are facts.
 
 architecture_component!(CodeLintPolicy);
 
 use crate::code_lint::ast::LiteralValue;
 use crate::code_lint::ast::python::{
     CollectionShape, PythonClassInfo, PythonCollectionType, PythonFunctionSignature,
-    is_interface_method,
+    enclosing_class,
 };
 use crate::code_lint::project::PythonModuleContext;
 use crate::rule_declaration::{CountOption, LanguageDefaults, rule_options};
@@ -120,22 +120,19 @@ impl ComplexityMetric {
     }
 }
 
-/// Returns true if the function of `signature` is exempt from signature annotation rules.
-///
-/// Its signature is imposed ([`PythonFunctionSignature::has_imposed_signature`]) or it is a
-/// method of an interface class ([`is_interface_method`]).
-#[must_use]
-pub(super) fn is_exempt_from_signature_rules(signature: &PythonFunctionSignature<'_>) -> bool {
-    signature.has_imposed_signature() || is_interface_method(signature)
-}
-
 /// Returns true if the function of `signature` is exempt from body-usage parameter rules.
 ///
-/// It is exempt from signature rules ([`is_exempt_from_signature_rules`]) or its body is a stub
-/// ([`PythonFunctionSignature::has_stub_body`]).
+/// Its signature is imposed ([`PythonFunctionSignature::has_imposed_signature`]), its body is a
+/// stub ([`PythonFunctionSignature::has_stub_body`]), it is an `@abstractmethod`
+/// ([`PythonFunctionSignature::is_abstract_method`]), or it is a method of a `Protocol` class
+/// ([`PythonClassInfo::is_protocol`]), so its body does not determine how all implementations use
+/// the parameter.
 #[must_use]
 pub(super) fn is_exempt_from_body_usage_rules(signature: &PythonFunctionSignature<'_>) -> bool {
-    is_exempt_from_signature_rules(signature) || signature.has_stub_body()
+    signature.has_imposed_signature()
+        || signature.has_stub_body()
+        || signature.is_abstract_method()
+        || enclosing_class(signature).is_some_and(|class| class.is_protocol())
 }
 
 /// Returns true if `classes[index]` or any of its C3 MRO ancestors (in-file or imported across
@@ -313,6 +310,67 @@ mod tests {
             expected,
             "{collection_types:?}"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::override_with_non_stub_body(
+        indoc::indoc! {"
+            from typing import override
+
+            class Sub(Base):
+                @override
+                def run(self, items) -> int:
+                    return len(items)
+        "},
+        true
+    )]
+    #[case::stub_body("def run(items) -> int: ...", true)]
+    #[case::abstractmethod_with_non_stub_body(
+        indoc::indoc! {"
+            from abc import abstractmethod
+
+            class Base:
+                @abstractmethod
+                def run(self, items) -> int:
+                    return len(items)
+        "},
+        true
+    )]
+    #[case::protocol_method_with_non_stub_body(
+        indoc::indoc! {"
+            from typing import Protocol
+
+            class Runner(Protocol):
+                def run(self, items) -> int:
+                    return len(items)
+        "},
+        true
+    )]
+    #[case::abc_concrete_default_method(
+        indoc::indoc! {"
+            from abc import ABC
+
+            class BaseRunner(ABC):
+                def run(self, items) -> int:
+                    return len(items)
+        "},
+        false
+    )]
+    #[case::plain_method(
+        indoc::indoc! {"
+            class Runner:
+                def run(self, items) -> int:
+                    return len(items)
+        "},
+        false
+    )]
+    fn is_exempt_from_body_usage_rules_classifies_methods(
+        #[case] source: &str,
+        #[case] expected: bool,
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let signatures = extract_function_signatures(&file);
+        assert_eq!(is_exempt_from_body_usage_rules(&signatures[0]), expected);
     }
 
     #[rstest::rstest]

@@ -41,9 +41,9 @@ pub const RULE: CodeRule = CodeRule {
             what_it_does: indoc::indoc! {r"
                 Flags parameters annotated with an abstract mutable collection type
                 (`MutableSequence`, `MutableMapping` or `MutableSet`) that the function only reads,
-                never mutating, aliasing, returning or passing them to an unknown function. Methods
-                that cannot freely change their signature, such as `@override` methods, `Protocol`
-                and `ABC` members and most dunder methods, are skipped. Once fixed,
+                never mutating, aliasing, returning or passing them to an unknown function.
+                Imposed signatures (`@override`, `@overload`, most dunder methods), stub bodies,
+                `@abstractmethod` declarations and `Protocol` methods are skipped. Once fixed,
                 `specific-collection-parameter` may suggest a still broader type for a parameter
                 that is only iterated."},
             why_is_this_bad: indoc::indoc! {r"
@@ -319,6 +319,16 @@ crate::test_utils::rule_test!(
                         def handle(self, items: MutableSequence[int]) -> None:
                             print(len(items))
                 ",
+
+                abstractmethod_non_stub_body_exempt => r"
+                    from abc import abstractmethod
+                    from collections.abc import MutableSequence
+
+                    class BaseSink:
+                        @abstractmethod
+                        def handle(self, items: MutableSequence[int]) -> None:
+                            print(len(items))
+                ",
             ],
             fail: [
                 readonly_iteration_and_indexing => r"
@@ -417,6 +427,15 @@ crate::test_utils::rule_test!(
                         def inner(items: MutableSequence[int]) -> None:
                             items.append(1)
                         return len(items)
+                " => "MutableSequence[int]",
+
+                abc_concrete_default_method_flagged => r"
+                    import abc
+                    from collections.abc import MutableSequence
+
+                    class BaseSink(abc.ABC):
+                        def summarize(self, items: MutableSequence[int]) -> int:
+                            return len(items)
                 " => "MutableSequence[int]",
             ]
         }

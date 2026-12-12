@@ -11,7 +11,7 @@ use crate::code_lint::ast::python::{
     collect_collection_types, extract_function_signatures,
 };
 use crate::code_lint::contract::{CodeRule, RuleTarget};
-use crate::code_lint::policy::{is_exempt_from_signature_rules, read_only_collection_replacements};
+use crate::code_lint::policy::read_only_collection_replacements;
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, Consensus, Declaration, Example, ImpactedQuality, Reference, RuleDoc,
@@ -47,8 +47,8 @@ pub const RULE: CodeRule = CodeRule {
                 containers such as `MutableSequence[list[str]]`). Fixed-length tuple annotations
                 (`tuple[str, int]`, `tuple[int]`, `tuple[()]`; see `positional-tuple-parameter`)
                 and variadic class-object tuples (`tuple[type[Exception], ...]`) are not flagged
-                here. Methods that cannot freely change their signature, such as `@override`
-                methods, `Protocol` and `ABC` members and most dunder methods, are skipped."},
+                here. Methods whose signature is imposed from outside, such as `@override` and
+                `@overload` methods and most dunder methods, are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 In Python's type system, concrete collection types require that exact container at
                 call sites, and `list`, `dict`, and `set` are also invariant in their type
@@ -102,7 +102,7 @@ pub const RULE: CodeRule = CodeRule {
 fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for signature in extract_function_signatures(file) {
-        if is_exempt_from_signature_rules(&signature) {
+        if signature.has_imposed_signature() {
             continue;
         }
         for param in &signature.parameters {
@@ -231,14 +231,6 @@ crate::test_utils::rule_test!(
                         def handle(self, items: list[int]) -> None:
                             pass
                 "#,
-                abstractmethod_exempt => r#"
-                    from abc import abstractmethod
-
-                    class Service:
-                        @abstractmethod
-                        def compute(self, table: dict[str, int]) -> None:
-                            pass
-                "#,
                 property_setter_exempt => r#"
                     class Basket:
                         @property
@@ -261,19 +253,6 @@ crate::test_utils::rule_test!(
                     @pytest.fixture
                     def sample_data(seed: list[int]) -> None:
                         pass
-                "#,
-                protocol_class_exempt => r#"
-                    from typing import Protocol
-
-                    class Repository(Protocol):
-                        def save_all(self, records: list[str]) -> None: ...
-                "#,
-                abc_class_exempt => r#"
-                    import abc
-
-                    class BaseWorker(abc.ABC):
-                        def enqueue(self, tasks: list[str]) -> None:
-                            pass
                 "#,
                 data_model_dunders_exempt => r#"
                     class Group:
@@ -423,6 +402,27 @@ crate::test_utils::rule_test!(
                     def process(tags: frozenset[str]) -> None:
                         pass
                 "# => "frozenset[str]",
+                protocol_method_parameter => r#"
+                    from typing import Protocol
+
+                    class Repository(Protocol):
+                        def save_all(self, records: list[str]) -> None: ...
+                "# => "list[str]",
+                abc_method_parameter => r#"
+                    import abc
+
+                    class BaseWorker(abc.ABC):
+                        def enqueue(self, tasks: list[str]) -> None:
+                            pass
+                "# => "list[str]",
+                abstractmethod_parameter => r#"
+                    from abc import abstractmethod
+
+                    class Service:
+                        @abstractmethod
+                        def compute(self, table: dict[str, int]) -> None:
+                            pass
+                "# => "dict[str, int]",
             ],
         },
     }

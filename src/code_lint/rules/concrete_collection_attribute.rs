@@ -41,9 +41,9 @@ pub const RULE: ProjectCodeRule<(), &'static [Example]> = ProjectCodeRule {
                 `tags: frozenset[str]` in a class body or `self.counts: dict[str, int]` in
                 `__init__`, including inside covariant wrappers such as `Sequence[list[str]]`.
                 Fixed-length record tuples (`tuple[int, str]`, `tuple[int]`, `tuple[()]`), variadic
-                class-object tuples (`tuple[type[Exception], ...]`), class-body fields of Pydantic
-                `BaseModel` subclasses (where concrete collection types control runtime validation
-                and coercion), and attributes of `Protocol` and `ABC` classes are skipped."},
+                class-object tuples (`tuple[type[Exception], ...]`), and class-body fields of
+                Pydantic `BaseModel` subclasses (where concrete collection types control runtime
+                validation and coercion) are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 On a `@dataclass` or public class interface, annotating a field as
                 `items: list[str]` or `items: tuple[str, ...]` forces callers constructing the
@@ -110,9 +110,6 @@ fn check_file(
     }
     let python_project = project.python(path);
     for (index, class) in classes.iter().enumerate() {
-        if class.is_interface() {
-            continue;
-        }
         let is_pydantic = is_pydantic_model(&classes, index, &python_project);
         for attribute in class.annotated_attributes() {
             if attribute.name.starts_with('_') || (is_pydantic && attribute.is_in_class_body) {
@@ -210,18 +207,6 @@ crate::test_utils::rule_test!(
                 function_local_variable_ignored => r#"
                     def compute() -> None:
                         local_items: list[int] = [1, 2]
-                "#,
-                protocol_class_exempt => r#"
-                    from typing import Protocol
-
-                    class HasItems(Protocol):
-                        items: list[str]
-                "#,
-                abc_class_exempt => r#"
-                    import abc
-
-                    class AbstractStore(abc.ABC):
-                        records: dict[str, int]
                 "#,
                 pydantic_base_model_exempt => r#"
                     from pydantic import BaseModel
@@ -357,6 +342,18 @@ crate::test_utils::rule_test!(
                     class Config:
                         tags: frozenset[str]
                 "# => "frozenset[str]",
+                protocol_class_attribute => r#"
+                    from typing import Protocol
+
+                    class HasItems(Protocol):
+                        items: list[str]
+                "# => "list[str]",
+                abc_class_attribute => r#"
+                    import abc
+
+                    class AbstractStore(abc.ABC):
+                        records: dict[str, int]
+                "# => "dict[str, int]",
             ],
         },
     }

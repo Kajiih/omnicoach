@@ -38,9 +38,10 @@ pub enum ReturnShape {
 
 /// The return contract of a function or method whose signature its author chose.
 ///
-/// Signatures imposed from outside are not collected: Python `@override`, `@overload`,
-/// `@abstractmethod`, fixtures, `@register`, data-model dunders and `Protocol` / `ABC` members;
-/// Rust trait items, trait implementations and inline tests.
+/// Signatures imposed from outside are not collected: Python `@override`, `@overload`, fixtures,
+/// `@register`, property setters, and data-model dunders other than `__init__`, `__new__`, and
+/// `__call__`; Rust trait implementations and inline tests. Interface declarations (`Protocol`,
+/// `ABC`, `@abstractmethod`, Rust `trait` items) are collected.
 #[derive(Clone)]
 pub struct FunctionReturn<'a> {
     /// Function identifier name.

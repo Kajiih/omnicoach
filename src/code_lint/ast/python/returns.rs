@@ -4,7 +4,6 @@
 //! Design: `docs/dev/return_contracts/03_design.md` (D1, D2).
 
 use super::annotations::{PythonReturnTypeUnion, positional_tuple_return_arity, return_type_union};
-use super::classes::is_interface_method;
 use super::effects::in_place_mutated_receiver_expr;
 use super::functions::{PythonFunctionSignature, extract_function_signatures};
 use super::names::written_name;
@@ -61,9 +60,10 @@ impl<'a> PythonFunctionSignature<'a> {
         }
     }
 
-    /// See [`Self::return_shape`]: a stub body says nothing about the result.
+    /// See [`Self::return_shape`]: a stub body or `@abstractmethod` body (PEP 3119 `super()` hook)
+    /// says nothing about what implementations return.
     fn unannotated_return_shape(&self) -> ReturnShape {
-        if self.has_stub_body() {
+        if self.has_stub_body() || self.is_abstract_method() {
             return ReturnShape::Unknown;
         }
         let results = self.body_results();
@@ -79,12 +79,11 @@ impl<'a> PythonFunctionSignature<'a> {
 }
 
 /// See [`crate::code_lint::ast::collect_function_returns`]: functions whose signature is imposed
-/// ([`PythonFunctionSignature::has_imposed_signature`]) or that are methods of an interface class
-/// ([`is_interface_method`]) are skipped.
+/// ([`PythonFunctionSignature::has_imposed_signature`]) are skipped.
 pub fn collect_function_returns(file: &ParsedFile) -> Vec<FunctionReturn<'_>> {
     extract_function_signatures(file)
         .into_iter()
-        .filter(|signature| !signature.has_imposed_signature() && !is_interface_method(signature))
+        .filter(|signature| !signature.has_imposed_signature())
         .map(|signature| FunctionReturn {
             shape: signature.return_shape(),
             name: signature.name,
@@ -320,6 +319,26 @@ mod tests {
         ReturnShape::Unit
     )]
     #[case::unannotated_stub("def f(x):\n    ...", ReturnShape::Unknown)]
+    #[case::unannotated_abstractmethod_hook_unknown(
+        indoc::indoc! {r"
+            from abc import abstractmethod
+
+            class Base:
+                @abstractmethod
+                def is_valid(self):
+                    log('check')"},
+        ReturnShape::Unknown
+    )]
+    #[case::annotated_abstractmethod_hook_uses_annotation(
+        indoc::indoc! {r"
+            from abc import abstractmethod
+
+            class Base:
+                @abstractmethod
+                def is_valid(self) -> int:
+                    log('check')"},
+        ReturnShape::Other
+    )]
     #[case::nested_scopes_not_entered(
         indoc::indoc! {r"
             def f(x):

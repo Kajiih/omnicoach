@@ -53,10 +53,9 @@ pub const RULE: CodeRule = CodeRule {
                 Flags functions and methods whose return annotation makes a collection type
                 nullable, such as `-> Sequence[str] | None` in Python or `-> Option<Vec<String>>` in
                 Rust. A union that also admits a non-collection type is not flagged, and
-                fixed-length tuples and strings do not count as collections. Methods that cannot
-                freely change their signature, such as `@override` methods, `Protocol` and `ABC`
-                members, most dunder methods and Rust trait items and trait implementations, are
-                skipped."},
+                fixed-length tuples and strings do not count as collections. Methods whose
+                signature is imposed from outside, such as `@override` and `@overload` methods,
+                most dunder methods and Rust trait implementations, are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 A collection type (`Sequence`, `Mapping`, `Set`, `list`, `dict`, `Vec<T>`, `&[T]`,
                 `BTreeMap<K, V>`, `HashSet<T>`) already has an empty value (`()`, `[]`, `{}`,
@@ -275,30 +274,6 @@ crate::test_utils::rule_test!(
                     def find_callback() -> Callable[[Sequence[str]], None] | None:
                         return None
                 "#,
-                protocol_class_exempt => r#"
-                    from collections.abc import Sequence
-                    from typing import Protocol
-
-                    class TagStore(Protocol):
-                        def get_tags(self, user_id: str) -> Sequence[str] | None: ...
-                "#,
-                abc_class_exempt => r#"
-                    import abc
-                    from collections.abc import Sequence
-
-                    class BaseStore(abc.ABC):
-                        def get_tags(self, user_id: str) -> Sequence[str] | None:
-                            return None
-                "#,
-                abstractmethod_exempt => r#"
-                    import abc
-                    from collections.abc import Sequence
-
-                    class Store:
-                        @abc.abstractmethod
-                        def get_tags(self, user_id: str) -> Sequence[str] | None:
-                            raise NotImplementedError
-                "#,
                 override_exempt => r#"
                     from collections.abc import Sequence
                     from typing import override
@@ -423,6 +398,30 @@ crate::test_utils::rule_test!(
                     def fetch_items() -> Coroutine[object, object, dict[str, int] | None]:
                         raise NotImplementedError
                 "# => "Coroutine[object, object, dict[str, int] | None]",
+                protocol_method_nullable_return => r#"
+                    from collections.abc import Sequence
+                    from typing import Protocol
+
+                    class TagStore(Protocol):
+                        def get_tags(self, user_id: str) -> Sequence[str] | None: ...
+                "# => "Sequence[str] | None",
+                abc_method_nullable_return => r#"
+                    import abc
+                    from collections.abc import Sequence
+
+                    class BaseStore(abc.ABC):
+                        def get_tags(self, user_id: str) -> Sequence[str] | None:
+                            return None
+                "# => "Sequence[str] | None",
+                abstractmethod_nullable_return => r#"
+                    import abc
+                    from collections.abc import Sequence
+
+                    class Store:
+                        @abc.abstractmethod
+                        def get_tags(self, user_id: str) -> Sequence[str] | None:
+                            raise NotImplementedError
+                "# => "Sequence[str] | None",
             ],
         },
         Rust => {
@@ -486,16 +485,6 @@ crate::test_utils::rule_test!(
                 nullable_struct_field_not_flagged => r#"
                     struct Config {
                         tags: Option<Vec<String>>,
-                    }
-                "#,
-                trait_declaration_exempt => r#"
-                    trait TagStore {
-                        fn required_tags(&self, user_id: &str) -> Option<Vec<String>>;
-
-                        fn default_tags(&self, user_id: &str) -> Option<Vec<String>> {
-                            let _ = user_id;
-                            None
-                        }
                     }
                 "#,
                 trait_impl_exempt => r#"
@@ -590,6 +579,19 @@ crate::test_utils::rule_test!(
 
                     impl Store {
                         fn load_tags(&self) -> Option<Vec<String>> {
+                            None
+                        }
+                    }
+                "# => "Option<Vec<String>>",
+                trait_required_method_option_vec => r#"
+                    trait TagStore {
+                        fn required_tags(&self, user_id: &str) -> Option<Vec<String>>;
+                    }
+                "# => "Option<Vec<String>>",
+                trait_default_method_option_vec => r#"
+                    trait TagStore {
+                        fn default_tags(&self, user_id: &str) -> Option<Vec<String>> {
+                            let _ = user_id;
                             None
                         }
                     }

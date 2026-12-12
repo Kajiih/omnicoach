@@ -7,11 +7,11 @@ use super::tree::{AstNode, ParsedFile};
 
 /// The type contract of a function or method parameter whose signature its author chose.
 ///
-/// Signatures imposed from outside are not collected: Python `@override`, `@overload`,
-/// `@abstractmethod`, fixtures, `@register`, property setters, data-model dunders other than
-/// `__init__`, `__new__` and `__call__`, and `Protocol` / `ABC` members; Rust trait items, trait
-/// implementations and inline tests. Python receiver (`self`, `cls`) and variadic (`*args`,
-/// `**kwargs`) parameters and Rust `self` receivers are not collected.
+/// Signatures imposed from outside are not collected: Python `@override`, `@overload`, fixtures,
+/// `@register`, property setters, and data-model dunders other than `__init__`, `__new__` and
+/// `__call__`; Rust trait implementations and inline tests. Interface declarations (`Protocol`,
+/// `ABC`, `@abstractmethod`, Rust `trait` items) are collected. Python receiver (`self`, `cls`)
+/// and variadic (`*args`, `**kwargs`) parameters and Rust `self` receivers are not collected.
 #[derive(Clone)]
 pub struct ParameterAnnotation<'a> {
     /// Parameter identifier or pattern text.
@@ -27,8 +27,7 @@ pub struct ParameterAnnotation<'a> {
 
 /// The type contract of a class attribute (Python) or named `struct` / `enum` field (Rust).
 ///
-/// Members of Python `Protocol` and `ABC` interface classes and Rust inline tests are not
-/// collected.
+/// Rust inline tests are not collected.
 #[derive(Clone)]
 pub struct AttributeAnnotation<'a> {
     /// Attribute or field identifier name.
@@ -115,8 +114,8 @@ pub fn collect_parameter_annotations(file: &ParsedFile) -> Vec<ParameterAnnotati
     dispatch_lang!(file.lang(), collect_parameter_annotations(file))
 }
 
-/// Collects the attribute / field type contracts of every non-interface class, `struct`, and
-/// `enum` in `file`, in source order.
+/// Collects the attribute / field type contracts of every class, `struct`, and `enum` in `file`,
+/// in source order.
 #[must_use]
 pub fn collect_attribute_annotations(file: &ParsedFile) -> Vec<AttributeAnnotation<'_>> {
     dispatch_lang!(file.lang(), collect_attribute_annotations(file))

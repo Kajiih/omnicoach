@@ -4,7 +4,7 @@ use super::annotations::{
     GenericPathType, extract_path_type_generics, option_payload, positional_tuple_type_arity,
     unwrap_rust_pointer_wrappers,
 };
-use super::tree::cast_at_span;
+use super::tree::{cast_at_span, is_trait_impl_assoc_item};
 use crate::code_lint::ast::imports::QualifiedName;
 use crate::code_lint::ast::returns::{FunctionReturn, ReturnShape};
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
@@ -27,8 +27,8 @@ const RUST_COLLECTION_TYPES: &[&str] = &[
     "BinaryHeap",
 ];
 
-/// See [`crate::code_lint::ast::collect_function_returns`]: trait items, trait implementations and
-/// inline tests are skipped.
+/// See [`crate::code_lint::ast::collect_function_returns`]: trait implementations and inline tests
+/// are skipped, while `trait` declarations are collected.
 pub fn collect_function_returns(file: &ParsedFile) -> Vec<FunctionReturn<'_>> {
     let Some(parsed) = file.rs_parsed() else {
         return Vec::new();
@@ -41,8 +41,7 @@ pub fn collect_function_returns(file: &ParsedFile) -> Vec<FunctionReturn<'_>> {
         .filter_map(ast::Fn::cast)
     {
         let node = AstNode::from_span(file, span_from_rowan_range(function.syntax().text_range()));
-        let is_trait_or_trait_impl = is_trait_or_trait_impl_function(&function);
-        if is_trait_or_trait_impl || node.is_in_rust_inline_test() {
+        if is_trait_impl_assoc_item(function.syntax()) || node.is_in_rust_inline_test() {
             continue;
         }
         let Some(name_node) = function.name() else {
@@ -120,21 +119,6 @@ fn is_rust_collection_constructor(path: &str, terminal: &str) -> bool {
         })
 }
 
-/// Returns true if `function` is declared inside a `trait` block or an `impl Trait for Type` block.
-pub(super) fn is_trait_or_trait_impl_function(function: &ast::Fn) -> bool {
-    let Some(assoc_items) = function.syntax().parent() else {
-        return false;
-    };
-    if !ast::AssocItemList::can_cast(assoc_items.kind()) {
-        return false;
-    }
-    let Some(enclosing_item) = assoc_items.parent() else {
-        return false;
-    };
-    ast::Trait::can_cast(enclosing_item.kind())
-        || ast::Impl::cast(enclosing_item).is_some_and(|impl_item| impl_item.trait_().is_some())
-}
-
 /// What the function returns, read from its return type; see [`ReturnShape`].
 fn return_shape(return_type: Option<ast::Type>, file: &ParsedFile) -> ReturnShape {
     let Some(type_node) = return_type else {
@@ -196,10 +180,10 @@ mod tests {
         let source = indoc::indoc! {r"
             fn free_fn() -> Option<u32> { None }
             trait T {
-                fn trait_fn(&self) {}
+                fn trait_fn(&self) -> bool;
             }
-            impl T for S {
-                fn trait_fn(&self) {}
+            impl Other for S {
+                fn impl_fn(&self) -> u32 { 0 }
             }
             impl S {
                 fn inherent_method(&self) -> Vec<u8> { Vec::new() }
@@ -222,6 +206,7 @@ mod tests {
             actual,
             &[
                 ("free_fn", Some("Option<u32>".to_owned())),
+                ("trait_fn", Some("bool".to_owned())),
                 ("inherent_method", Some("Vec<u8>".to_owned())),
             ]
         );

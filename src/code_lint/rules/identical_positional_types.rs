@@ -227,14 +227,6 @@ crate::test_utils::rule_test!(
                         def sync(self, primary: str, secondary: str, retries: int) -> None:
                             pass
                 "#,
-                decorator_abstractmethod_exempt => r#"
-                    from abc import abstractmethod
-
-                    class AccountService:
-                        @abstractmethod
-                        def reconcile(self, source: str, target: str, limit: int) -> None:
-                            pass
-                "#,
                 decorator_singledispatch_register_exempt => r#"
                     from functools import singledispatch
 
@@ -279,6 +271,14 @@ crate::test_utils::rule_test!(
                         def __call__(self, source_id: str, target_id: str, amount: int) -> None:
                             pass
                 "# => "__call__",
+                abstractmethod_duplicate_positional_types => r#"
+                    from abc import abstractmethod
+
+                    class AccountService:
+                        @abstractmethod
+                        def reconcile(self, source: str, target: str, limit: int) -> None:
+                            pass
+                "# => "reconcile",
             ],
         },
     }

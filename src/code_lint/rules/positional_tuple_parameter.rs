@@ -51,9 +51,8 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
                 A homogeneous `tuple[int, ...]` and a tuple inside a collection or callable
                 (`list[tuple[int, str]]`, `Vec<(u32, u32)>`, `Callable[[tuple[int, int]], None]`)
                 are not flagged. Signatures imposed from outside are skipped: Python `@override`,
-                `@overload`, `@abstractmethod`, fixtures, `@register`, property setters, data-model
-                dunders other than `__init__`, `__new__` and `__call__`, and `Protocol` / `ABC`
-                members, and Rust trait items and trait implementations."},
+                `@overload`, fixtures, `@register`, property setters, data-model dunders other than
+                `__init__`, `__new__` and `__call__`, and Rust trait implementations."},
             why_is_this_bad: indoc::indoc! {r"
                 A tuple parameter states what each element is, not what it means:
                 `point: tuple[float, float]` and `bounds: (u32, u32)` leave callers to remember
@@ -229,13 +228,6 @@ crate::test_utils::rule_test!(
                     def convert(pair: object) -> str:
                         return str(pair)
                 ",
-                abstractmethod_exempt => r"
-                    from abc import abstractmethod
-
-                    class Handler:
-                        @abstractmethod
-                        def handle(self, pair: tuple[str, int]) -> None: ...
-                ",
                 property_setter_exempt => r"
                     class Box:
                         @property
@@ -252,19 +244,6 @@ crate::test_utils::rule_test!(
                     @pytest.fixture
                     def sample_grid(bounds: tuple[int, int]) -> int:
                         return bounds[0]
-                ",
-                protocol_method_exempt => r"
-                    from typing import Protocol
-
-                    class Renderer(Protocol):
-                        def draw(self, size: tuple[int, int]) -> None: ...
-                ",
-                abc_method_exempt => r"
-                    from abc import ABC
-
-                    class BaseRenderer(ABC):
-                        def draw(self, size: tuple[int, int]) -> None:
-                            pass
                 ",
                 data_model_dunder_exempt => r"
                     class Vector:
@@ -334,6 +313,26 @@ crate::test_utils::rule_test!(
                     def locate(coords: t.Tuple[int, int]) -> int:
                         return coords[0]
                 " => "t.Tuple[int, int]",
+                protocol_method_tuple_parameter => r"
+                    from typing import Protocol
+
+                    class Renderer(Protocol):
+                        def draw(self, size: tuple[int, int]) -> None: ...
+                " => "tuple[int, int]",
+                abc_method_tuple_parameter => r"
+                    from abc import ABC
+
+                    class BaseRenderer(ABC):
+                        def draw(self, size: tuple[int, int]) -> None:
+                            pass
+                " => "tuple[int, int]",
+                abstractmethod_tuple_parameter => r"
+                    from abc import abstractmethod
+
+                    class Handler:
+                        @abstractmethod
+                        def handle(self, pair: tuple[str, int]) -> None: ...
+                " => "tuple[str, int]",
             ],
         },
         Rust => {
@@ -364,11 +363,6 @@ crate::test_utils::rule_test!(
                 tuple_inside_slice_exempt => r"
                     fn count_pairs(pairs: &[(u32, u32)]) -> usize {
                         pairs.len()
-                    }
-                ",
-                trait_declaration_parameter_exempt => r"
-                    trait Canvas {
-                        fn resize(&mut self, size: (u32, u32));
                     }
                 ",
                 trait_impl_parameter_exempt => r"
@@ -419,6 +413,11 @@ crate::test_utils::rule_test!(
                 inherent_method_tuple_parameter => r"
                     impl Window {
                         fn resize(&mut self, size: (u32, u32)) {}
+                    }
+                " => "(u32, u32)",
+                trait_declaration_tuple_parameter => r"
+                    trait Canvas {
+                        fn resize(&mut self, size: (u32, u32));
                     }
                 " => "(u32, u32)",
             ],

@@ -7,7 +7,7 @@ use crate::code_lint::ast::python::{
     extract_function_signatures,
 };
 use crate::code_lint::contract::{CodeRule, RuleTarget};
-use crate::code_lint::policy::{is_exempt_from_signature_rules, read_only_collection_replacements};
+use crate::code_lint::policy::read_only_collection_replacements;
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, Consensus, Declaration, EnforcementMode, Example, ImpactedQuality,
@@ -45,8 +45,8 @@ pub const RULE: CodeRule = CodeRule {
                 Flags functions and methods whose return annotation is an abstract mutable
                 collection type (`MutableSequence`, `MutableMapping` or `MutableSet`) when no caller
                 in the same file mutates the result in place, as in `make_buffer().append(x)`.
-                Methods that cannot freely change their signature, such as `@override` methods,
-                `Protocol` and `ABC` members and most dunder methods, are skipped."},
+                Methods whose signature is imposed from outside, such as `@override` and
+                `@overload` methods and most dunder methods, are skipped."},
             why_is_this_bad: indoc::indoc! {r"
                 Returning `MutableSequence`, `MutableMapping`, or `MutableSet` invites callers to
                 mutate the returned collection in place and forces the implementation to allocate or
@@ -103,9 +103,7 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
     let mut diagnostics = Vec::new();
 
     for signature in extract_function_signatures(file) {
-        if is_exempt_from_signature_rules(&signature)
-            || locally_mutated.contains(signature.name.as_str())
-        {
+        if signature.has_imposed_signature() || locally_mutated.contains(signature.name.as_str()) {
             continue;
         }
         let Some(ref return_type_node) = signature.return_type_node else {
@@ -184,22 +182,6 @@ crate::test_utils::rule_test!(
                             items.extend([1, 2])
                             mapping = self.create_map()
                             mapping["count"] = 2
-                "#,
-                protocol_class_exempt => r#"
-                    from collections.abc import MutableSequence
-                    from typing import Protocol
-
-                    class Sink(Protocol):
-                        def buffer(self) -> MutableSequence[str]: ...
-                "#,
-                abstractmethod_exempt => r#"
-                    import abc
-                    from collections.abc import MutableSequence
-
-                    class Base:
-                        @abc.abstractmethod
-                        def items(self) -> MutableSequence[str]:
-                            pass
                 "#,
                 override_exempt => r#"
                     from collections.abc import MutableSequence
@@ -284,6 +266,30 @@ crate::test_utils::rule_test!(
                     def maybe_tags() -> Optional[MutableSet[str]]:
                         return None
                 "# => "Optional[MutableSet[str]]",
+                protocol_method_mutable_return => r#"
+                    from collections.abc import MutableSequence
+                    from typing import Protocol
+
+                    class Sink(Protocol):
+                        def buffer(self) -> MutableSequence[str]: ...
+                "# => "MutableSequence[str]",
+                abc_method_mutable_return => r#"
+                    import abc
+                    from collections.abc import MutableSequence
+
+                    class BaseSink(abc.ABC):
+                        def buffer(self) -> MutableSequence[str]:
+                            return []
+                "# => "MutableSequence[str]",
+                abstractmethod_mutable_return => r#"
+                    import abc
+                    from collections.abc import MutableSequence
+
+                    class Base:
+                        @abc.abstractmethod
+                        def items(self) -> MutableSequence[str]:
+                            pass
+                "# => "MutableSequence[str]",
             ],
         },
     }

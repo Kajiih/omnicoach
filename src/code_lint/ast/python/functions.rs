@@ -97,10 +97,9 @@ pub struct PythonFunctionSignature<'a> {
 impl<'a> PythonFunctionSignature<'a> {
     /// Returns true if the function's signature is imposed from outside: a data-model dunder
     /// method other than `__init__`, `__new__`, and `__call__`, or a function decorated with
-    /// `@override`, `@overload`, `@abstractmethod`, `@fixture` (`@pytest.fixture`),
-    /// `@<function>.register` (`functools.singledispatch` implementations, which dispatch on
-    /// their annotations), or `@<property>.setter` (whose value type mirrors the getter's return
-    /// type).
+    /// `@override`, `@overload`, `@fixture` (`@pytest.fixture`), `@<function>.register`
+    /// (`functools.singledispatch` implementations, which dispatch on their annotations), or
+    /// `@<property>.setter` (whose value type mirrors the getter's return type).
     #[must_use]
     pub(in crate::code_lint) fn has_imposed_signature(&self) -> bool {
         is_data_model_dunder(&self.name)
@@ -108,6 +107,15 @@ impl<'a> PythonFunctionSignature<'a> {
                 decorator.matches_any(IMPOSED_SIGNATURE_DECORATOR_PATHS)
                     || decorator.is_attribute_named(&["register", SETTER_ATTRIBUTE])
             })
+    }
+
+    /// Returns true if the function is decorated with `@abstractmethod` (`abc.abstractmethod`),
+    /// resolved through the file's imports.
+    #[must_use]
+    pub(in crate::code_lint) fn is_abstract_method(&self) -> bool {
+        self.decorators
+            .iter()
+            .any(|decorator| decorator.matches_any(ABSTRACTMETHOD_DECORATOR_PATHS))
     }
 
     /// Returns true if the function is decorated with `@override` (`typing.override` or
@@ -209,6 +217,7 @@ const PROPERTY_DECORATOR_PATHS: &[&str] = &[
 ];
 const OVERRIDE_DECORATOR_PATHS: &[&str] =
     &["override", "typing.override", "typing_extensions.override"];
+const ABSTRACTMETHOD_DECORATOR_PATHS: &[&str] = &["abstractmethod", "abc.abstractmethod"];
 const IMPOSED_SIGNATURE_DECORATOR_PATHS: &[&str] = &[
     "override",
     "typing.override",
@@ -216,8 +225,6 @@ const IMPOSED_SIGNATURE_DECORATOR_PATHS: &[&str] = &[
     "overload",
     "typing.overload",
     "typing_extensions.overload",
-    "abstractmethod",
-    "abc.abstractmethod",
     "fixture",
     "pytest.fixture",
     "pytest_asyncio.fixture",
@@ -612,5 +619,107 @@ mod tests {
         };
         assert_eq!(is_overload_def(func_def, &file), expected_overload);
         assert_eq!(is_property_accessor_def(func_def, &file), expected_accessor);
+    }
+
+    #[rstest::rstest]
+    #[case::unimported_bare_abstractmethod(
+        indoc::indoc! {"
+            class Base:
+                @abstractmethod
+                def run(self) -> None: ...
+        "},
+        false,
+        true
+    )]
+    #[case::imported_abstractmethod(
+        indoc::indoc! {"
+            from abc import abstractmethod
+
+            class Base:
+                @abstractmethod
+                def run(self) -> None: ...
+        "},
+        false,
+        true
+    )]
+    #[case::qualified_abc_abstractmethod(
+        indoc::indoc! {"
+            import abc
+
+            class Base:
+                @abc.abstractmethod
+                def run(self) -> None: ...
+        "},
+        false,
+        true
+    )]
+    #[case::aliased_abstractmethod(
+        indoc::indoc! {"
+            from abc import abstractmethod as abstract
+
+            class Base:
+                @abstract
+                def run(self) -> None: ...
+        "},
+        false,
+        true
+    )]
+    #[case::override_stacked_with_abstractmethod(
+        indoc::indoc! {"
+            from abc import abstractmethod
+            from typing import override
+
+            class Sub(Base):
+                @override
+                @abstractmethod
+                def run(self) -> None: ...
+        "},
+        true,
+        true
+    )]
+    #[case::wrong_module_abstractmethod(
+        indoc::indoc! {"
+            from custom import abstractmethod
+
+            class Base:
+                @abstractmethod
+                def run(self) -> None:
+                    pass
+        "},
+        false,
+        false
+    )]
+    #[case::shadowed_local_abstractmethod(
+        indoc::indoc! {"
+            def abstractmethod(fn):
+                return fn
+
+            class Base:
+                @abstractmethod
+                def run(self) -> None:
+                    pass
+        "},
+        false,
+        false
+    )]
+    #[case::plain_method(
+        indoc::indoc! {"
+            class Base:
+                def run(self) -> None:
+                    pass
+        "},
+        false,
+        false
+    )]
+    fn abstractmethod_is_distinct_from_imposed_signature(
+        #[case] source: &str,
+        #[case] expected_imposed: bool,
+        #[case] expected_abstract: bool,
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let signatures = extract_function_signatures(&file);
+        let method = signatures.last().expect("method signature");
+        assert_eq!(method.has_imposed_signature(), expected_imposed);
+        assert_eq!(method.is_abstract_method(), expected_abstract);
     }
 }

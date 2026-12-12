@@ -253,6 +253,8 @@ pub trait AnyCodeRule: Send + Sync {
     fn target(&self) -> RuleTarget;
     /// Whether evaluating this rule requires a [`ProjectContext`].
     fn requires_project_context(&self) -> bool;
+    // `None` means the rule could not run without a `ProjectContext`, distinct from `Some(vec![])`
+    // (evaluated cleanly with zero findings).
     /// Evaluates the rule on `file`, returning `None` when the rule requires a [`ProjectContext`]
     /// and `project` is `None` so callers cannot treat an unevaluated cross-file rule as clean.
     fn check_file_in_project(
