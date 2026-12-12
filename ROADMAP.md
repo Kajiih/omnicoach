@@ -6,6 +6,10 @@ Items here represent design areas and technical directions to evaluate rather th
 
 ## Adhoc
 
+- Try to detect non atomic commits
+  - "and" in the description 1-line summary
+  - line limit?
+  - to research
 - Investigate enforcing test rules depending on what code they can use
   - "sanity check" unit tests that are allowed (or have to?) use complex internal/private code/path to test it and ensure it works as expected
   - "public interface" unit tests, that use only the public interface
