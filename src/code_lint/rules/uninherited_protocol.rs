@@ -6,7 +6,9 @@
 //! Rust traits are nominal: a type satisfies a trait bound only through an `impl` block.
 
 use crate::code_lint::ast::ParsedFile;
-use crate::code_lint::ast::python::{PythonBaseClass, PythonClassInfo, extract_classes};
+use crate::code_lint::ast::python::{
+    PythonBaseClass, PythonClassInfo, PythonFunctionSignature, extract_classes,
+};
 use crate::code_lint::contract::{ProjectCodeRule, RuleTarget};
 use crate::code_lint::policy::is_fake_class_name;
 use crate::code_lint::project::{
@@ -62,8 +64,10 @@ pub const RULE: ProjectCodeRule<CountOption> = ProjectCodeRule {
 
                 Private and dunder methods and `@property` getters are not counted as methods,
                 on the `Protocol` or on the class. Not checked: `Protocol` and `ABC` classes,
-                `Enum` and `NamedTuple` classes (whose metaclass conflicts with `Protocol`), and
-                `Fake*` classes without a base class (see `fake-without-protocol`)."},
+                `Enum` and `NamedTuple` classes (whose metaclass conflicts with `Protocol`),
+                `Fake*` classes without a base class (see `fake-without-protocol`), and classes
+                with an explicit non-structural base class where every method matching the
+                `Protocol` carries `@override`."},
             why_is_this_bad: indoc::indoc! {r"
                 A `Protocol` lets external types you do not control satisfy an interface
                 structurally. A project class written to implement a known `Protocol` gives up the
@@ -330,6 +334,25 @@ fn uninherited_protocol_names<'p>(
     python_project: &PythonModuleContext<'_>,
 ) -> Vec<&'p str> {
     let ancestors = python_project.resolve_class_ancestors(classes, index);
+    let has_explicit_base = classes[index]
+        .bases
+        .iter()
+        .any(|base| !base.is_structural_marker());
+    let mut overridden_cache: Option<HashSet<String>> = None;
+    let mut is_exempt_override = |protocol_methods: &HashSet<String>| -> bool {
+        if !has_explicit_base {
+            return false;
+        }
+        let overridden = overridden_cache.get_or_insert_with(|| {
+            classes[index]
+                .methods()
+                .into_iter()
+                .filter(PythonFunctionSignature::has_override_decorator)
+                .map(|method| method.name)
+                .collect()
+        });
+        protocol_methods.is_subset(overridden)
+    };
 
     let mut matched_local: Vec<&LocalProtocol> = local_protocols
         .iter()
@@ -337,6 +360,7 @@ fn uninherited_protocol_names<'p>(
         .filter(|protocol| is_bound_protocol(classes, local_protocols, protocol, index))
         .filter(|protocol| protocol.methods.is_subset(defined))
         .filter(|protocol| !ancestors.in_file.contains(&protocol.index))
+        .filter(|protocol| !is_exempt_override(&protocol.methods))
         .collect();
 
     let is_shadowed_locally = |name: &str| {
@@ -358,6 +382,7 @@ fn uninherited_protocol_names<'p>(
         })
         .filter(|candidate| candidate.summary.counted_methods.is_subset(defined))
         .filter(|candidate| !ancestors.cross_module.contains(&candidate.summary.class_id))
+        .filter(|candidate| !is_exempt_override(&candidate.summary.counted_methods))
         .filter(|candidate| seen_cross_module_ids.insert(candidate.summary.class_id.clone()))
         .collect();
 
@@ -721,6 +746,63 @@ crate::test_utils::rule_test!(
                                 return key
 
                             def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                exempts_external_base_when_all_protocol_methods_override => r#"
+                    from typing import Protocol, override
+
+                    class Store(Protocol):
+                        def read(self, key: str) -> bytes: ...
+                        def write(self, key: str, data: bytes) -> None: ...
+
+                    class CustomStep(ExternalBase):
+                        @override
+                        def read(self, key: str) -> bytes:
+                            return b""
+
+                        @override
+                        def write(self, key: str, data: bytes) -> None:
+                            pass
+                "#,
+                exempts_external_base_with_overloaded_override => r#"
+                    from typing import Protocol, overload, override
+
+                    class Store(Protocol):
+                        def read(self, key: str) -> bytes: ...
+                        def write(self, key: str, data: bytes) -> None: ...
+
+                    class CustomStep(ExternalBase):
+                        @overload
+                        def read(self, key: str) -> bytes: ...
+                        @overload
+                        def read(self, key: int) -> bytes: ...
+                        @override
+                        def read(self, key: str | int) -> bytes:
+                            return b""
+
+                        @override
+                        def write(self, key: str, data: bytes) -> None:
+                            pass
+                "#,
+                exempts_external_base_when_all_cross_module_protocol_methods_override => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def read(self, key: str) -> bytes: ...
+                            def write(self, key: str, data: bytes) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from typing import override
+
+                        class CustomStep(ExternalBase):
+                            @override
+                            def read(self, key: str) -> bytes:
+                                return b""
+
+                            @override
+                            def write(self, key: str, data: bytes) -> None:
                                 pass
                     "#,
                 },
@@ -1468,6 +1550,88 @@ crate::test_utils::rule_test!(
                                 pass
                     "#,
                 } => ("pkg/service.py", "FileBuffer"),
+                flags_external_base_when_only_subset_of_methods_override => r#"
+                    from typing import Protocol, override
+
+                    class Store(Protocol):
+                        def read(self, key: str) -> bytes: ...
+                        def write(self, key: str, data: bytes) -> None: ...
+
+                    class PartialStep(ExternalBase):
+                        @override
+                        def read(self, key: str) -> bytes:
+                            return b""
+
+                        def write(self, key: str, data: bytes) -> None:
+                            pass
+                "# => "PartialStep",
+                flags_generic_only_base_even_when_all_methods_override => r#"
+                    from typing import Generic, Protocol, TypeVar, override
+
+                    T = TypeVar("T")
+
+                    class Store(Protocol):
+                        def read(self, key: str) -> bytes: ...
+                        def write(self, key: str, data: bytes) -> None: ...
+
+                    class GenericStore(Generic[T]):
+                        @override
+                        def read(self, key: str) -> bytes:
+                            return b""
+
+                        @override
+                        def write(self, key: str, data: bytes) -> None:
+                            pass
+                "# => "GenericStore",
+                flags_no_base_class_even_when_all_methods_override => r#"
+                    from typing import Protocol, override
+
+                    class Store(Protocol):
+                        def read(self, key: str) -> bytes: ...
+                        def write(self, key: str, data: bytes) -> None: ...
+
+                    class StandaloneStore:
+                        @override
+                        def read(self, key: str) -> bytes:
+                            return b""
+
+                        @override
+                        def write(self, key: str, data: bytes) -> None:
+                            pass
+                "# => "StandaloneStore",
+                local_protocol_exempted_by_override_does_not_shadow_imported_protocol => {
+                    "other_pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def read(self, key: str) -> bytes: ...
+                            def write(self, key: str, data: bytes) -> None: ...
+                            def flush(self) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from typing import Protocol, override
+                        from other_pkg.interfaces import Store
+
+                        def build() -> object:
+                            class HybridStore(ExternalBase):
+                                @override
+                                def read(self, key: str) -> bytes:
+                                    return b""
+
+                                @override
+                                def write(self, key: str, data: bytes) -> None:
+                                    pass
+
+                                def flush(self) -> None:
+                                    pass
+
+                            class Store(Protocol):
+                                def read(self, key: str) -> bytes: ...
+                                def write(self, key: str, data: bytes) -> None: ...
+
+                            return HybridStore
+                    "#,
+                } => ("pkg/service.py", "HybridStore"),
                 flags_other_package_importing_type_checking_shadowed_reexport => {
                     "pkg/__init__.py" => "",
                     "pkg/internal.py" => r#"
