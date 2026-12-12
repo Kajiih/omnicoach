@@ -10,6 +10,8 @@ pub(super) const INIT_PY: &str = "__init__.py";
 /// Filename of a Python type-stub package initializer (`__init__.pyi`).
 pub(super) const INIT_PYI: &str = "__init__.pyi";
 
+const PYTHON_EXTENSION: &str = "py";
+const PYTHON_STUB_EXTENSION: &str = "pyi";
 const PYTHON_SUFFIX: &str = ".py";
 const PYTHON_STUB_SUFFIX: &str = ".pyi";
 const PYTHON_MODULE_SEP: &str = ".";
@@ -30,6 +32,27 @@ pub(super) fn is_python_package_init(path: &Path) -> bool {
         path.file_name().and_then(|name| name.to_str()),
         Some(INIT_PY | INIT_PYI)
     )
+}
+
+/// Returns true if `path` has a `.py` or `.pyi` extension.
+#[must_use]
+pub(super) fn has_python_extension(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some(PYTHON_EXTENSION | PYTHON_STUB_EXTENSION)
+    )
+}
+
+/// Returns the leading package segment of a canonical dotted Python module path (`None` for empty,
+/// leading-dot, `<root>`, or `__init__` paths).
+#[must_use]
+pub(super) fn top_level_python_package(module_path: &str) -> Option<&str> {
+    module_path
+        .split(PYTHON_MODULE_SEP)
+        .next()
+        .filter(|segment| {
+            !segment.is_empty() && *segment != ROOT_MODULE_TAG && *segment != INIT_STEM
+        })
 }
 
 /// Resolves a Python module specifier (`level == 0` absolute or `level >= 1` relative) from
@@ -121,4 +144,36 @@ pub(super) fn is_in_python_module_subtree(module_path: &str, prefix: &str) -> bo
         || module_path
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with(PYTHON_MODULE_SEP))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::nested("pkg.sub.mod", Some("pkg"))]
+    #[case::single("pkg", Some("pkg"))]
+    #[case::empty("", None)]
+    #[case::leading_dot(".pkg", None)]
+    #[case::root_tag("<root>", None)]
+    #[case::init_stem("__init__", None)]
+    fn top_level_python_package_extracts_valid_leading_segment(
+        #[case] module_path: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(top_level_python_package(module_path), expected);
+    }
+
+    #[rstest]
+    #[case::py_file("pkg/mod.py", true)]
+    #[case::pyi_file("pkg/mod.pyi", true)]
+    #[case::rs_file("src/lib.rs", false)]
+    #[case::no_extension("Makefile", false)]
+    fn has_python_extension_recognizes_source_and_stub_files(
+        #[case] path: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(has_python_extension(Path::new(path)), expected);
+    }
 }

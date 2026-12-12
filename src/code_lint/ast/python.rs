@@ -61,6 +61,9 @@ pub use self::file_summary::{
     ExportedAll, PythonBaseSummary, PythonClassSummary, PythonFileSummary, PythonImportBinding,
     PythonStarImport, PythonTopLevelItem, summarize_python_file,
 };
+pub(in crate::code_lint) use self::file_summary::{
+    PythonLocalImports, collect_enclosing_scope_imports,
+};
 pub(in crate::code_lint) use self::format_strings::{
     PythonFormatPlaceholder, PythonFormatString, PythonFormatStyle, collect_format_strings,
     extract_valid_field_root, named_format_field_roots,

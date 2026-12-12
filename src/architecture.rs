@@ -158,7 +158,7 @@ define_architecture! {
             architecture => [layout, paths],
             index => [architecture, layout, paths],
             facts => [architecture, index, layout, paths],
-            query => [index],
+            query => [architecture, index, layout, paths],
         }),
         rust => [foundation] (modules: {
             paths => [],

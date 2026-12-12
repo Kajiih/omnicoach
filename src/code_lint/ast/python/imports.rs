@@ -49,7 +49,34 @@ pub fn collect_import_map(file: &ParsedFile) -> ImportMap {
     map
 }
 
-pub(super) fn is_negated_type_checking_guard(expr: &Expr) -> bool {
+/// Classifies every branch of a Python `if`/`elif`/`else` statement by whether it only executes
+/// under `TYPE_CHECKING` (including any `elif`/`else` branch after `if not TYPE_CHECKING:` or
+/// `elif not TYPE_CHECKING:`, which is unreachable at runtime).
+pub(super) fn classify_if_type_checking_branches(
+    if_statement: &ruff_python_ast::StmtIf,
+) -> Vec<(bool, &[Stmt])> {
+    let mut branches = Vec::with_capacity(1 + if_statement.elif_else_clauses.len());
+    branches.push((
+        is_type_checking_guard(&if_statement.test),
+        if_statement.body.as_slice(),
+    ));
+    let mut after_negated_type_checking = is_negated_type_checking_guard(&if_statement.test);
+    for clause in &if_statement.elif_else_clauses {
+        let clause_is_type_checking =
+            after_negated_type_checking || clause.test.as_ref().is_some_and(is_type_checking_guard);
+        branches.push((clause_is_type_checking, clause.body.as_slice()));
+        if clause
+            .test
+            .as_ref()
+            .is_some_and(is_negated_type_checking_guard)
+        {
+            after_negated_type_checking = true;
+        }
+    }
+    branches
+}
+
+fn is_negated_type_checking_guard(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::UnaryOp(unary)
@@ -57,7 +84,7 @@ pub(super) fn is_negated_type_checking_guard(expr: &Expr) -> bool {
     )
 }
 
-pub(super) fn is_type_checking_guard(expr: &Expr) -> bool {
+fn is_type_checking_guard(expr: &Expr) -> bool {
     match expr {
         Expr::Name(name) => name.id.as_str() == TYPE_CHECKING_GUARD,
         Expr::Attribute(attribute) => attribute.attr.as_str() == TYPE_CHECKING_GUARD,
@@ -117,18 +144,10 @@ impl StatementVisitor<'_> for PythonImportVisitor {
                 });
             }
             Stmt::If(if_statement) => {
-                self.visit_guarded_body(
-                    is_type_checking_guard(&if_statement.test),
-                    &if_statement.body,
-                );
-                let else_is_type_checking = is_negated_type_checking_guard(&if_statement.test)
-                    && if_statement.elif_else_clauses.len() == 1;
-                for clause in &if_statement.elif_else_clauses {
-                    let clause_is_type_checking = clause
-                        .test
-                        .as_ref()
-                        .map_or(else_is_type_checking, is_type_checking_guard);
-                    self.visit_guarded_body(clause_is_type_checking, &clause.body);
+                for (branch_is_type_checking, branch_body) in
+                    classify_if_type_checking_branches(if_statement)
+                {
+                    self.visit_guarded_body(branch_is_type_checking, branch_body);
                 }
             }
             _ => walk_stmt(self, stmt),
@@ -271,6 +290,35 @@ mod tests {
                     1,
                     false
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_python_import_references_marks_branches_after_negated_type_checking() {
+        let source = indoc::indoc! {"
+            from typing import TYPE_CHECKING
+
+            if not TYPE_CHECKING:
+                from .rt import A
+            elif FLAG:
+                from .tc_elif import B
+            else:
+                from .tc_else import C
+        "};
+        let file = ParsedFile::new(source, Language::Python);
+        let flags: Vec<(Option<String>, bool)> = collect_python_import_references(&file)
+            .into_iter()
+            .filter(|reference| reference.level > 0)
+            .map(|reference| (reference.module, reference.in_type_checking))
+            .collect();
+
+        assert_eq!(
+            flags,
+            vec![
+                (Some("rt".to_owned()), false),
+                (Some("tc_elif".to_owned()), true),
+                (Some("tc_else".to_owned()), true),
             ]
         );
     }

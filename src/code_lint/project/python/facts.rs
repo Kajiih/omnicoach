@@ -6,7 +6,8 @@ use super::architecture::{
 use super::index::PythonIndex;
 use super::layout::PythonLayout;
 use super::paths::{
-    INIT_STEM, is_python_package_init, python_dotted_path, resolve_relative_python_module,
+    is_python_package_init, python_dotted_path, resolve_relative_python_module,
+    top_level_python_package,
 };
 use crate::code_lint::ast::python::collect_path_references;
 use crate::code_lint::ast::{
@@ -198,10 +199,7 @@ fn resolve_python_cross_module_refs(
 }
 
 fn python_component_name(module_path: &str, fallback_title: &str) -> String {
-    module_path
-        .split('.')
-        .next()
-        .filter(|segment| !segment.is_empty() && *segment != INIT_STEM)
+    top_level_python_package(module_path)
         .unwrap_or(fallback_title)
         .to_owned()
 }

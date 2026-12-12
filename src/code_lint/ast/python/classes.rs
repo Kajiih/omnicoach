@@ -160,6 +160,18 @@ impl<'a> PythonClassInfo<'a> {
         }
     }
 
+    /// Parsed source file containing this class definition.
+    #[must_use]
+    pub(in crate::code_lint) const fn parsed_file(&self) -> &'a ParsedFile {
+        self.name_node.file
+    }
+
+    /// Byte span of the full `class ...:` statement in its source file.
+    #[must_use]
+    pub(in crate::code_lint) fn definition_span(&self) -> SourceSpan {
+        span_from_ruff_range(self.definition.range())
+    }
+
     /// True if this class is defined in module scope rather than inside a `def` or `class` body.
     #[must_use]
     pub(in crate::code_lint) const fn is_module_level(&self) -> bool {

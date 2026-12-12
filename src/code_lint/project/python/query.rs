@@ -1,14 +1,21 @@
 //! File-bound Python cross-module query handle (`PythonModuleContext`), C3 MRO resolution,
-//! inherited `@override` docstrings, and imported `Protocol` discovery.
+//! inherited `@override` docstrings, and cross-module `Protocol` queries.
 
-use super::index::{PythonClassId, PythonIndex, ResolvedPythonTarget};
+use super::architecture::python_architecture_allows_import;
+use super::index::{PythonClassId, PythonIndex, ResolvedPythonTarget, resolve_runtime_class_index};
+use super::layout::PythonModuleLocation;
+use super::paths::{
+    is_python_package_init, resolve_relative_python_module, top_level_python_package,
+};
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::ast::python::{
-    OwnedDocstring, PythonClassInfo, PythonDocstring, extract_classes,
+    OwnedDocstring, PythonClassInfo, PythonDocstring, PythonFileSummary,
+    collect_enclosing_scope_imports, extract_classes,
 };
+use crate::code_lint::project::foundation::{ArchitectureSpec, ProjectConfig};
+use crate::diagnostic::SourceSpan;
 use std::collections::HashSet;
-use std::path::Path;
-#[cfg(test)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Deduplicated in-file and cross-module ancestor class identifiers resolved across the project MRO.
@@ -22,17 +29,36 @@ pub struct ResolvedClassAncestors {
     pub cross_module_public_methods: HashSet<String>,
 }
 
-/// Summary of a `Protocol` imported into a Python module.
+/// An explicit `from ... import <name>` binding resolving to a runtime `Protocol` in another module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportedProtocolSummary {
-    /// Local bound name in the importing module.
+pub(in crate::code_lint) struct ImportedProtocolBinding {
+    /// Bound local name in the importing module.
     pub local_name: String,
+    /// Directly imported module path before following re-exports.
+    pub import_module: String,
+    /// Canonical class identity of the resolved `Protocol`.
+    pub class_id: PythonClassId,
+}
+
+/// Transitive method and ancestor summary of a cross-module `Protocol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::code_lint) struct ProtocolSummary {
     /// Canonical class identity of the `Protocol`.
     pub class_id: PythonClassId,
+    /// Class identifier as declared in its defining module.
+    pub name: String,
     /// Public non-property methods required by the `Protocol` and its extended `Protocol`s.
     pub counted_methods: HashSet<String>,
     /// Strict C3 MRO ancestor class identities of this `Protocol` (excluding `class_id` itself).
     pub ancestor_ids: HashSet<PythonClassId>,
+}
+
+impl ProtocolSummary {
+    /// Canonical dotted path (`"<module>.<name>"`) used to identify an unimported `Protocol`.
+    #[must_use]
+    pub(in crate::code_lint) fn qualified_name(&self) -> String {
+        format!("{}.{}", self.class_id.module, self.name)
+    }
 }
 
 /// A documented `@override` method paired with the docstring it inherits in Python C3 MRO order.
@@ -51,26 +77,65 @@ pub struct DocumentedOverrideMethod<'a> {
 /// Read-only Python cross-module query handle bound to a target file's module path.
 pub struct PythonModuleContext<'a> {
     index: &'a PythonIndex<'a>,
-    current_module: Option<String>,
+    config: &'a ProjectConfig,
+    resolved_path: PathBuf,
+    location: Option<PythonModuleLocation>,
 }
 
 impl<'a> PythonModuleContext<'a> {
     /// Constructs a [`PythonModuleContext`] bound to `path` within `index`.
     #[must_use]
-    pub(in crate::code_lint::project) fn new(index: &'a PythonIndex<'a>, path: &Path) -> Self {
-        let current_module = index.layout().context_module_of_path(path);
+    pub(in crate::code_lint::project) fn new(
+        index: &'a PythonIndex<'a>,
+        config: &'a ProjectConfig,
+        path: &Path,
+    ) -> Self {
+        let resolved_path = index.layout().resolve_query_path(path);
+        let location = index.layout().context_module_of_path(&resolved_path);
         Self {
             index,
-            current_module,
+            config,
+            resolved_path,
+            location,
         }
     }
 
-    /// Returns the memoized [`crate::code_lint::ast::python::PythonFileSummary`] of the bound
-    /// module, or `None` when the file lies outside the project root.
+    /// Returns the memoized [`PythonFileSummary`] of the bound file, or `None` when the file lies
+    /// outside the project root.
     #[cfg(test)]
     #[must_use]
-    pub fn summary(&self) -> Option<Arc<crate::code_lint::ast::python::PythonFileSummary>> {
-        self.index.summary(self.current_module.as_deref()?)
+    pub fn summary(&self) -> Option<Arc<PythonFileSummary>> {
+        self.own_summary().map(|bound| bound.summary)
+    }
+
+    /// Canonical dotted module path when the bound file lives under a configured or inferred Python
+    /// source root (`None` for out-of-root fallback files and files outside the project root).
+    #[must_use]
+    pub(in crate::code_lint) fn source_root_module(&self) -> Option<&str> {
+        self.location
+            .as_ref()
+            .and_then(PythonModuleLocation::source_root_module)
+    }
+
+    /// Leading top-level package segment of [`Self::source_root_module`], if the bound file lives
+    /// under a Python source root.
+    #[must_use]
+    pub(in crate::code_lint) fn source_root_package(&self) -> Option<&str> {
+        self.source_root_module().and_then(top_level_python_package)
+    }
+
+    /// Returns true if the bound module may import from `target_module` (optionally re-exporting
+    /// from `reexported_module`) under `spec` (always `true` for files outside Python source roots).
+    #[must_use]
+    pub(in crate::code_lint) fn allows_import_dependency(
+        &self,
+        target_module: &str,
+        reexported_module: Option<&str>,
+        spec: &ArchitectureSpec,
+    ) -> bool {
+        self.source_root_module().is_none_or(|from_module| {
+            python_architecture_allows_import(from_module, target_module, reexported_module, spec)
+        })
     }
 
     /// Extracts every `@override` method in `file` that has both its own docstring and an
@@ -185,56 +250,115 @@ impl<'a> PythonModuleContext<'a> {
             })
     }
 
-    /// Returns all `Protocol`s imported into the bound module in deterministic local-name order.
+    /// Returns all explicit `from ... import <name>` bindings (runtime and `if TYPE_CHECKING:`)
+    /// in the bound file that resolve to runtime `Protocol` classes in other modules, in
+    /// deterministic local-name order.
     #[must_use]
-    pub fn imported_protocols(&self) -> Vec<ImportedProtocolSummary> {
-        let Some(module) = self.current_module.as_deref() else {
+    pub(in crate::code_lint) fn imported_protocol_bindings(&self) -> Vec<ImportedProtocolBinding> {
+        let Some(BoundFileSummary { module, summary }) = self.own_summary() else {
             return Vec::new();
         };
-        let Some(summary) = self.index.summary(module) else {
-            return Vec::new();
-        };
+        let is_package_init = self.is_package_init();
         let mut local_names: Vec<&String> = summary.imports.keys().collect();
         local_names.sort();
-        let mut imported = Vec::new();
+        let mut bindings = Vec::new();
         for local_name in local_names {
             let Some(binding) = summary.imports.get(local_name) else {
                 continue;
             };
-            if binding.imported_name.is_none() || binding.type_checking_only {
+            if binding.imported_name.is_none() {
                 continue;
             }
+            let Some(import_module) = resolve_relative_python_module(
+                module,
+                is_package_init,
+                binding.level,
+                binding.module.as_deref(),
+            ) else {
+                continue;
+            };
             if let ResolvedPythonTarget::Symbol {
                 module: target_module,
                 name: target_name,
-            } = self
-                .index
-                .resolve_import_binding(module, binding, 0, &mut HashSet::new())
+            } = self.index.resolve_import_binding(
+                module,
+                is_package_init,
+                binding,
+                0,
+                &mut HashSet::new(),
+            ) && !self.is_self_module(&target_module)
                 && let Some(target_summary) = self.index.summary(&target_module)
-                && let Some(class_index) = target_summary
-                    .classes
-                    .iter()
-                    .rposition(|class_summary| class_summary.name == target_name)
+                && let Some(class_index) =
+                    resolve_runtime_class_index(&target_summary.classes, &target_name)
+                && target_summary.classes[class_index].is_protocol
             {
-                let class_summary = &target_summary.classes[class_index];
-                if class_summary.is_protocol {
-                    let class_id = PythonClassId {
+                bindings.push(ImportedProtocolBinding {
+                    local_name: local_name.clone(),
+                    import_module,
+                    class_id: PythonClassId {
                         module: target_module,
                         class_index,
-                    };
-                    let mro = self.class_mro(&class_id);
-                    let counted_methods = self.protocol_counted_methods(&mro);
-                    let ancestor_ids = mro.into_iter().skip(1).collect();
-                    imported.push(ImportedProtocolSummary {
-                        local_name: local_name.clone(),
-                        class_id,
-                        counted_methods,
-                        ancestor_ids,
-                    });
-                }
+                    },
+                });
             }
         }
-        imported
+        bindings
+    }
+
+    /// Returns all runtime top-level `Protocol` class identities indexed across non-test modules
+    /// under project source roots, or `&[]` when the bound file lies outside the project root.
+    #[must_use]
+    pub(in crate::code_lint) fn workspace_protocol_ids(&self) -> &[PythonClassId] {
+        if self.location.is_none() {
+            return &[];
+        }
+        self.index.workspace_protocols(self.config)
+    }
+
+    /// Builds the transitive method and C3 MRO ancestor summary for `class_id`, returning `None`
+    /// if `class_id` does not resolve to a `Protocol` class.
+    #[must_use]
+    pub(in crate::code_lint) fn protocol_summary(
+        &self,
+        class_id: &PythonClassId,
+    ) -> Option<ProtocolSummary> {
+        let summary = self.index.summary(&class_id.module)?;
+        let class_summary = summary.classes.get(class_id.class_index)?;
+        if !class_summary.is_protocol {
+            return None;
+        }
+        let mro = self.class_mro(class_id);
+        let counted_methods = self.protocol_counted_methods(&mro);
+        let ancestor_ids = mro.into_iter().skip(1).collect();
+        Some(ProtocolSummary {
+            class_id: class_id.clone(),
+            name: class_summary.name.clone(),
+            counted_methods,
+            ancestor_ids,
+        })
+    }
+
+    /// Returns the declaration name span of `class_id` when it belongs to the bound canonical
+    /// source-root file itself (`None` for other modules or `.py` files shadowed by a `.pyi` stub,
+    /// where canonical spans belong to the `.pyi` file).
+    #[must_use]
+    pub(in crate::code_lint) fn local_class_name_span(
+        &self,
+        class_id: &PythonClassId,
+    ) -> Option<SourceSpan> {
+        let current_module = self.source_root_module()?;
+        if current_module != class_id.module
+            || !self
+                .index
+                .is_canonical_module_file(&self.resolved_path, current_module)
+        {
+            return None;
+        }
+        self.index
+            .summary(&class_id.module)?
+            .classes
+            .get(class_id.class_index)
+            .map(|class_summary| class_summary.name_span)
     }
 
     fn resolve_inherited_method_docstring(
@@ -421,15 +545,63 @@ impl<'a> PythonModuleContext<'a> {
         {
             return Some(ClassMroEntry::Local(local_index));
         }
-        if let Some(module) = self.current_module.as_deref()
-            && let Some(target_id) =
-                self.index
-                    .resolve_class(module, base_name, Some(module_level_classes_before))
-            && (base_name.contains('.') || target_id.module != module)
+        let BoundFileSummary { module, summary } = self.own_summary()?;
+        let is_package_init = self.is_package_init();
+        if !classes[index].is_module_level() {
+            let local_imports = collect_enclosing_scope_imports(
+                classes[index].parsed_file(),
+                classes[index].definition_span(),
+            );
+            let head = base_name.split('.').next().unwrap_or(base_name);
+            if local_imports.imports.contains_key(head) {
+                return self
+                    .index
+                    .resolve_class_via_local_imports(
+                        module,
+                        is_package_init,
+                        &local_imports,
+                        base_name,
+                    )
+                    .filter(|target_id| {
+                        base_name.contains('.') || !self.is_self_module(&target_id.module)
+                    })
+                    .map(ClassMroEntry::Imported);
+            }
+        }
+        if let Some(target_id) = self.index.resolve_class_in_summary(
+            module,
+            &summary,
+            is_package_init,
+            base_name,
+            Some(module_level_classes_before),
+        ) && (base_name.contains('.') || !self.is_self_module(&target_id.module))
         {
             return Some(ClassMroEntry::Imported(target_id));
         }
         None
+    }
+
+    fn is_self_module(&self, target_module: &str) -> bool {
+        match self.location.as_ref() {
+            Some(PythonModuleLocation::SourceRoot(module)) => module == target_module,
+            Some(PythonModuleLocation::Fallback(module)) => {
+                module == target_module && !self.index.has_source_root_module(module)
+            }
+            None => false,
+        }
+    }
+
+    fn own_summary(&self) -> Option<BoundFileSummary<'_>> {
+        let location = self.location.as_ref()?;
+        let summary = self.index.summary_for_path(&self.resolved_path, location)?;
+        Some(BoundFileSummary {
+            module: location.as_str(),
+            summary,
+        })
+    }
+
+    fn is_package_init(&self) -> bool {
+        is_python_package_init(&self.resolved_path)
     }
 
     fn class_mro(&self, class_id: &PythonClassId) -> Vec<PythonClassId> {
@@ -494,6 +666,11 @@ impl<'a> PythonModuleContext<'a> {
 struct InheritedDocstringMatch {
     ancestor_name: String,
     docstring: OwnedDocstring,
+}
+
+struct BoundFileSummary<'a> {
+    module: &'a str,
+    summary: Arc<PythonFileSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -567,7 +744,8 @@ mod tests {
             .iter()
             .rposition(|class| class.name == "Child")
             .expect("fixture defines `Child`");
-        let context = PythonModuleContext::new(&index, &root.join("pkg/child.py"));
+        let config = ProjectConfig::default();
+        let context = PythonModuleContext::new(&index, &config, &root.join("pkg/child.py"));
         context.resolve_class_ancestors(&classes, child)
     }
 
@@ -659,7 +837,8 @@ mod tests {
             &[],
         );
         let index = PythonIndex::new(layout, &source);
-        let context = PythonModuleContext::new(&index, &root.join("pkg/child.py"));
+        let config = ProjectConfig::default();
+        let context = PythonModuleContext::new(&index, &config, &root.join("pkg/child.py"));
         let parsed = ParsedFile::new(child_code, Language::Python);
         let classes = extract_classes(&parsed);
         let inherited = context
@@ -704,7 +883,8 @@ mod tests {
             &[],
         );
         let index = PythonIndex::new(layout, &source);
-        let context = PythonModuleContext::new(&index, &root.join("pkg/second.py"));
+        let config = ProjectConfig::default();
+        let context = PythonModuleContext::new(&index, &config, &root.join("pkg/second.py"));
         let parsed = ParsedFile::new(second_code, Language::Python);
         let classes = extract_classes(&parsed);
         let inherited = context
@@ -813,7 +993,8 @@ mod tests {
         let parsed = ParsedFile::new(&text, Language::Python);
         index.seed_from_parsed(&target_path, &parsed);
         let classes = extract_classes(&parsed);
-        let context = PythonModuleContext::new(&index, &target_path);
+        let config = ProjectConfig::default();
+        let context = PythonModuleContext::new(&index, &config, &target_path);
         let target_index = classes.len() - 1;
         assert_eq!(
             context.class_mro_has_base_in(
@@ -832,7 +1013,16 @@ mod tests {
             root,
             &[
                 ("pyproject.toml", "[project]\nname = \"demo\"\n"),
-                ("standalone.py", "class Local:\n    pass\n"),
+                ("pkg/__init__.py", ""),
+                (
+                    "pkg/interfaces.py",
+                    indoc::indoc! {r"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self) -> str: ...
+                    "},
+                ),
             ],
         );
         let layout = PythonLayout::discover(
@@ -843,10 +1033,18 @@ mod tests {
             &[],
         );
         let index = PythonIndex::new(layout, &source);
-        let context = PythonModuleContext::new(&index, Path::new("/outside/standalone.py"));
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let in_root = PythonModuleContext::new(&index, &config, &root.join("pkg/service.py"));
+        let outside =
+            PythonModuleContext::new(&index, &config, Path::new("/outside/standalone.py"));
 
-        assert!(context.summary().is_none());
-        assert_eq!(context.imported_protocols(), Vec::new());
+        assert_eq!(in_root.workspace_protocol_ids().len(), 1);
+        assert!(outside.summary().is_none());
+        assert_eq!(outside.imported_protocol_bindings(), Vec::new());
+        assert_eq!(outside.workspace_protocol_ids(), &[]);
     }
 
     #[test]
@@ -877,7 +1075,9 @@ mod tests {
             &[],
         );
         let index = PythonIndex::new(layout, &source);
-        let context = PythonModuleContext::new(&index, Path::new("/outside/standalone.py"));
+        let config = ProjectConfig::default();
+        let context =
+            PythonModuleContext::new(&index, &config, Path::new("/outside/standalone.py"));
         let parsed = ParsedFile::new(standalone_code, Language::Python);
         let classes = extract_classes(&parsed);
         let override_ancestors: Vec<_> = context
@@ -903,5 +1103,295 @@ mod tests {
             override_ancestors,
             vec![("run".to_owned(), "Base".to_owned())]
         );
+    }
+
+    #[test]
+    fn imported_protocol_bindings_skips_self_and_type_checking_only_targets_and_tracks_facade() {
+        let root = Path::new("/repo");
+        let test_code = indoc::indoc! {r"
+            from typing import TYPE_CHECKING, Protocol
+            from .test_store import LocalStore as SelfAlias
+            if TYPE_CHECKING:
+                from pkg.api import Store as FacadeStore
+                from pkg.internal import TypingOnlyStore
+
+            class LocalStore(Protocol):
+                def load(self) -> str: ...
+                def save(self) -> None: ...
+        "};
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+                ("src/pkg/__init__.py", ""),
+                ("src/pkg/api.py", "from .internal import Store\n"),
+                (
+                    "src/pkg/internal.py",
+                    indoc::indoc! {r"
+                        from typing import TYPE_CHECKING, Protocol
+
+                        class Store(Protocol):
+                            def load(self) -> str: ...
+                            def save(self) -> None: ...
+
+                        if TYPE_CHECKING:
+                            class TypingOnlyStore(Protocol):
+                                def load(self) -> str: ...
+                                def save(self) -> None: ...
+                    "},
+                ),
+                ("tests/test_store.py", test_code),
+            ],
+        );
+        let layout = PythonLayout::discover(
+            WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let index = PythonIndex::new(layout, &source);
+        let test_path = root.join("tests/test_store.py");
+        index.seed_from_parsed(&test_path, &ParsedFile::new(test_code, Language::Python));
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let context = PythonModuleContext::new(&index, &config, &test_path);
+
+        let bindings = context.imported_protocol_bindings();
+
+        assert_eq!(
+            bindings,
+            vec![ImportedProtocolBinding {
+                local_name: "FacadeStore".to_owned(),
+                import_module: "pkg.api".to_owned(),
+                class_id: PythonClassId {
+                    module: "pkg.internal".to_owned(),
+                    class_index: 0,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn fallback_file_colliding_with_source_root_reads_own_summary_not_source_root() {
+        let root = Path::new("/repo");
+        let script_code = indoc::indoc! {r"
+            class LocalRunner:
+                def load(self) -> str:
+                    return ''
+        "};
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+                (
+                    "src/interfaces.py",
+                    indoc::indoc! {r"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self) -> str: ...
+                    "},
+                ),
+                ("src/app.py", "from interfaces import Store\n"),
+                ("app.py", script_code),
+            ],
+        );
+        let layout = PythonLayout::discover(
+            WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let index = PythonIndex::new(layout, &source);
+        let script_path = root.join("app.py");
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let context = PythonModuleContext::new(&index, &config, &script_path);
+        let summary = context.summary().expect("fallback file reads own summary");
+
+        assert!(summary.defined_names.contains("LocalRunner"));
+        assert_eq!(context.imported_protocol_bindings(), Vec::new());
+    }
+
+    #[test]
+    fn fallback_package_init_resolves_relative_imports_within_package() {
+        let root = Path::new("/repo");
+        let init_code = "from .doubles import FakeProto\n";
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+                ("src/pkg/__init__.py", ""),
+                ("tests/__init__.py", init_code),
+                (
+                    "tests/doubles.py",
+                    indoc::indoc! {r"
+                        from typing import Protocol
+
+                        class FakeProto(Protocol):
+                            def load(self) -> str: ...
+                    "},
+                ),
+            ],
+        );
+        let layout = PythonLayout::discover(
+            WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let index = PythonIndex::new(layout, &source);
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let context = PythonModuleContext::new(&index, &config, &root.join("tests/__init__.py"));
+
+        assert_eq!(
+            context.imported_protocol_bindings(),
+            vec![ImportedProtocolBinding {
+                local_name: "FakeProto".to_owned(),
+                import_module: "tests.doubles".to_owned(),
+                class_id: PythonClassId {
+                    module: "tests.doubles".to_owned(),
+                    class_index: 0,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn implementation_file_shadowed_by_stub_resolves_own_bases_without_polluting_stub() {
+        let root = Path::new("/repo");
+        let service_code = indoc::indoc! {r"
+            from pkg.interfaces import Store
+
+            class MemoryStore(Store):
+                def load(self) -> str:
+                    return ''
+        "};
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+                ("pkg/__init__.py", ""),
+                (
+                    "pkg/interfaces.py",
+                    indoc::indoc! {r"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self) -> str: ...
+                    "},
+                ),
+                (
+                    "pkg/service.pyi",
+                    indoc::indoc! {r"
+                        class MemoryStore:
+                            def load(self) -> str: ...
+                    "},
+                ),
+                ("pkg/service.py", service_code),
+            ],
+        );
+        let layout = PythonLayout::discover(
+            WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let index = PythonIndex::new(layout, &source);
+        let service_path = root.join("pkg/service.py");
+        let parsed = ParsedFile::new(service_code, Language::Python);
+        index.seed_from_parsed(&service_path, &parsed);
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let context = PythonModuleContext::new(&index, &config, &service_path);
+        let classes = extract_classes(&parsed);
+        let ancestors = context.resolve_class_ancestors(&classes, 0);
+
+        assert_eq!(
+            ancestors.cross_module,
+            HashSet::from([PythonClassId {
+                module: "pkg.interfaces".to_owned(),
+                class_index: 0,
+            }])
+        );
+        assert!(
+            !index
+                .summary("pkg.service")
+                .expect("canonical stub summary")
+                .imports
+                .contains_key("Store")
+        );
+        assert_eq!(
+            context.local_class_name_span(&PythonClassId {
+                module: "pkg.service".to_owned(),
+                class_index: 0,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn protocol_summary_formats_qualified_name_and_returns_none_for_non_protocol() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+                (
+                    "pkg/models.py",
+                    indoc::indoc! {r"
+                        from typing import Protocol
+
+                        class Concrete:
+                            def load(self) -> str:
+                                return ''
+
+                        class Store(Protocol):
+                            def load(self) -> str: ...
+                    "},
+                ),
+            ],
+        );
+        let layout = PythonLayout::discover(
+            WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let index = PythonIndex::new(layout, &source);
+        let config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            ..ProjectConfig::default()
+        };
+        let context = PythonModuleContext::new(&index, &config, &root.join("pkg/service.py"));
+        let non_protocol = PythonClassId {
+            module: "pkg.models".to_owned(),
+            class_index: 0,
+        };
+        let protocol = PythonClassId {
+            module: "pkg.models".to_owned(),
+            class_index: 1,
+        };
+
+        let summary = context
+            .protocol_summary(&protocol)
+            .expect("Store should build a ProtocolSummary");
+
+        assert!(context.protocol_summary(&non_protocol).is_none());
+        assert_eq!(summary.qualified_name(), "pkg.models.Store");
     }
 }

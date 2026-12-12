@@ -111,7 +111,7 @@ pub(in crate::code_lint) fn discover_project_sources_in<'s>(
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     files.dedup_by(|left, right| left.relative_path == right.relative_path);
 
-    index.merge_inferred_source_roots(&files, source);
+    index.merge_inferred_source_roots(&files);
     let scope = determine_graph_scope(paths, source, &index);
 
     Ok(DiscoveredProjectSources {

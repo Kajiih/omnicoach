@@ -14,6 +14,7 @@ pub(in crate::code_lint::project) use self::index::PythonIndex;
 pub(in crate::code_lint::project) use self::layout::{
     PYPROJECT_TOML as MANIFEST_FILE_NAME, PythonLayout, climb_package_init_chain,
 };
-pub(in crate::code_lint) use self::query::ImportedProtocolSummary;
 pub use self::query::PythonModuleContext;
-pub(in crate::code_lint) use self::query::{DocumentedOverrideMethod, ResolvedClassAncestors};
+pub(in crate::code_lint) use self::query::{
+    DocumentedOverrideMethod, ImportedProtocolBinding, ProtocolSummary, ResolvedClassAncestors,
+};

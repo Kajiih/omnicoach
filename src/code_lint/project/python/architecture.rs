@@ -2,7 +2,8 @@
 
 use super::layout::PythonLayout;
 use super::paths::{
-    INIT_STEM, is_in_python_module_subtree, is_python_package_init, resolve_relative_python_package,
+    INIT_STEM, is_in_python_module_subtree, is_python_package_init,
+    resolve_relative_python_package, top_level_python_package,
 };
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::ast::python::{
@@ -129,6 +130,39 @@ pub(super) fn evaluate_python_file_architecture(
     findings
 }
 
+/// Returns true if `from_module` may import from `target_module` (optionally re-exporting from
+/// `reexported_module`) under `spec`, matching [`evaluate_python_file_architecture`]'s
+/// cross-component reachability and same-component sibling/submodule rules.
+#[must_use]
+pub(super) fn python_architecture_allows_import(
+    from_module: &str,
+    target_module: &str,
+    reexported_module: Option<&str>,
+    spec: &ArchitectureSpec,
+) -> bool {
+    if spec.from_macro_declarations {
+        return true;
+    }
+    let Some(from_match) = resolve_python_component(from_module, spec) else {
+        return true;
+    };
+    let Some(target_match) = resolve_python_component(target_module, spec) else {
+        return !spec.require_component_coverage;
+    };
+    if from_match.component_name == target_match.component_name {
+        return same_component_sibling_violation(
+            from_module,
+            &from_match,
+            target_module,
+            target_match.matched_root,
+            reexported_module,
+            spec,
+        )
+        .is_none();
+    }
+    spec.allows_dependency(from_match.component_name, target_match.component_name)
+}
+
 /// Resolves the most-specific owning Python component of a dotted `module_path`, if mapped by `spec`.
 #[must_use]
 pub(super) fn resolve_python_component<'a>(
@@ -229,29 +263,19 @@ fn check_python_first_party_edge(
     };
 
     if from_match.component_name == target_match.component_name {
-        let reexported_target = resolved
+        let reexported_module = resolved
             .imported_member
             .as_deref()
             .filter(|member| *member != "*")
-            .and_then(|member| resolve_reexport(&resolved.module_path, member))
-            .and_then(|reexported_module| {
-                let matched = resolve_python_component(&reexported_module, spec)?;
-                (matched.component_name == from_match.component_name)
-                    .then_some((reexported_module, matched.matched_root))
-            });
-        let (sibling_target_module, sibling_target_root) = reexported_target.as_ref().map_or(
-            (resolved.module_path.as_str(), target_match.matched_root),
-            |(module, root)| (module.as_str(), *root),
-        );
-        if let Some(comp_spec) = spec.component_spec(from_match.component_name)
-            && let Some(sibling_target) = python_sibling_violation(
-                module_path,
-                from_match.matched_root,
-                sibling_target_module,
-                sibling_target_root,
-                comp_spec,
-            )
-        {
+            .and_then(|member| resolve_reexport(&resolved.module_path, member));
+        if let Some(sibling_target) = same_component_sibling_violation(
+            module_path,
+            from_match,
+            &resolved.module_path,
+            target_match.matched_root,
+            reexported_module.as_deref(),
+            spec,
+        ) {
             findings
                 .sibling_module_dependencies
                 .push(SiblingModuleDependencyFinding {
@@ -277,6 +301,33 @@ fn check_python_first_party_edge(
         },
         findings,
     );
+}
+
+fn same_component_sibling_violation(
+    from_module: &str,
+    from_match: &MatchedPythonComponent<'_>,
+    target_module: &str,
+    target_root: &str,
+    reexported_module: Option<&str>,
+    spec: &ArchitectureSpec,
+) -> Option<String> {
+    let reexported_same_component = reexported_module.and_then(|reexported| {
+        let matched = resolve_python_component(reexported, spec)?;
+        (matched.component_name == from_match.component_name)
+            .then_some((reexported, matched.matched_root))
+    });
+    let (sibling_target_module, sibling_target_root) =
+        reexported_same_component.unwrap_or((target_module, target_root));
+    spec.component_spec(from_match.component_name)
+        .and_then(|comp_spec| {
+            python_sibling_violation(
+                from_module,
+                from_match.matched_root,
+                sibling_target_module,
+                sibling_target_root,
+                comp_spec,
+            )
+        })
 }
 
 fn python_sibling_violation(
@@ -416,8 +467,7 @@ fn direct_child_in_python_root(module_path: &str, root: &str) -> Option<String> 
     }
     let base = python_root_base(root);
     if base == "*" || base == ROOT_MODULE_TAG {
-        let child = module_path.split(PYTHON_MODULE_SEPARATOR).next()?;
-        return (!child.is_empty()).then(|| child.to_owned());
+        return top_level_python_package(module_path).map(str::to_owned);
     }
     let rest = module_path
         .strip_prefix(base)?
@@ -692,5 +742,138 @@ mod tests {
             findings.private_component_imports[0].module,
             "pkg.plugins.loader"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::cross_component_facade_reexport(
+        "pkg.app.handlers",
+        "pkg.api",
+        Some("pkg.internal.store"),
+        true
+    )]
+    #[case::forbidden_reexporting_intermediary(
+        "pkg.internal.foo",
+        "pkg.api",
+        Some("pkg.internal.store"),
+        false
+    )]
+    #[case::direct_nontransitive_forbidden("pkg.app.handlers", "pkg.internal.store", None, false)]
+    #[case::same_component_sibling_laundering(
+        "pkg.app.core",
+        "pkg.app",
+        Some("pkg.app.handlers"),
+        false
+    )]
+    #[case::same_component_allowed_submodule("pkg.app.handlers", "pkg.app.core", None, true)]
+    #[case::nested_submodule_allowed(
+        "pkg.app.handlers.http",
+        "pkg.app.handlers.shared",
+        None,
+        true
+    )]
+    #[case::nested_submodule_forbidden(
+        "pkg.app.handlers.shared",
+        "pkg.app.handlers.http",
+        None,
+        false
+    )]
+    #[case::isolated_siblings_forbidden("pkg.isolated.a", "pkg.isolated.b", None, false)]
+    #[case::unmapped_target_when_coverage_required("pkg.app.handlers", "pkg.unmapped", None, false)]
+    #[case::unmapped_caller_unconstrained("pkg.unmapped", "pkg.internal.store", None, true)]
+    fn python_architecture_allows_import_enforces_component_and_sibling_rules(
+        #[case] from_module: &str,
+        #[case] target_module: &str,
+        #[case] reexported_module: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let config: ArchitectureConfig = toml::from_str(indoc::indoc! {r#"
+            transitive-dependencies = false
+            require-component-coverage = true
+
+            [[components]]
+            name = "Internal"
+            roots = ["pkg.internal"]
+
+            [[components]]
+            name = "PublicApi"
+            roots = ["pkg.api"]
+            depends-on = ["Internal"]
+
+            [[components]]
+            name = "App"
+            roots = ["pkg.app"]
+            depends-on = ["PublicApi"]
+            submodules = [
+                { name = "core" },
+                { name = "handlers", depends-on = ["core"], submodules = [
+                    { name = "shared" },
+                    { name = "http", depends-on = ["shared"] },
+                ] },
+            ]
+
+            [[components]]
+            name = "Isolated"
+            roots = ["pkg.isolated"]
+            isolate-children = true
+        "#})
+        .unwrap();
+        let spec = build_architecture_spec(&config, false).unwrap();
+
+        assert_eq!(
+            python_architecture_allows_import(from_module, target_module, reexported_module, &spec),
+            expected
+        );
+    }
+
+    #[test]
+    fn python_architecture_allows_import_ignores_macro_specs_and_honors_relaxed_coverage() {
+        let config: ArchitectureConfig = toml::from_str(indoc::indoc! {r#"
+            require-component-coverage = false
+
+            [[components]]
+            name = "Internal"
+            roots = ["pkg.internal"]
+
+            [[components]]
+            name = "App"
+            roots = ["pkg.app"]
+        "#})
+        .unwrap();
+        let macro_spec = build_architecture_spec(&config, true).unwrap();
+        let relaxed_spec = build_architecture_spec(&config, false).unwrap();
+
+        assert!(python_architecture_allows_import(
+            "pkg.app.handlers",
+            "pkg.internal.store",
+            None,
+            &macro_spec,
+        ));
+        assert!(python_architecture_allows_import(
+            "pkg.app.handlers",
+            "pkg.unmapped",
+            None,
+            &relaxed_spec,
+        ));
+    }
+
+    #[test]
+    fn first_party_import_preserves_root_module_tag() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(root, &[("__init__.py", "X = 1\n")]);
+        let layout = PythonLayout::discover(
+            crate::code_lint::project::foundation::WorkspaceAnchor::new(root.to_path_buf(), None),
+            root,
+            None,
+            &source,
+            &[],
+        );
+        let spec = build_architecture_spec(&ArchitectureConfig::default(), false).unwrap();
+
+        assert!(is_first_party_python_import(
+            ROOT_MODULE_TAG,
+            &layout,
+            &source,
+            &spec,
+        ));
     }
 }

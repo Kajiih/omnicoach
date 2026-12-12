@@ -2,7 +2,7 @@
 
 use super::index::ProjectIndex;
 use crate::code_lint::ast::ParsedFile;
-use crate::code_lint::project::foundation::FileArchitectureFindings;
+use crate::code_lint::project::foundation::{ArchitectureSpec, FileArchitectureFindings};
 use crate::code_lint::project::python::PythonModuleContext;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,7 +26,24 @@ impl<'a> ProjectContext<'a> {
     /// Returns a read-only Python query context bound to `path`'s Python module.
     #[must_use]
     pub(crate) fn python(&self, path: &Path) -> PythonModuleContext<'a> {
-        PythonModuleContext::new(&self.index.python, path)
+        PythonModuleContext::new(&self.index.python, self.index.project_config(), path)
+    }
+
+    /// Returns true if `path` (normalized against this project's layout anchor) matches the
+    /// project's configured test patterns.
+    #[must_use]
+    pub(in crate::code_lint) fn is_test_path(&self, path: &Path) -> bool {
+        let resolved = self.index.layout().resolve_query_path(path);
+        self.index.project_config().is_test_path(&resolved)
+    }
+
+    /// Returns the `.omnicoach.toml` `[architecture]` specification for this project, if
+    /// configured, without probing macro declarations or recording architecture errors.
+    #[must_use]
+    pub(in crate::code_lint) fn configured_architecture_spec(
+        &self,
+    ) -> Option<&'a ArchitectureSpec> {
+        self.index.configured_architecture_spec()
     }
 
     /// Evaluates (or returns cached) architectural conformance findings for `file` at `path`.
@@ -93,7 +110,9 @@ mod tests {
     #[test]
     fn python_query_handle_exposes_nameable_override_and_ancestor_types() {
         use crate::code_lint::ast::python::extract_classes;
-        use crate::code_lint::project::{DocumentedOverrideMethod, ResolvedClassAncestors};
+        use crate::code_lint::project::{
+            DocumentedOverrideMethod, ImportedProtocolBinding, ResolvedClassAncestors,
+        };
 
         let root = Path::new("/repo");
         let base_code = indoc::indoc! {r#"
@@ -128,9 +147,95 @@ mod tests {
         let ancestors: ResolvedClassAncestors = python.resolve_class_ancestors(&classes, 0);
         let overrides: Vec<DocumentedOverrideMethod<'_>> =
             python.documented_override_methods(&parsed);
+        let bindings: Vec<ImportedProtocolBinding> = python.imported_protocol_bindings();
 
         assert_eq!(ancestors.cross_module.len(), 1);
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].ancestor_name, "Base");
+        assert_eq!(bindings, Vec::new());
+    }
+
+    #[test]
+    fn configured_architecture_spec_does_not_trigger_conflicting_rust_macro_error() {
+        let root = Path::new("/repo");
+        let toml_content = indoc::indoc! {r#"
+            [[architecture.components]]
+            name = "Core"
+            roots = ["pkg.core"]
+        "#};
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                (".omnicoach.toml", toml_content),
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+                ("src/lib.rs", "mod architecture;\nmod core;\n"),
+                (
+                    "src/architecture.rs",
+                    indoc::indoc! {r"
+                        define_architecture! {
+                            Core => [],
+                        }
+                    "},
+                ),
+                ("src/core.rs", "architecture_component!(Core);\n"),
+                ("pkg/__init__.py", ""),
+                ("pkg/core.py", "X = 1\n"),
+            ],
+        );
+        let project_config =
+            ProjectConfig::from_toml_str(toml_content).expect("valid project TOML");
+        let layout = ProjectLayout::discover(root, &source, &[]);
+        let index = ProjectIndex::new(layout, &source).with_project_config(project_config);
+        let context = ProjectContext::new(&index);
+
+        let spec = context
+            .configured_architecture_spec()
+            .expect("TOML architecture should resolve independently");
+
+        assert_eq!(spec.components.len(), 1);
+        assert!(index.architecture_error().is_none());
+    }
+
+    #[test]
+    fn is_test_path_anchors_default_patterns_and_resolves_relative_subproject_paths() {
+        let root = Path::new("/workspace/tests/fixture_repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                (".omnicoach.toml", ""),
+                ("src/pkg/app.py", ""),
+                ("tests/test_app.py", ""),
+            ],
+        );
+        let layout = ProjectLayout::discover(root, &source, &[]);
+        let default_index = ProjectIndex::new(layout, &source);
+        let default_context = ProjectContext::new(&default_index);
+
+        assert!(!default_context.is_test_path(Path::new("src/pkg/app.py")));
+        assert!(default_context.is_test_path(Path::new("tests/test_app.py")));
+    }
+
+    #[test]
+    fn is_test_path_resolves_relative_paths_against_subproject_cwd() {
+        let repo_root = Path::new("/repo");
+        let subproject = repo_root.join("packages/app");
+        let toml_content = "[context]\ntest-patterns = [\"packages/app/spec/**\"]\n";
+        let source = MemoryFileSource::from_relative_files(
+            &subproject,
+            &[
+                ("../../.omnicoach.toml", toml_content),
+                ("src/app.py", ""),
+                ("spec/test_app.py", ""),
+            ],
+        );
+        let mut project_config =
+            ProjectConfig::from_toml_str(toml_content).expect("valid project TOML");
+        project_config.root_dir = Some(repo_root.to_path_buf());
+        let layout = ProjectLayout::discover(Path::new("."), &source, &[]);
+        let index = ProjectIndex::new(layout, &source).with_project_config(project_config);
+        let context = ProjectContext::new(&index);
+
+        assert!(!context.is_test_path(Path::new("src/app.py")));
+        assert!(context.is_test_path(Path::new("spec/test_app.py")));
     }
 }

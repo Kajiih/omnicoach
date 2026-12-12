@@ -870,25 +870,35 @@ mod tests {
     fn evaluate_pre_tool_use_handles_cross_file_spillover_and_suppresses_legacy_cross_file_debt() {
         let temp_dir = tempfile::tempdir().unwrap();
         let pkg_dir = temp_dir.path().join("pkg");
+        let other_pkg_dir = temp_dir.path().join("other_pkg");
         std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&other_pkg_dir).unwrap();
         std::fs::write(
             temp_dir.path().join("pyproject.toml"),
             "[project]\nname = \"demo\"\n",
         )
         .unwrap();
         std::fs::write(pkg_dir.join("__init__.py"), "").unwrap();
+        std::fs::write(other_pkg_dir.join("__init__.py"), "").unwrap();
         std::fs::write(
             pkg_dir.join("interfaces.py"),
+            indoc::indoc! {r"
+                from typing import Protocol
+
+                class Codec(Protocol):
+                    def encode(self, item: str) -> bytes: ...
+                    def decode(self, payload: bytes) -> str: ...
+            "},
+        )
+        .unwrap();
+        std::fs::write(
+            other_pkg_dir.join("interfaces.py"),
             indoc::indoc! {r"
                 from typing import Protocol
 
                 class Store(Protocol):
                     def load(self, key: str) -> str: ...
                     def save(self, key: str, value: str) -> None: ...
-
-                class Codec(Protocol):
-                    def encode(self, item: str) -> bytes: ...
-                    def decode(self, payload: bytes) -> str: ...
             "},
         )
         .unwrap();
@@ -915,7 +925,7 @@ mod tests {
 
         let edited_service = initial_service.replacen(
             "from .interfaces import Codec",
-            "from .interfaces import Codec, Store",
+            "from .interfaces import Codec\nfrom other_pkg.interfaces import Store",
             1,
         );
         let event = PreToolUseEvent {

@@ -28,8 +28,10 @@ pub(crate) use self::python::PythonModuleContext;
         reason = "re-exported so PythonModuleContext return types remain nameable across crate callers"
     )
 )]
-pub(super) use self::python::{DocumentedOverrideMethod, ResolvedClassAncestors};
-pub(super) use self::python::{ImportedProtocolSummary, PythonClassId};
+pub(super) use self::python::{
+    DocumentedOverrideMethod, ImportedProtocolBinding, ResolvedClassAncestors,
+};
+pub(super) use self::python::{ProtocolSummary, PythonClassId};
 
 pub use self::context::{ProjectContext, ProjectIndex, ProjectLayout};
 pub use self::foundation::{

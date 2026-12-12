@@ -177,7 +177,6 @@ const ALLOWED_FACADE_DELEGATION_BINDINGS: &[&str] = &[
     "rust",
     "PythonClassId",
     "PythonModuleContext",
-    "ImportedProtocolSummary",
     "DocumentedOverrideMethod",
     "ResolvedClassAncestors",
 ];

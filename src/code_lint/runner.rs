@@ -1502,6 +1502,218 @@ mod tests {
         assert_eq!(report.diagnostics.len(), 1);
     }
 
+    fn write_temp_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for &(relative_path, content) in files {
+            let full_path = temp.path().join(relative_path);
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(&full_path, content).expect("write fixture file");
+        }
+        temp
+    }
+
+    #[test]
+    fn test_run_code_lint_formats_unimported_aliased_and_type_checking_protocol_names() {
+        let temp = write_temp_project(&[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/interfaces.py",
+                indoc::indoc! {r"
+                    from typing import Protocol
+
+                    class Store(Protocol):
+                        def load(self, key: str) -> str: ...
+                        def save(self, key: str, value: str) -> None: ...
+
+                    class Codec(Protocol):
+                        def encode(self, item: str) -> bytes: ...
+                        def decode(self, payload: bytes) -> str: ...
+
+                    class Clock(Protocol):
+                        def now(self) -> int: ...
+                        def tick(self) -> None: ...
+                "},
+            ),
+            (
+                "pkg/service.py",
+                indoc::indoc! {r"
+                    from typing import TYPE_CHECKING
+                    from pkg.interfaces import Codec as BinaryCodec
+
+                    if TYPE_CHECKING:
+                        from pkg.interfaces import Clock
+
+                    class MemoryStore:
+                        def load(self, key: str) -> str:
+                            return key
+                        def save(self, key: str, value: str) -> None:
+                            pass
+
+                    class JsonCodec:
+                        def encode(self, item: str) -> bytes:
+                            return item.encode()
+                        def decode(self, payload: bytes) -> str:
+                            return payload.decode()
+
+                    class StepClock:
+                        def now(self) -> int:
+                            return 0
+                        def tick(self) -> None:
+                            pass
+                "},
+            ),
+        ]);
+
+        let config = config_enabling(&["uninherited-protocol"]);
+        let report = run_code_lint(
+            &LintOptions {
+                paths: vec![temp.path().join("pkg/service.py")],
+                ..LintOptions::default()
+            },
+            &config,
+        )
+        .expect("run_code_lint");
+        let summaries: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.summary.as_str())
+            .collect();
+
+        assert_eq!(
+            summaries,
+            vec![
+                "Class `MemoryStore` implements every method of `Protocol` `pkg.interfaces.Store` without inheriting from it.",
+                "Class `JsonCodec` implements every method of `Protocol` `BinaryCodec` without inheriting from it.",
+                "Class `StepClock` implements every method of `Protocol` `Clock` without inheriting from it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_run_code_lint_resolves_src_layout_test_helper_bases_single_file_and_whole_repo() {
+        let temp = write_temp_project(&[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("src/pkg/__init__.py", ""),
+            (
+                "src/pkg/interfaces.py",
+                indoc::indoc! {r"
+                    from typing import Protocol
+
+                    class Store(Protocol):
+                        def load(self, key: str) -> str: ...
+                        def save(self, key: str, value: str) -> None: ...
+                "},
+            ),
+            ("tests/__init__.py", ""),
+            (
+                "tests/helpers.py",
+                indoc::indoc! {r"
+                    from pkg.interfaces import Store
+
+                    class BaseStubStore(Store):
+                        def load(self, key: str) -> str:
+                            return key
+                        def save(self, key: str, value: str) -> None:
+                            pass
+                "},
+            ),
+            (
+                "tests/test_store.py",
+                indoc::indoc! {r"
+                    from tests.helpers import BaseStubStore
+
+                    class MemoryStubStore(BaseStubStore):
+                        def load(self, key: str) -> str:
+                            return key
+                        def save(self, key: str, value: str) -> None:
+                            pass
+                "},
+            ),
+        ]);
+
+        let config = config_enabling(&["uninherited-protocol"]);
+        let single_file = run_code_lint(
+            &LintOptions {
+                paths: vec![temp.path().join("tests/test_store.py")],
+                ..LintOptions::default()
+            },
+            &config,
+        )
+        .expect("single-file run_code_lint");
+        let whole_repo = run_code_lint(
+            &LintOptions {
+                paths: vec![temp.path().to_path_buf()],
+                ..LintOptions::default()
+            },
+            &config,
+        )
+        .expect("whole-repo run_code_lint");
+
+        assert_eq!(single_file.diagnostics, Vec::new());
+        assert_eq!(whole_repo.diagnostics, Vec::new());
+    }
+
+    #[test]
+    fn test_run_code_lint_prunes_local_protocol_extended_by_workspace_subprotocol() {
+        let temp = write_temp_project(&[
+            ("pyproject.toml", "[project]\nname = \"demo\"\n"),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/base.py",
+                indoc::indoc! {r"
+                    from typing import Protocol
+
+                    class Reader(Protocol):
+                        def read(self, key: str) -> str: ...
+                        def exists(self, key: str) -> bool: ...
+
+                    class FileBuffer:
+                        def read(self, key: str) -> str:
+                            return key
+                        def exists(self, key: str) -> bool:
+                            return True
+                        def write(self, key: str, value: str) -> None:
+                            pass
+                "},
+            ),
+            (
+                "pkg/extended.py",
+                indoc::indoc! {r"
+                    from typing import Protocol
+                    from .base import Reader
+
+                    class ReadWriter(Reader, Protocol):
+                        def write(self, key: str, value: str) -> None: ...
+                "},
+            ),
+        ]);
+
+        let config = config_enabling(&["uninherited-protocol"]);
+        let report = run_code_lint(
+            &LintOptions {
+                paths: vec![temp.path().join("pkg/base.py")],
+                ..LintOptions::default()
+            },
+            &config,
+        )
+        .expect("run_code_lint");
+        let summaries: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.summary.as_str())
+            .collect();
+
+        assert_eq!(
+            summaries,
+            vec![
+                "Class `FileBuffer` implements every method of `Protocol` `pkg.extended.ReadWriter` without inheriting from it."
+            ]
+        );
+    }
+
     #[test]
     fn test_run_code_lint_applies_root_architecture_config_to_sub_package() {
         let temp = tempfile::tempdir().expect("tempdir");

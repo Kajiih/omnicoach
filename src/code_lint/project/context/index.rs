@@ -25,6 +25,7 @@ pub struct ProjectIndex<'s> {
     pub(super) python: PythonIndex<'s>,
     /// Per-language Rust module header index.
     pub(super) rust: RustIndex<'s>,
+    configured_architecture: OnceLock<Option<ArchitectureSpec>>,
     resolved_architecture: OnceLock<Result<Option<ArchitectureSpec>, ArchitectureError>>,
     architecture_findings_cache: Mutex<HashMap<PathBuf, CachedArchitectureFindings>>,
 }
@@ -33,13 +34,18 @@ impl<'s> ProjectIndex<'s> {
     /// Constructs an on-demand memoized [`ProjectIndex`] for `layout` and `source`.
     #[must_use]
     pub fn new(layout: ProjectLayout, source: &'s dyn FileSource) -> Self {
+        let project_config = ProjectConfig {
+            root_dir: Some(layout.project_root.clone()),
+            ..ProjectConfig::default()
+        };
         let python = PythonIndex::new(layout.python.clone(), source);
         let rust = RustIndex::new(layout.rust.clone(), source);
         Self {
             layout,
-            project_config: ProjectConfig::default(),
+            project_config,
             python,
             rust,
+            configured_architecture: OnceLock::new(),
             resolved_architecture: OnceLock::new(),
             architecture_findings_cache: Mutex::new(HashMap::new()),
         }
@@ -47,8 +53,14 @@ impl<'s> ProjectIndex<'s> {
 
     /// Attaches a [`ProjectConfig`] resolved for this project.
     #[must_use]
-    pub(super) fn with_project_config(mut self, project_config: ProjectConfig) -> Self {
+    pub(super) fn with_project_config(mut self, mut project_config: ProjectConfig) -> Self {
+        if project_config.root_dir.is_none() {
+            project_config.root_dir = Some(self.layout.project_root.clone());
+        }
         self.project_config = project_config;
+        self.python.invalidate_cached_summaries();
+        let _ = self.configured_architecture.take();
+        let _ = self.resolved_architecture.take();
         self
     }
 
@@ -150,24 +162,16 @@ impl<'s> ProjectIndex<'s> {
     /// `project_root` when source roots were not explicitly configured.
     pub(in crate::code_lint) fn merge_discovered_layout(&mut self, other: &ProjectLayout) {
         if !self.project_config.has_configured_source_roots() {
-            self.python
-                .layout_mut()
-                .merge_source_roots(&other.python.source_roots);
+            self.python.merge_source_roots(&other.python.source_roots);
             self.layout.python.clone_from(self.python.layout());
         }
     }
 
     /// Scans `files` for nested subpackages under `project_root` and merges their inferred source
     /// roots when source roots were not explicitly configured.
-    pub(super) fn merge_inferred_source_roots(
-        &mut self,
-        files: &[ProjectSourceFile],
-        source: &dyn FileSource,
-    ) {
+    pub(super) fn merge_inferred_source_roots(&mut self, files: &[ProjectSourceFile]) {
         if !self.project_config.has_configured_source_roots() {
-            self.python
-                .layout_mut()
-                .merge_inferred_subpackage_roots(files, source);
+            self.python.merge_inferred_subpackage_roots(files);
             self.layout.python.clone_from(self.python.layout());
         }
     }
@@ -179,6 +183,20 @@ impl<'s> ProjectIndex<'s> {
             Language::Python => self.python.seed_from_parsed(path, parsed),
             Language::Rust => self.rust.seed_from_parsed(path, parsed),
         }
+    }
+
+    /// Lazily resolves and caches the `.omnicoach.toml` `[architecture]` specification without
+    /// probing macro declarations or mutating [`Self::architecture_error`].
+    #[must_use]
+    pub(super) fn configured_architecture_spec(&self) -> Option<&ArchitectureSpec> {
+        self.configured_architecture
+            .get_or_init(|| {
+                let config = self.project_config.architecture.as_ref()?;
+                (!config.components.is_empty())
+                    .then(|| build_architecture_spec(config, false).ok())
+                    .flatten()
+            })
+            .as_ref()
     }
 
     /// Lazily resolves and caches the project's [`ArchitectureSpec`] (from `.omnicoach.toml`

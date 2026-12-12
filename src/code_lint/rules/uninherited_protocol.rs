@@ -10,9 +10,11 @@ use crate::code_lint::ast::python::{PythonBaseClass, PythonClassInfo, extract_cl
 use crate::code_lint::contract::{ProjectCodeRule, RuleTarget};
 use crate::code_lint::policy::is_fake_class_name;
 use crate::code_lint::project::{
-    ImportedProtocolSummary, ProjectContext, PythonClassId, PythonModuleContext,
+    ProjectContext, ProtocolSummary, PythonClassId, PythonModuleContext,
 };
-use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
+use crate::diagnostic::{
+    Diagnostic, Language, RuleName, SourceSpan, ViolationTemplate, violation_template,
+};
 use crate::rule_declaration::{
     Classification, Consensus, CountOption, Declaration, ImpactedQuality, LanguageDefaults,
     ProjectExample, Reference, RuleDoc, RuleOptions, Topic,
@@ -47,12 +49,16 @@ pub const RULE: ProjectCodeRule<CountOption> = ProjectCodeRule {
         doc: RuleDoc {
             summary: "Flags Python classes that implement every method of an in-scope Protocol without inheriting from it.",
             what_it_does: indoc::indoc! {r"
-                Flags a class that defines every public method of a `typing.Protocol` declared in
-                the same file or imported from another project module, when the `Protocol` has at
-                least `min-methods` public methods (including those of the `Protocol`s it extends)
-                and the class does not inherit from it, directly or through a project base class.
-                When the class implements both a `Protocol` and a `Protocol` extending it, only
-                the most derived one is reported.
+                Flags a class that defines every public method of a runtime `typing.Protocol`
+                declared in the same file, imported from another project module (including under
+                `if TYPE_CHECKING:`), or defined in an unimported module within the same top-level
+                package (or anywhere under project source roots when linting a test file), when the
+                `Protocol` has at least `min-methods` public methods (including those of the
+                `Protocol`s it extends) and the class does not inherit from it, directly or through
+                a project base class. When `[architecture]` is configured in `.omnicoach.toml`,
+                cross-module `Protocol`s in components or isolated sibling submodules the production
+                module is not permitted to import are skipped. When the class implements both a
+                `Protocol` and a `Protocol` extending it, only the most derived one is reported.
 
                 Private and dunder methods and `@property` getters are not counted as methods,
                 on the `Protocol` or on the class. Not checked: `Protocol` and `ABC` classes,
@@ -74,8 +80,8 @@ pub const RULE: ProjectCodeRule<CountOption> = ProjectCodeRule {
             known_problems: Some(indoc::indoc! {r"
                 - Matching uses method names only: a class that shares `min-methods` method
                   names with an unrelated in-scope `Protocol` is flagged.
-                - `Protocol`s in third-party libraries outside project source roots, or in project
-                  modules not imported into the file, are not checked.
+                - `Protocol`s in third-party libraries outside project source roots, or in other
+                  top-level packages not imported into a production file, are not checked.
                 - A `Protocol` made mostly of properties and attributes, with fewer than
                   `min-methods` methods, is not checked."}),
             references: &[
@@ -149,11 +155,8 @@ fn check_file(
         return Vec::new();
     }
     let python_project = project.python(path);
-    let imported_protocols: Vec<ImportedProtocolSummary> = python_project
-        .imported_protocols()
-        .into_iter()
-        .filter(|imported| imported.counted_methods.len() >= min_methods)
-        .collect();
+    let cross_module_protocols =
+        collect_cross_module_protocols(path, project, &python_project, min_methods);
     let local_protocols: Vec<LocalProtocol> = (0..classes.len())
         .filter(|&protocol_index| classes[protocol_index].is_protocol())
         .map(|protocol_index| {
@@ -161,7 +164,7 @@ fn check_file(
         })
         .filter(|protocol| protocol.methods.len() >= min_methods)
         .collect();
-    if local_protocols.is_empty() && imported_protocols.is_empty() {
+    if local_protocols.is_empty() && cross_module_protocols.is_empty() {
         return Vec::new();
     }
 
@@ -174,7 +177,7 @@ fn check_file(
             &classes,
             &class_methods[index],
             &local_protocols,
-            &imported_protocols,
+            &cross_module_protocols,
             index,
             &python_project,
         ) {
@@ -199,6 +202,89 @@ fn is_checked_class(class_info: &PythonClassInfo<'_>) -> bool {
             .iter()
             .all(PythonBaseClass::is_structural_marker);
     !(is_interface || has_metaclass_conflict || is_bare_fake)
+}
+
+/// A cross-module `Protocol` selected by `uninherited-protocol`'s scoping policy, paired with its
+/// diagnostic display name and optional local import binding name.
+struct CrossModuleCandidate {
+    display_name: String,
+    imported_local_name: Option<String>,
+    summary: ProtocolSummary,
+}
+
+fn collect_cross_module_protocols(
+    path: &Path,
+    project: &ProjectContext<'_>,
+    python_project: &PythonModuleContext<'_>,
+    min_methods: usize,
+) -> Vec<CrossModuleCandidate> {
+    let is_test_file = project.is_test_path(path);
+    let architecture_spec = (!is_test_file)
+        .then(|| project.configured_architecture_spec())
+        .flatten();
+    let mut imported_ids = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for binding in python_project.imported_protocol_bindings() {
+        if let Some(spec) = architecture_spec
+            && !python_project.allows_import_dependency(
+                &binding.import_module,
+                Some(&binding.class_id.module),
+                spec,
+            )
+        {
+            continue;
+        }
+        imported_ids.insert(binding.class_id.clone());
+        if let Some(summary) = python_project.protocol_summary(&binding.class_id)
+            && summary.counted_methods.len() >= min_methods
+        {
+            candidates.push(CrossModuleCandidate {
+                display_name: binding.local_name.clone(),
+                imported_local_name: Some(binding.local_name),
+                summary,
+            });
+        }
+    }
+
+    let allowed_package = if is_test_file {
+        None
+    } else {
+        let Some(package) = python_project.source_root_package() else {
+            return candidates;
+        };
+        Some(package)
+    };
+    let current_source_module = python_project.source_root_module();
+
+    for class_id in python_project.workspace_protocol_ids() {
+        if current_source_module == Some(class_id.module.as_str())
+            || imported_ids.contains(class_id)
+        {
+            continue;
+        }
+        if let Some(expected_package) = allowed_package {
+            if class_id.top_level_package() != Some(expected_package) {
+                continue;
+            }
+            if let Some(spec) = architecture_spec
+                && !python_project.allows_import_dependency(&class_id.module, None, spec)
+            {
+                continue;
+            }
+        }
+        if let Some(summary) = python_project.protocol_summary(class_id)
+            && summary.counted_methods.len() >= min_methods
+        {
+            candidates.push(CrossModuleCandidate {
+                display_name: summary.qualified_name(),
+                imported_local_name: None,
+                summary,
+            });
+        }
+    }
+
+    candidates
 }
 
 /// A `Protocol` defined in the target file, with the methods an implementation must define.
@@ -233,13 +319,13 @@ fn build_local_protocol(
     }
 }
 
-/// Names of the in-file and imported `Protocol`s that `classes[index]` (`defined` methods)
+/// Names of the in-file and cross-module `Protocol`s that `classes[index]` (`defined` methods)
 /// implements without inheriting from, keeping only the most derived `Protocol`s.
 fn uninherited_protocol_names<'p>(
     classes: &'p [PythonClassInfo<'_>],
     defined: &HashSet<String>,
     local_protocols: &'p [LocalProtocol],
-    imported_protocols: &'p [ImportedProtocolSummary],
+    cross_module_protocols: &'p [CrossModuleCandidate],
     index: usize,
     python_project: &PythonModuleContext<'_>,
 ) -> Vec<&'p str> {
@@ -261,39 +347,53 @@ fn uninherited_protocol_names<'p>(
             .any(|protocol| classes[protocol.index].name == name)
     };
 
-    let mut seen_imported_ids = HashSet::new();
-    let mut matched_imported: Vec<&ImportedProtocolSummary> = imported_protocols
+    let mut seen_cross_module_ids = HashSet::new();
+    let mut matched_cross_module: Vec<&CrossModuleCandidate> = cross_module_protocols
         .iter()
-        .filter(|imported| !is_shadowed_locally(&imported.local_name))
-        .filter(|imported| imported.counted_methods.is_subset(defined))
-        .filter(|imported| !ancestors.cross_module.contains(&imported.class_id))
-        .filter(|imported| seen_imported_ids.insert(imported.class_id.clone()))
+        .filter(|candidate| {
+            candidate
+                .imported_local_name
+                .as_deref()
+                .is_none_or(|local_name| !is_shadowed_locally(local_name))
+        })
+        .filter(|candidate| candidate.summary.counted_methods.is_subset(defined))
+        .filter(|candidate| !ancestors.cross_module.contains(&candidate.summary.class_id))
+        .filter(|candidate| seen_cross_module_ids.insert(candidate.summary.class_id.clone()))
         .collect();
 
     let extended_local: HashSet<usize> = matched_local
         .iter()
         .flat_map(|protocol| protocol.in_file_ancestors.iter().copied())
         .collect();
-    let mut extended_imported: HashSet<PythonClassId> = matched_local
+    let extended_local_spans: HashSet<SourceSpan> = matched_cross_module
+        .iter()
+        .flat_map(|candidate| candidate.summary.ancestor_ids.iter())
+        .filter_map(|ancestor_id| python_project.local_class_name_span(ancestor_id))
+        .collect();
+    let mut extended_cross_module: HashSet<PythonClassId> = matched_local
         .iter()
         .flat_map(|protocol| protocol.extended_imported_ids.iter().cloned())
         .collect();
-    extended_imported.extend(
-        matched_imported
+    extended_cross_module.extend(
+        matched_cross_module
             .iter()
-            .flat_map(|imported| imported.ancestor_ids.iter().cloned()),
+            .flat_map(|candidate| candidate.summary.ancestor_ids.iter().cloned()),
     );
 
-    matched_local.retain(|protocol| !extended_local.contains(&protocol.index));
-    matched_imported.retain(|imported| !extended_imported.contains(&imported.class_id));
+    matched_local.retain(|protocol| {
+        !extended_local.contains(&protocol.index)
+            && !extended_local_spans.contains(&classes[protocol.index].name_node.span())
+    });
+    matched_cross_module
+        .retain(|candidate| !extended_cross_module.contains(&candidate.summary.class_id));
 
     matched_local
         .into_iter()
         .map(|protocol| classes[protocol.index].name.as_str())
         .chain(
-            matched_imported
+            matched_cross_module
                 .into_iter()
-                .map(|imported| imported.local_name.as_str()),
+                .map(|candidate| candidate.display_name.as_str()),
         )
         .collect()
 }
@@ -410,8 +510,8 @@ crate::test_utils::rule_test!(
                                 pass
                     "#,
                 },
-                ignores_unimported_protocol_in_other_module => {
-                    "pkg/interfaces.py" => r#"
+                ignores_unimported_protocol_in_other_top_level_package => {
+                    "other_pkg/interfaces.py" => r#"
                         from typing import Protocol
 
                         def helper() -> int:
@@ -422,11 +522,375 @@ crate::test_utils::rule_test!(
                             def save(self, key: str, value: str) -> None: ...
                     "#,
                     "pkg/service.py" => r#"
-                        from .interfaces import helper
+                        from other_pkg.interfaces import helper
 
                         class UnrelatedCache:
                             def load(self, key: str) -> str:
                                 return str(helper())
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_unimported_protocol_in_forbidden_architecture_component => {
+                    ".omnicoach.toml" => r#"
+                        [[architecture.components]]
+                        name = "Core"
+                        roots = ["pkg.core"]
+
+                        [[architecture.components]]
+                        name = "Api"
+                        roots = ["pkg.api"]
+                        depends-on = ["Core"]
+                    "#,
+                    "pkg/api/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class ApiStore(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/core/service.py" => r#"
+                        class CoreCache:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_type_checking_imported_protocol_when_architecture_forbids_edge => {
+                    ".omnicoach.toml" => r#"
+                        [architecture]
+                        ignore-type-checking-imports = true
+
+                        [[architecture.components]]
+                        name = "Core"
+                        roots = ["pkg.core"]
+
+                        [[architecture.components]]
+                        name = "Api"
+                        roots = ["pkg.api"]
+                        depends-on = ["Core"]
+                    "#,
+                    "pkg/api/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class ApiStore(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/core/service.py" => r#"
+                        from typing import TYPE_CHECKING
+
+                        if TYPE_CHECKING:
+                            from pkg.api.interfaces import ApiStore
+
+                        class CoreCache:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_unimported_protocol_in_isolated_sibling_submodule => {
+                    ".omnicoach.toml" => r#"
+                        [[architecture.components]]
+                        name = "App"
+                        roots = ["pkg"]
+                        submodules = [
+                            { name = "alpha" },
+                            { name = "beta" },
+                        ]
+                    "#,
+                    "pkg/alpha/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/beta/service.py" => r#"
+                        class BetaCache:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_protocol_defined_only_in_other_test_file => {
+                    "pkg/test_other.py" => r#"
+                        from typing import Protocol
+
+                        class TestOnlyStore(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        class ProductionCache:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_type_checking_only_protocol_definition => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import TYPE_CHECKING, Protocol
+
+                        if TYPE_CHECKING:
+                            class TypingOnlyStore(Protocol):
+                                def load(self, key: str) -> str: ...
+                                def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_protocol_in_nested_subproject => {
+                    "pyproject.toml" => "[project]\nname = \"outer\"\n",
+                    "nested/pyproject.toml" => "[project]\nname = \"nested\"\n",
+                    "nested/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class NestedStore(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "tests/test_outer.py" => r#"
+                        class OuterStub:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                inherits_unimported_protocol_through_imported_base => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/base.py" => r#"
+                        from .interfaces import Store
+
+                        class BaseStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+                    "#,
+                    "pkg/service.py" => r#"
+                        from .base import BaseStore
+
+                        class CachingStore(BaseStore):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                inherits_runtime_protocol_redefined_under_not_type_checking => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import TYPE_CHECKING, Protocol
+
+                        if not TYPE_CHECKING:
+                            class Store(Protocol):
+                                def load(self, key: str) -> str: ...
+                                def save(self, key: str, value: str) -> None: ...
+                        else:
+                            class Store(Protocol):
+                                def load(self, key: str) -> str: ...
+                                def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from .interfaces import Store
+
+                        class MemoryStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                ignores_unimported_protocol_from_production_fallback_script => {
+                    "pyproject.toml" => r#"
+                        [project]
+                        name = "demo"
+                    "#,
+                    "src/pkg/__init__.py" => "",
+                    "src/pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "scripts/tool.py" => r#"
+                        class CliStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                resolves_base_in_colliding_fallback_test_file => {
+                    "pyproject.toml" => r#"
+                        [project]
+                        name = "demo"
+                    "#,
+                    "src/pkg/__init__.py" => "",
+                    "src/pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "src/test_store.py" => "X = 1\n",
+                    "test_store.py" => r#"
+                        from pkg.interfaces import Store
+
+                        class StubStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                resolves_same_named_source_root_protocol_from_colliding_fallback_test => {
+                    ".omnicoach.toml" => r#"
+                        [context]
+                        source-roots = ["src"]
+                        test-patterns = ["tests/**"]
+                    "#,
+                    "src/tests/__init__.py" => "",
+                    "src/tests/store.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "tests/store.py" => r#"
+                        from tests.store import Store
+
+                        class StubStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                resolves_base_in_implementation_shadowed_by_stub => {
+                    "pkg/__init__.py" => "",
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.pyi" => r#"
+                        class MemoryStore:
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from .interfaces import Store
+
+                        class MemoryStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                resolves_runtime_reexport_over_type_checking_class => {
+                    "pkg/__init__.py" => "",
+                    "pkg/internal.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/api.py" => r#"
+                        from typing import TYPE_CHECKING, Protocol
+
+                        if TYPE_CHECKING:
+                            class Store(Protocol):
+                                def load(self, key: str) -> str: ...
+                                def save(self, key: str, value: str) -> None: ...
+                        else:
+                            from .internal import Store
+                    "#,
+                    "pkg/service.py" => r#"
+                        from pkg.api import Store
+
+                        class MemoryStore(Store):
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                },
+                resolves_function_scoped_imported_protocol_base => {
+                    "pkg/__init__.py" => "",
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        def build_store() -> object:
+                            from .interfaces import Store as LocalStore
+
+                            class InlineStore(LocalStore):
+                                def load(self, key: str) -> str:
+                                    return key
+
+                                def save(self, key: str, value: str) -> None:
+                                    pass
+
+                            return InlineStore
+                    "#,
+                },
+                shadowed_imported_protocol_does_not_duplicate_as_workspace => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from .interfaces import Store
+
+                        class Store:
+                            pass
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
 
                             def save(self, key: str, value: str) -> None:
                                 pass
@@ -597,28 +1061,6 @@ crate::test_utils::rule_test!(
 
                             return LocalStore()
                 "#,
-                type_checking_only_imported_protocol_exempt => {
-                    "pkg/interfaces.py" => r#"
-                        from typing import Protocol
-
-                        class Store(Protocol):
-                            def load(self, key: str) -> str: ...
-                            def save(self, key: str, value: str) -> None: ...
-                    "#,
-                    "pkg/service.py" => r#"
-                        from typing import TYPE_CHECKING
-
-                        if TYPE_CHECKING:
-                            from .interfaces import Store
-
-                        class MemoryStore:
-                            def load(self, key: str) -> str:
-                                return key
-
-                            def save(self, key: str, value: str) -> None:
-                                pass
-                    "#,
-                },
             ],
             fail: [
                 uninherited_implementation => r#"
@@ -850,6 +1292,353 @@ crate::test_utils::rule_test!(
                         def write(self, data: bytes) -> None:
                             pass
                 "# => "Buffer",
+                uninherited_unimported_same_package_protocol => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/service.py", "MemoryStore"),
+                uninherited_unimported_protocol_in_test_file_outside_src => {
+                    "pyproject.toml" => "[project]\nname = \"demo\"\n",
+                    "src/pkg/__init__.py" => "",
+                    "src/pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "tests/test_service.py" => r#"
+                        class StubStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("tests/test_service.py", "StubStore"),
+                uninherited_type_checking_imported_protocol => {
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from typing import TYPE_CHECKING
+
+                        if TYPE_CHECKING:
+                            from .interfaces import Store
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/service.py", "MemoryStore"),
+                uninherited_cross_package_type_checking_imported_protocol => {
+                    "other_pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from typing import TYPE_CHECKING
+
+                        if TYPE_CHECKING:
+                            from other_pkg.interfaces import Store
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/service.py", "MemoryStore"),
+                uninherited_unimported_protocol_in_allowed_architecture_component => {
+                    ".omnicoach.toml" => r#"
+                        [[architecture.components]]
+                        name = "Core"
+                        roots = ["pkg.core"]
+
+                        [[architecture.components]]
+                        name = "Api"
+                        roots = ["pkg.api"]
+                        depends-on = ["Core"]
+                    "#,
+                    "pkg/core/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/api/service.py" => r#"
+                        class ApiStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/api/service.py", "ApiStore"),
+                uninherited_facade_reexported_protocol_with_nontransitive_architecture => {
+                    ".omnicoach.toml" => r#"
+                        [architecture]
+                        transitive-dependencies = false
+
+                        [[architecture.components]]
+                        name = "Internal"
+                        roots = ["pkg.internal"]
+
+                        [[architecture.components]]
+                        name = "PublicApi"
+                        roots = ["pkg.api"]
+                        depends-on = ["Internal"]
+
+                        [[architecture.components]]
+                        name = "App"
+                        roots = ["pkg.app"]
+                        depends-on = ["PublicApi"]
+                    "#,
+                    "pkg/internal/store.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/api/__init__.py" => r#"
+                        from pkg.internal.store import Store
+                    "#,
+                    "pkg/app/service.py" => r#"
+                        from pkg.api import Store
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/app/service.py", "MemoryStore"),
+                most_derived_unimported_subprotocol_supersedes_imported_base_protocol => {
+                    "pkg/base.py" => r#"
+                        from typing import Protocol
+
+                        class Reader(Protocol):
+                            def read(self, key: str) -> str: ...
+                            def exists(self, key: str) -> bool: ...
+                    "#,
+                    "pkg/extended.py" => r#"
+                        from typing import Protocol
+                        from .base import Reader
+
+                        class ReadWriter(Reader, Protocol):
+                            def write(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from .base import Reader
+
+                        class FileBuffer:
+                            def read(self, key: str) -> str:
+                                return key
+
+                            def exists(self, key: str) -> bool:
+                                return True
+
+                            def write(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/service.py", "FileBuffer"),
+                flags_other_package_importing_type_checking_shadowed_reexport => {
+                    "pkg/__init__.py" => "",
+                    "pkg/internal.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/api.py" => r#"
+                        from typing import TYPE_CHECKING, Protocol
+
+                        if TYPE_CHECKING:
+                            class Store(Protocol):
+                                def load(self, key: str) -> str: ...
+                                def save(self, key: str, value: str) -> None: ...
+                        else:
+                            from .internal import Store
+                    "#,
+                    "other_pkg/service.py" => r#"
+                        from pkg.api import Store
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("other_pkg/service.py", "MemoryStore"),
+                flags_in_root_test_file_across_forbidden_architecture_components => {
+                    ".omnicoach.toml" => r#"
+                        [[architecture.components]]
+                        name = "Core"
+                        roots = ["pkg.core"]
+
+                        [[architecture.components]]
+                        name = "Api"
+                        roots = ["pkg.api"]
+                        depends-on = ["Core"]
+                    "#,
+                    "pkg/api/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class ApiStore(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/core/test_service.py" => r#"
+                        class StubApiStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/core/test_service.py", "StubApiStore"),
+                falls_back_to_legal_workspace_protocol_after_rejected_forbidden_import => {
+                    ".omnicoach.toml" => r#"
+                        [[architecture.components]]
+                        name = "Core"
+                        roots = ["pkg.core"]
+
+                        [[architecture.components]]
+                        name = "Forbidden"
+                        roots = ["pkg.forbidden"]
+                        depends-on = ["Core"]
+
+                        [[architecture.components]]
+                        name = "App"
+                        roots = ["pkg.app"]
+                        depends-on = ["Core"]
+                    "#,
+                    "pkg/core/store.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/forbidden/reexport.py" => "from pkg.core.store import Store\n",
+                    "pkg/app/service.py" => r#"
+                        from typing import TYPE_CHECKING
+
+                        if TYPE_CHECKING:
+                            from pkg.forbidden.reexport import Store
+
+                        class MemoryStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("pkg/app/service.py", "MemoryStore"),
+                flags_production_fallback_script_when_explicitly_imported => {
+                    "pyproject.toml" => r#"
+                        [project]
+                        name = "demo"
+                    "#,
+                    "src/pkg/__init__.py" => "",
+                    "src/pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "scripts/tool.py" => r#"
+                        from pkg.interfaces import Store
+
+                        class CliStore:
+                            def load(self, key: str) -> str:
+                                return key
+
+                            def save(self, key: str, value: str) -> None:
+                                pass
+                    "#,
+                } => ("scripts/tool.py", "CliStore"),
+                flags_when_function_local_external_import_shadows_module_protocol => {
+                    "pkg/__init__.py" => "",
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from pkg.interfaces import Store
+
+                        def build() -> object:
+                            from external_lib import Store
+
+                            class ExternalImpl(Store):
+                                def load(self, key: str) -> str:
+                                    return key
+
+                                def save(self, key: str, value: str) -> None:
+                                    pass
+
+                            return ExternalImpl
+                    "#,
+                } => ("pkg/service.py", "ExternalImpl"),
+                flags_when_else_branch_does_not_inherit_type_checking_branch_import => {
+                    "pkg/__init__.py" => "",
+                    "pkg/interfaces.py" => r#"
+                        from typing import Protocol
+
+                        class Store(Protocol):
+                            def load(self, key: str) -> str: ...
+                            def save(self, key: str, value: str) -> None: ...
+                    "#,
+                    "pkg/service.py" => r#"
+                        from typing import TYPE_CHECKING
+                        from external_lib import Store
+
+                        def build() -> object:
+                            if TYPE_CHECKING:
+                                from pkg.interfaces import Store
+                            else:
+                                class ExternalImpl(Store):
+                                    def load(self, key: str) -> str:
+                                        return key
+
+                                    def save(self, key: str, value: str) -> None:
+                                        pass
+
+                                return ExternalImpl
+                    "#,
+                } => ("pkg/service.py", "ExternalImpl"),
             ],
         },
     }
