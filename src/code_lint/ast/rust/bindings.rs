@@ -1,6 +1,7 @@
 //! Binding extraction for Rust (`ra_ap_syntax`).
 
 use super::names::SELF_KEYWORD;
+use super::tree::is_trait_impl_assoc_item;
 use crate::code_lint::ast::bindings::{Binding, BindingKind, push_bindings};
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
 use ra_ap_syntax::ast::{self, HasName as _};
@@ -242,16 +243,7 @@ fn named_item_identifier(node: &SyntaxNode) -> Option<ast::Name> {
 /// a function, type alias, or constant defined in an `impl Trait for Type`, a structural
 /// definition if it is a struct, enum, trait, type alias, or function, and a value otherwise.
 fn named_item_binding_kind(item: &SyntaxNode) -> BindingKind {
-    let is_trait_impl_member = matches!(
-        item.kind(),
-        SyntaxKind::FN | SyntaxKind::TYPE_ALIAS | SyntaxKind::CONST
-    ) && item
-        .parent()
-        .filter(|assoc_items| ast::AssocItemList::can_cast(assoc_items.kind()))
-        .and_then(|assoc_items| assoc_items.parent())
-        .and_then(ast::Impl::cast)
-        .is_some_and(|impl_item| impl_item.trait_().is_some());
-    if is_trait_impl_member {
+    if is_trait_impl_assoc_item(item) {
         return BindingKind::ContractMember;
     }
     match item.kind() {

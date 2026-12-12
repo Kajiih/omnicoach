@@ -9,7 +9,8 @@ use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_ruff_range};
 use crate::code_lint::ast::type_annotations::{
     AttributeAnnotation, ParameterAnnotation, TypeAnnotationCandidate, TypeShape,
 };
-use ruff_python_ast::{Expr, Operator};
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_body, walk_stmt};
+use ruff_python_ast::{Expr, Operator, Stmt};
 use ruff_text_size::Ranged as _;
 
 /// Controls how deeply [`collect_collection_types`] traverses a Python type annotation.
@@ -29,7 +30,11 @@ const TYPING_PREFIX: &str = "typing.";
 const TYPING_EXTENSIONS_PREFIX: &str = "typing_extensions.";
 const TYPE_ANNOTATED: &str = "Annotated";
 const TYPE_FINAL: &str = "Final";
-const TYPE_ALIAS: &str = "TypeAlias";
+const TYPE_ALIAS_PATHS: &[&str] = &[
+    "TypeAlias",
+    "typing.TypeAlias",
+    "typing_extensions.TypeAlias",
+];
 const FINAL_PATHS: &[&str] = &["Final", "typing.Final", "typing_extensions.Final"];
 const CLASS_VAR_PATHS: &[&str] = &["ClassVar", "typing.ClassVar", "typing_extensions.ClassVar"];
 const INIT_VAR_PATHS: &[&str] = &["InitVar", "dataclasses.InitVar"];
@@ -207,13 +212,13 @@ pub(super) fn has_init_var_annotation_expr(type_expr: &Expr, file: &ParsedFile) 
     has_annotation_qualifier_in(type_expr, file, INIT_VAR_PATHS)
 }
 
-/// True if `type_expr` resolves to `TypeAlias` (`typing.TypeAlias` or `typing_extensions.TypeAlias`,
-/// optionally wrapped in `Annotated`).
+/// True if `type_expr` resolves to `TypeAlias` (`typing.TypeAlias`, `typing_extensions.TypeAlias`,
+/// or bare `TypeAlias`, optionally wrapped in `Annotated`).
 pub(super) fn has_type_alias_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
     let unwrapped = unwrap_annotated_expr(type_expr, file);
     written_name(unwrapped, &file.source)
         .resolve(file)
-        .is_some_and(|name| is_std_type_constructor(&name.path, &name.terminal, &[TYPE_ALIAS]))
+        .is_some_and(|name| TYPE_ALIAS_PATHS.contains(&name.path.as_str()))
 }
 
 /// Returns true if `type_expr` is an unparameterized `Final` qualifier (`Final`, `typing.Final`,
@@ -648,8 +653,54 @@ pub fn collect_attribute_annotations(file: &ParsedFile) -> Vec<AttributeAnnotati
     out
 }
 
+/// Collects explicit Python type-alias RHS expressions (PEP 613 `Name: TypeAlias = <rhs>` and
+/// PEP 695 `type Name[...] = <rhs>`) in source order.
+pub(in crate::code_lint::ast) fn collect_type_alias_annotations(
+    file: &ParsedFile,
+) -> Vec<AstNode<'_>> {
+    struct TypeAliasVisitor<'a> {
+        file: &'a ParsedFile,
+        roots: Vec<AstNode<'a>>,
+    }
+
+    impl<'a> StatementVisitor<'a> for TypeAliasVisitor<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::TypeAlias(type_alias) => {
+                    self.roots.push(AstNode::from_span(
+                        self.file,
+                        span_from_ruff_range(type_alias.value.range()),
+                    ));
+                }
+                Stmt::AnnAssign(annotated) => {
+                    if matches!(annotated.target.as_ref(), Expr::Name(_))
+                        && has_type_alias_annotation_expr(&annotated.annotation, self.file)
+                        && let Some(value) = annotated.value.as_deref()
+                    {
+                        self.roots.push(AstNode::from_span(
+                            self.file,
+                            span_from_ruff_range(value.range()),
+                        ));
+                    }
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+
+    let Some(parsed) = file.py_module() else {
+        return Vec::new();
+    };
+    let mut visitor = TypeAliasVisitor {
+        file,
+        roots: Vec::new(),
+    };
+    walk_body(&mut visitor, &parsed.syntax().body);
+    visitor.roots
+}
+
 /// See [`crate::code_lint::ast::collect_type_annotation_candidates`].
-pub fn collect_type_annotation_candidates<'a>(
+pub(in crate::code_lint::ast) fn collect_type_annotation_candidates<'a>(
     file: &'a ParsedFile,
     roots: &[AstNode<'a>],
 ) -> Vec<TypeAnnotationCandidate<'a>> {
@@ -1805,6 +1856,61 @@ mod tests {
             has_init_var_annotation_expr(annotation, &file),
             expected_init_var,
         );
+    }
+
+    #[rstest]
+    #[case::bare_type_alias("Size: TypeAlias = tuple[int, int]", true)]
+    #[case::typing_type_alias("from typing import TypeAlias\nSize: TypeAlias = int", true)]
+    #[case::typing_extensions_type_alias(
+        "from typing_extensions import TypeAlias\nSize: TypeAlias = int",
+        true
+    )]
+    #[case::annotated_type_alias(
+        "from typing import Annotated, TypeAlias\nSize: Annotated[TypeAlias, 'meta'] = int",
+        true
+    )]
+    #[case::wrong_module_dataclasses(
+        "from dataclasses import TypeAlias\nSize: TypeAlias = int",
+        false
+    )]
+    #[case::local_shadow("class TypeAlias: pass\nSize: TypeAlias = int", false)]
+    fn has_type_alias_annotation_expr_checks_typing_paths(
+        #[case] source: &str,
+        #[case] expected: bool,
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let annotation = last_assignment_annotation(&file);
+        assert_eq!(has_type_alias_annotation_expr(annotation, &file), expected);
+    }
+
+    #[rstest]
+    #[case::pep613_with_value(
+        "from typing import TypeAlias\nSize: TypeAlias = tuple[int, int]",
+        &["tuple[int, int]"]
+    )]
+    #[case::pep613_without_value("from typing import TypeAlias\nSize: TypeAlias", &[])]
+    #[case::pep613_attribute_target_skipped(
+        indoc::indoc! {r"
+            from typing import TypeAlias
+
+            class Box:
+                def __init__(self):
+                    self.size: TypeAlias = tuple[int, int]
+        "},
+        &[]
+    )]
+    #[case::pep695_generic("type Boxed[T] = tuple[T, T]", &["tuple[T, T]"])]
+    fn collect_type_alias_annotations_extracts_explicit_rhs(
+        #[case] source: &str,
+        #[case] expected: &[&str],
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let actual: Vec<String> = collect_type_alias_annotations(&file)
+            .into_iter()
+            .map(|node| node.text().into_owned())
+            .collect();
+        let expected: Vec<String> = expected.iter().map(|rhs| (*rhs).to_owned()).collect();
+        assert_eq!(actual, expected);
     }
 
     fn last_assignment_annotation(file: &ParsedFile) -> &Expr {

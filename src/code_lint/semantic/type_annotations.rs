@@ -89,8 +89,8 @@ pub struct BannedTypeAnnotationMatch<'a> {
     pub node: AstNode<'a>,
     /// The source text of `node` (`{token}`).
     pub token: String,
-    /// The source text of the full enclosing parameter, return, or attribute/field annotation
-    /// (`{expression}`).
+    /// The source text of the full enclosing parameter, return, attribute/field, or type-alias
+    /// annotation (`{expression}`).
     pub expression: String,
     /// The formatted replacement text (`"`Dimensions`"` or `"a dedicated domain type"`).
     pub replacement: String,
@@ -786,5 +786,77 @@ mod tests {
         let file = ParsedFile::new(source, language);
         let banned = HashSet::from([entry.to_owned()]);
         assert!(find_banned_type_annotations(&file, &banned).is_empty());
+    }
+
+    #[rstest]
+    #[case::python_pep613_same_named_alias_flagged(
+        &["tuple[Width, Height] => Dimensions"],
+        "from typing import TypeAlias\nDimensions: TypeAlias = tuple[Width, Height]",
+        Language::Python,
+        &["tuple[Width, Height]"]
+    )]
+    #[case::python_pep695_generic_alias_flagged(
+        &["tuple[Width, Height] => Dimensions"],
+        "type Dimensions[T] = tuple[Width, Height]",
+        Language::Python,
+        &["tuple[Width, Height]"]
+    )]
+    #[case::python_annotated_alias_flagged(
+        &["tuple[Width, Height] => Dimensions"],
+        "from typing import Annotated, TypeAlias\nDimensions: TypeAlias = Annotated[tuple[Width, Height], 'px']",
+        Language::Python,
+        &["tuple[Width, Height]"]
+    )]
+    #[case::rust_parenthesized_same_named_alias_flagged(
+        &["(Width, Height) => Dimensions"],
+        "type Dimensions = ((Width, Height));",
+        Language::Rust,
+        &["(Width, Height)"]
+    )]
+    #[case::nested_banned_tuple_in_python_union_flagged(
+        &["tuple[Width, Height] => Dimensions"],
+        "type Dimensions = tuple[Width, Height] | None",
+        Language::Python,
+        &["tuple[Width, Height]"]
+    )]
+    #[case::nested_banned_tuple_in_local_rust_generic_and_qualifier_flagged(
+        &["(Width, Height) => Dimensions"],
+        indoc::indoc! {r"
+            struct Wrapper<T>(T);
+            type Dimensions = Wrapper<(Width, Height)>;
+            type Other = Outer<(Width, Height)>::Assoc;
+        "},
+        Language::Rust,
+        &["(Width, Height)", "(Width, Height)"]
+    )]
+    #[case::nested_banned_tuple_in_callable_param_list_flagged(
+        &["tuple[Width, Height] => Dimensions"],
+        "from collections.abc import Callable\ntype Handler = Callable[[tuple[Width, Height]], None]",
+        Language::Python,
+        &["tuple[Width, Height]"]
+    )]
+    #[case::nested_banned_tuple_in_rust_outer_tuple_flagged(
+        &["(Width, Height) => Dimensions"],
+        "type SizedPair = ((Width, Height), u32);",
+        Language::Rust,
+        &["(Width, Height)"]
+    )]
+    fn explicit_type_aliases_match_banned_patterns(
+        #[case] entries: &[&str],
+        #[case] source: &str,
+        #[case] language: Language,
+        #[case] expected_tokens: &[&str],
+    ) {
+        let file = ParsedFile::new(source, language);
+        let banned: HashSet<String> = entries.iter().map(|entry| (*entry).to_owned()).collect();
+        let actual: Vec<String> = find_banned_type_annotations(&file, &banned)
+            .into_iter()
+            .map(|matched| matched.token)
+            .collect();
+        let expected: Vec<String> = expected_tokens
+            .iter()
+            .map(|token| (*token).to_owned())
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

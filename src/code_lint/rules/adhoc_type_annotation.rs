@@ -44,9 +44,9 @@ pub const RULE: CodeRule<ListOption> = CodeRule {
         doc: RuleDoc {
             summary: "Flags type annotations matching project-configured composite type patterns.",
             what_it_does: indoc::indoc! {r#"
-                Flags parameter, return, and class/struct/enum field type annotations (and their
-                nested type arguments) that match any configured pattern in `banned` or
-                `extend-banned`.
+                Flags parameter, return, class/struct/enum field, and explicit type-alias
+                (`TypeAlias`, PEP 695 `type`, Rust `type`) annotations (and their nested type
+                arguments) that match any configured pattern in `banned` or `extend-banned`.
 
                 Each entry has the form `"<pattern>"` or `"<pattern> => <replacement>"`, such as
                 `"tuple[Width, Height] => Dimensions"`,
@@ -62,10 +62,16 @@ pub const RULE: CodeRule<ListOption> = CodeRule {
                 raw structural pieces across signatures. Naming the domain record (`Dimensions`) or
                 narrower protocol (`Iterator[T]`) in one place makes signatures self-documenting
                 and lets the representation evolve without updating every annotation."},
-            when_to_allow: None,
+            when_to_allow: Some(indoc::indoc! {r"
+                Prefer a nominal type (`struct`, `NamedTuple`, frozen dataclass, or `Protocol`)
+                over a type alias for a banned composite shape. When the intended replacement is
+                genuinely a single centralized type alias (such as
+                `type ResponseFactory = Callable[..., httpx.Response]` or
+                `pub type AppResult<T> = Result<T, AppError>;`), suppress that single definition
+                with `omni:ignore[adhoc-type-annotation] -- <reason>`."}),
             known_problems: Some(indoc::indoc! {r"
-                Type aliases are not expanded before matching, so an alias hiding a banned shape is
-                only checked at its own definition if it appears in an inspected annotation."}),
+                Type aliases are not expanded at use sites, and unannotated Python alias
+                assignments (`Pair = tuple[Width, Height]`) are not recognized as type aliases."}),
             references: &[Reference::NAME_RESOLUTION],
             examples: &[
                 Example {
@@ -215,6 +221,15 @@ crate::test_utils::rule_test!(
                     def single_flag() -> tuple[bool]:
                         return (True,)
                 ",
+                unannotated_alias_assignment_exempt => r"
+                    Size = tuple[Width, Height]
+                ",
+                local_shadowed_type_alias_exempt => r"
+                    class TypeAlias:
+                        pass
+
+                    Size: TypeAlias = tuple[Width, Height]
+                ",
             ],
             fail: [
                 dimensions_tuple_parameter => r"
@@ -295,6 +310,39 @@ crate::test_utils::rule_test!(
                     def empty_record() -> tuple[()]:
                         return ()
                 " => "tuple[()]",
+                pep613_type_alias => r"
+                    from typing import TypeAlias
+
+                    Dimensions: TypeAlias = tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                pep695_type_alias => r"
+                    type Dimensions = tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                pep695_generic_type_alias => r"
+                    type Sized[T] = tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                annotated_type_alias => r#"
+                    from typing import Annotated, TypeAlias
+
+                    Dimensions: TypeAlias = Annotated[tuple[Width, Height], "px"]
+                "# => "tuple[Width, Height]",
+                class_scoped_type_alias => r"
+                    from typing import TypeAlias
+
+                    class Window:
+                        Size: TypeAlias = tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                type_checking_block_type_alias => r"
+                    from typing import TYPE_CHECKING, TypeAlias
+
+                    if TYPE_CHECKING:
+                        Size: TypeAlias = tuple[Width, Height]
+                " => "tuple[Width, Height]",
+                nested_banned_tuple_inside_type_alias => r"
+                    from typing import TypeAlias
+
+                    Dimensions: TypeAlias = list[tuple[Width, Height]]
+                " => "tuple[Width, Height]",
             ],
         },
         Rust => {
@@ -328,6 +376,17 @@ crate::test_utils::rule_test!(
                 local_let_binding_exempt => r"
                     fn compute(w: Width, h: Height) {
                         let target: (Width, Height) = (w, h);
+                    }
+                ",
+                trait_impl_associated_type_exempt => r"
+                    impl Sizable for Window {
+                        type Size = (Width, Height);
+                    }
+                ",
+                inline_test_type_alias_exempt => r"
+                    #[cfg(test)]
+                    mod inline_tests {
+                        type Size = (Width, Height);
                     }
                 ",
             ],
@@ -365,6 +424,28 @@ crate::test_utils::rule_test!(
                 enum_variant_dimensions_field => r"
                     enum Event {
                         Resized { size: (Width, Height) },
+                    }
+                " => "(Width, Height)",
+                type_alias => r"
+                    type Dimensions = (Width, Height);
+                " => "(Width, Height)",
+                generic_type_alias => r"
+                    type AppResult<T> = Result<T, String>;
+                " => "Result<T, String>",
+                nested_banned_tuple_inside_type_alias => r"
+                    type Dimensions = Vec<(Width, Height)>;
+                " => "(Width, Height)",
+                nested_banned_tuple_inside_local_generic_struct => r"
+                    struct Envelope<T>(T);
+
+                    type BoxSize = Envelope<(Width, Height)>;
+                " => "(Width, Height)",
+                nested_banned_tuple_inside_qualifier_segment => r"
+                    type BoxSize = Outer<(Width, Height)>::Assoc;
+                " => "(Width, Height)",
+                trait_default_associated_type => r"
+                    trait Sizable {
+                        type Size = (Width, Height);
                     }
                 " => "(Width, Height)",
             ],

@@ -1,8 +1,8 @@
-//! Parameter and field type contracts and structural [`TypeShape`] extraction for Rust (`ra_ap_syntax`).
+//! Parameter, field, and type-alias type contracts and structural [`TypeShape`] extraction for Rust (`ra_ap_syntax`).
 
 use super::names::compact_path_text;
 use super::returns::is_trait_or_trait_impl_function;
-use super::tree::cast_at_span;
+use super::tree::{cast_at_span, is_trait_impl_assoc_item};
 use crate::code_lint::ast::imports::QualifiedName;
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
 use crate::code_lint::ast::type_annotations::{
@@ -106,8 +106,44 @@ pub fn collect_attribute_annotations(file: &ParsedFile) -> Vec<AttributeAnnotati
     out
 }
 
+/// Collects explicit non-trait-impl Rust type-alias RHS types (`type Name<...> = <rhs>;`) outside
+/// inline tests, in source order.
+pub(in crate::code_lint::ast) fn collect_type_alias_annotations(
+    file: &ParsedFile,
+) -> Vec<AstNode<'_>> {
+    let Some(parsed) = file.rs_parsed() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for type_alias in parsed
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(ast::TypeAlias::cast)
+    {
+        if is_trait_impl_assoc_item(type_alias.syntax()) {
+            continue;
+        }
+        let node = AstNode::from_span(
+            file,
+            span_from_rowan_range(type_alias.syntax().text_range()),
+        );
+        if node.is_in_rust_inline_test() {
+            continue;
+        }
+        let Some(rhs_type) = type_alias.ty() else {
+            continue;
+        };
+        out.push(AstNode::from_span(
+            file,
+            span_from_rowan_range(rhs_type.syntax().text_range()),
+        ));
+    }
+    out
+}
+
 /// See [`crate::code_lint::ast::collect_type_annotation_candidates`].
-pub fn collect_type_annotation_candidates<'a>(
+pub(in crate::code_lint::ast) fn collect_type_annotation_candidates<'a>(
     file: &'a ParsedFile,
     roots: &[AstNode<'a>],
 ) -> Vec<TypeAnnotationCandidate<'a>> {
@@ -264,13 +300,7 @@ pub(super) fn extract_path_type_generics(
     let base_span = SourceSpan::new(base_start, base_end);
     let normalized = normalize_type_path_text(&file.source[base_start..base_end])?;
     let base_resolved = normalized.resolve(file)?;
-    let type_arguments = generic_args
-        .generic_args()
-        .filter_map(|generic_arg| match generic_arg {
-            ast::GenericArg::TypeArg(type_arg) => type_arg.ty(),
-            _ => None,
-        })
-        .collect();
+    let type_arguments = generic_type_args(&generic_args);
     Some(GenericPathType {
         base_span,
         base: base_resolved,
@@ -359,11 +389,13 @@ fn collect_rust_candidates_type<'a>(
             }
         }
         ast::Type::PathType(path_type) => {
-            if let Some(GenericPathType { arguments, .. }) =
-                extract_path_type_generics(path_type, file)
-            {
-                for argument in &arguments {
-                    collect_rust_candidates_type(argument, file, expression, out);
+            if let Some(path) = path_type.path() {
+                for segment in path.segments() {
+                    if let Some(generic_args) = segment.generic_arg_list() {
+                        for argument in generic_type_args(&generic_args) {
+                            collect_rust_candidates_type(&argument, file, expression, out);
+                        }
+                    }
                 }
             }
         }
@@ -408,16 +440,23 @@ fn build_path_type_shape(path_type: &ast::PathType, file: &ParsedFile) -> Option
     let written = normalize_type_path_text(&file.source[base_start..base_end])?;
     let arguments = segment
         .generic_arg_list()
+        .map(|generics| generic_type_args(&generics))
+        .unwrap_or_default()
         .into_iter()
-        .flat_map(|generics| generics.generic_args())
-        .filter_map(|generic_arg| match generic_arg {
-            ast::GenericArg::TypeArg(type_arg) => type_arg
-                .ty()
-                .map(|argument| build_rust_type_shape(&argument, file)),
-            _ => None,
-        })
+        .map(|argument| build_rust_type_shape(&argument, file))
         .collect();
     Some(TypeShape::named(written, arguments, file))
+}
+
+/// Extracts the type arguments (excluding lifetimes and associated-type bindings) from `generics`.
+fn generic_type_args(generics: &ast::GenericArgList) -> Vec<ast::Type> {
+    generics
+        .generic_args()
+        .filter_map(|generic_arg| match generic_arg {
+            ast::GenericArg::TypeArg(type_arg) => type_arg.ty(),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Normalizes a raw type path string by stripping whitespace and any leading `::`.
@@ -432,4 +471,36 @@ fn normalize_type_path_text(raw_text: &str) -> Option<QualifiedName> {
         .unwrap_or(compact.as_str())
         .to_owned();
     Some(QualifiedName::from_path(normalized, "::"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::module_alias("type Size = (Width, Height);", &["(Width, Height)"])]
+    #[case::abstract_trait_assoc_type_skipped("trait Sizable { type Size; }", &[])]
+    #[case::bound_only_trait_assoc_type_skipped("trait Sizable { type Size: Copy; }", &[])]
+    #[case::default_trait_assoc_type_collected(
+        "trait Sizable { type Size = (Width, Height); }",
+        &["(Width, Height)"]
+    )]
+    #[case::trait_impl_assoc_type_skipped(
+        "impl Sizable for Window { type Size = (Width, Height); }",
+        &[]
+    )]
+    #[case::inline_test_skipped("#[cfg(test)] mod tests { type Size = (Width, Height); }", &[])]
+    fn collect_type_alias_annotations_extracts_non_impl_rhs(
+        #[case] source: &str,
+        #[case] expected: &[&str],
+    ) {
+        let file = ParsedFile::rust(source);
+        let actual: Vec<String> = collect_type_alias_annotations(&file)
+            .into_iter()
+            .map(|node| node.text().into_owned())
+            .collect();
+        let expected: Vec<String> = expected.iter().map(|rhs| (*rhs).to_owned()).collect();
+        assert_eq!(actual, expected);
+    }
 }

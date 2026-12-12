@@ -31,7 +31,7 @@ pub(in crate::code_lint) use self::annotations::{
     generator_yield_type, includes_none_bool_or_callable, return_type_union,
 };
 pub(super) use self::annotations::{
-    collect_attribute_annotations, collect_parameter_annotations,
+    collect_attribute_annotations, collect_parameter_annotations, collect_type_alias_annotations,
     collect_type_annotation_candidates,
 };
 pub(super) use self::bindings::collect_bindings;

@@ -20,7 +20,7 @@ mod tree;
 mod trivia;
 
 pub(super) use self::annotations::{
-    collect_attribute_annotations, collect_parameter_annotations,
+    collect_attribute_annotations, collect_parameter_annotations, collect_type_alias_annotations,
     collect_type_annotation_candidates,
 };
 pub(super) use self::bindings::collect_bindings;

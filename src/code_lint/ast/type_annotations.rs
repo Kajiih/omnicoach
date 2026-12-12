@@ -95,13 +95,14 @@ impl TypeShape {
     }
 }
 
-/// A type annotation subnode inside a parameter, return, or attribute/field annotation, together
-/// with its enclosing full annotation text and its structural [`TypeShape`].
+/// A type annotation subnode inside a parameter, return, attribute/field, or explicit type-alias
+/// annotation, together with its enclosing full annotation text and its structural [`TypeShape`].
 #[derive(Clone)]
 pub struct TypeAnnotationCandidate<'a> {
     /// The AST node of this type expression (or sub-expression).
     pub node: AstNode<'a>,
-    /// The source text of the full enclosing parameter, return, or attribute/field annotation.
+    /// The source text of the full enclosing parameter, return, attribute/field, or type-alias
+    /// annotation.
     pub expression: String,
     /// The structural shape of `node`.
     pub shape: TypeShape,
@@ -122,7 +123,7 @@ pub fn collect_attribute_annotations(file: &ParsedFile) -> Vec<AttributeAnnotati
 }
 
 /// Collects all type annotation nodes and nested type argument subnodes across parameter, return,
-/// and attribute/field annotations in `file`, in source order.
+/// attribute/field, and explicit type-alias annotations in `file`, in source order.
 #[must_use]
 pub fn collect_type_annotation_candidates(file: &ParsedFile) -> Vec<TypeAnnotationCandidate<'_>> {
     let mut roots: Vec<AstNode<'_>> = collect_parameter_annotations(file)
@@ -138,6 +139,10 @@ pub fn collect_type_annotation_candidates(file: &ParsedFile) -> Vec<TypeAnnotati
                 .into_iter()
                 .map(|attribute| attribute.type_node),
         )
+        .chain(dispatch_lang!(
+            file.lang(),
+            collect_type_alias_annotations(file)
+        ))
         .collect();
     roots.sort_by_key(AstNode::span);
     dispatch_lang!(
