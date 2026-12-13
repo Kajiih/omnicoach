@@ -2,6 +2,7 @@
 //! parameters (mutation or escape, and the read-only collection capability they need).
 
 use super::bindings::parameters_shadow_name;
+use super::effects::MUTATING_METHODS;
 use super::functions::PythonFunctionSignature;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Parameters, Stmt};
@@ -52,14 +53,10 @@ const SINGLE_PASS_ITERABLE_BUILTINS: &[&str] = &[
 /// Additional builtins that read a collection without mutating it in place or retaining a
 /// mutable alias to the outer container.
 const SAFE_READONLY_BUILTINS: &[&str] = &[
-    BOOL_CONSTRUCTOR,
     "reversed",
     "repr",
     "str",
     "hash",
-    "id",
-    "type",
-    "isinstance",
     "issubclass",
     "print",
     "range",
@@ -88,10 +85,7 @@ pub fn summarize_parameter_usages<'a>(
 /// How a function body uses one of its parameters; see [`summarize_parameter_usages`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParameterUsage {
-    mutated_or_escaping: bool,
-    needs_sequence: bool,
-    needs_collection: bool,
-    iteration_count: usize,
+    level: UsageLevel,
 }
 
 impl ParameterUsage {
@@ -99,29 +93,37 @@ impl ParameterUsage {
     /// or passed to an unknown function or method).
     #[must_use]
     pub(in crate::code_lint) const fn is_mutated_or_escaping(self) -> bool {
-        self.mutated_or_escaping
+        matches!(self.level, UsageLevel::Escaped | UsageLevel::MutatedInPlace)
+    }
+
+    /// Returns true if the parameter is directly mutated in place (mutating method call,
+    /// subscript store/delete, or augmented assignment).
+    #[must_use]
+    pub(in crate::code_lint) const fn is_mutated_in_place(self) -> bool {
+        matches!(self.level, UsageLevel::MutatedInPlace)
     }
 
     /// Returns the minimum read-only collection capability the parameter's uses require.
     #[must_use]
     pub(in crate::code_lint) const fn collection_capability(self) -> ParameterCollectionCapability {
-        if self.needs_sequence {
-            ParameterCollectionCapability::Sequence
-        } else if self.needs_collection || self.iteration_count > 1 {
-            ParameterCollectionCapability::Collection
-        } else if self.iteration_count == 1 {
-            ParameterCollectionCapability::Iterable
-        } else {
-            ParameterCollectionCapability::Unused
+        match self.level {
+            UsageLevel::Unused => ParameterCollectionCapability::Unused,
+            UsageLevel::Iterable => ParameterCollectionCapability::Iterable,
+            UsageLevel::Collection => ParameterCollectionCapability::Collection,
+            UsageLevel::SequenceRead | UsageLevel::Escaped | UsageLevel::MutatedInPlace => {
+                ParameterCollectionCapability::Sequence
+            }
         }
     }
 }
 
 /// Minimum read-only `collections.abc` capability required by a parameter's usages inside
 /// its function body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ParameterCollectionCapability {
-    /// Parameter is never referenced in the function body.
+    /// Parameter has no collection operations (unreferenced or only inspected by identity or type
+    /// checks such as `is None`, `isinstance`, `id`, or `type`).
+    #[default]
     Unused,
     /// Parameter is only iterated once at top-level depth (`Iterable` suffices).
     Iterable,
@@ -191,24 +193,41 @@ impl<'a> ParameterUseVisitor<'a> {
     }
 
     fn visit_call_expr(&mut self, call: &'a ruff_python_ast::ExprCall) {
-        let positional_role = match call.func.as_ref() {
-            Expr::Name(func_name) => match func_name.id.as_str() {
-                BUILTIN_LEN => Some(UseRole::Sized),
-                BOOL_CONSTRUCTOR => Some(UseRole::Truthiness),
-                "min" | "max" if call.arguments.args.len() > 1 => None,
-                name if is_single_pass_iterable_builtin(name) => Some(UseRole::Iterated),
-                name if is_safe_readonly_builtin(name) => Some(UseRole::Read),
-                _ => None,
-            },
-            _ => None,
-        };
         match call.func.as_ref() {
             Expr::Attribute(attr) if READONLY_COLLECTION_METHODS.contains(&attr.attr.as_str()) => {
                 self.visit_expr_as(&attr.value, UseRole::Read);
             }
+            Expr::Attribute(attr) if MUTATING_METHODS.contains(&attr.attr.as_str()) => {
+                self.visit_expr_as(&attr.value, UseRole::Mutated);
+            }
             func => self.visit_expr(func),
         }
-        let Some(positional_role) = positional_role else {
+        let Expr::Name(func_name) = call.func.as_ref() else {
+            self.visit_arguments(&call.arguments);
+            return;
+        };
+        if call.arguments.keywords.is_empty() {
+            match (func_name.id.as_str(), call.arguments.args.as_ref()) {
+                ("isinstance", [object_arg, classinfo_arg]) => {
+                    self.visit_expr_as(object_arg, UseRole::Identity);
+                    self.visit_expr_as(classinfo_arg, UseRole::Read);
+                    return;
+                }
+                ("id" | "type", [object_arg]) => {
+                    self.visit_expr_as(object_arg, UseRole::Identity);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(positional_role) = (match func_name.id.as_str() {
+            BUILTIN_LEN => Some(UseRole::Sized),
+            BOOL_CONSTRUCTOR => Some(UseRole::Truthiness),
+            "min" | "max" if call.arguments.args.len() > 1 => None,
+            name if SINGLE_PASS_ITERABLE_BUILTINS.contains(&name) => Some(UseRole::Iterated),
+            name if SAFE_READONLY_BUILTINS.contains(&name) => Some(UseRole::Read),
+            _ => None,
+        }) else {
             self.visit_arguments(&call.arguments);
             return;
         };
@@ -271,17 +290,20 @@ impl<'a> ParameterUseVisitor<'a> {
             return;
         };
         match role {
-            UseRole::Escape => {
-                usage.mutated_or_escaping = true;
-                usage.needs_sequence = true;
+            UseRole::Mutated => usage.level = UsageLevel::MutatedInPlace,
+            UseRole::Escape => usage.level = usage.level.max(UsageLevel::Escaped),
+            UseRole::Read => usage.level = usage.level.max(UsageLevel::SequenceRead),
+            UseRole::Truthiness | UseRole::Sized => {
+                usage.level = usage.level.max(UsageLevel::Collection);
             }
-            UseRole::Read => usage.needs_sequence = true,
-            UseRole::Truthiness | UseRole::Sized => usage.needs_collection = true,
             UseRole::Iterated => {
-                usage.iteration_count += 1;
-                if self.loop_or_closure_depth > 0 {
-                    usage.needs_collection = true;
-                }
+                let needed =
+                    if self.loop_or_closure_depth > 0 || usage.level == UsageLevel::Iterable {
+                        UsageLevel::Collection
+                    } else {
+                        UsageLevel::Iterable
+                    };
+                usage.level = usage.level.max(needed);
             }
             UseRole::Identity => {}
         }
@@ -335,6 +357,13 @@ impl<'a> SourceOrderVisitor<'a> for ParameterUseVisitor<'a> {
                     self.visit_expr_as(message, UseRole::Read);
                 }
             }
+            Stmt::AugAssign(aug_assign) => {
+                match aug_assign.target.as_ref() {
+                    Expr::Name(name) => self.record(name.id.as_str(), UseRole::Mutated),
+                    target => self.visit_expr(target),
+                }
+                self.visit_expr(&aug_assign.value);
+            }
             _ => walk_stmt(self, statement),
         }
     }
@@ -363,10 +392,20 @@ impl<'a> SourceOrderVisitor<'a> for ParameterUseVisitor<'a> {
             }
             Expr::Call(call) => self.visit_call_expr(call),
             Expr::Compare(comp) => self.visit_compare_expr(comp),
-            Expr::Subscript(sub) if matches!(sub.ctx, ruff_python_ast::ExprContext::Load) => {
-                self.visit_expr_as(&sub.value, UseRole::Read);
-                self.visit_expr_as(&sub.slice, UseRole::Read);
-            }
+            Expr::Subscript(sub) => match sub.ctx {
+                ruff_python_ast::ExprContext::Load => {
+                    self.visit_expr_as(&sub.value, UseRole::Read);
+                    self.visit_expr_as(&sub.slice, UseRole::Read);
+                }
+                ruff_python_ast::ExprContext::Store | ruff_python_ast::ExprContext::Invalid => {
+                    self.visit_expr_as(&sub.value, UseRole::Mutated);
+                    self.visit_expr(&sub.slice);
+                }
+                ruff_python_ast::ExprContext::Del => {
+                    self.visit_expr_as(&sub.value, UseRole::Mutated);
+                    self.visit_expr_as(&sub.slice, UseRole::Read);
+                }
+            },
             Expr::BinOp(bin) => {
                 self.visit_expr_as(&bin.left, UseRole::Read);
                 self.visit_expr_as(&bin.right, UseRole::Read);
@@ -403,10 +442,25 @@ impl<'a> SourceOrderVisitor<'a> for ParameterUseVisitor<'a> {
     }
 }
 
+/// Monotonic lattice of the strongest operation observed on a parameter across a function body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum UsageLevel {
+    #[default]
+    Unused,
+    Iterable,
+    Collection,
+    SequenceRead,
+    Escaped,
+    MutatedInPlace,
+}
+
 /// How a function body reads a parameter at one use site.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UseRole {
-    /// Mutated, rebound, aliased, returned, yielded, or passed to an unknown function or method.
+    /// Directly mutated in place: mutating method call, subscript store/delete, or augmented
+    /// assignment.
+    Mutated,
+    /// Rebound, aliased, returned, yielded, or passed to an unknown function or method.
     Escape,
     /// Read without mutation by an operation that needs more than `Collection`: indexing,
     /// `reversed`, `.index()`, equality, arithmetic, `repr`, `print`, ...
@@ -417,21 +471,8 @@ enum UseRole {
     Sized,
     /// Iterated once: `for _ in x`, a comprehension, a single-pass builtin, or `*x` in a display.
     Iterated,
-    /// Compared by identity: `x is None`.
+    /// Inspected without accessing elements: `x is None`, `isinstance(x, T)`, `id(x)`, `type(x)`.
     Identity,
-}
-
-/// Returns true if `name` is a builtin that reads or iterates a collection without mutating it
-/// in place or retaining a mutable alias to the outer container.
-fn is_safe_readonly_builtin(name: &str) -> bool {
-    name == BUILTIN_LEN
-        || is_single_pass_iterable_builtin(name)
-        || SAFE_READONLY_BUILTINS.contains(&name)
-}
-
-/// Returns true if `name` is a builtin that consumes an `Iterable` in a single pass.
-fn is_single_pass_iterable_builtin(name: &str) -> bool {
-    SINGLE_PASS_ITERABLE_BUILTINS.contains(&name)
 }
 
 #[cfg(test)]
@@ -502,6 +543,10 @@ mod tests {
         ParameterCollectionCapability::Collection
     )]
     #[case::index("def f(x):\n    return x[0]", ParameterCollectionCapability::Sequence)]
+    #[case::index_then_len(
+        "def f(x):\n    return x[0] + len(x)",
+        ParameterCollectionCapability::Sequence
+    )]
     #[case::reversed(
         "def f(x):\n    return list(reversed(x))",
         ParameterCollectionCapability::Sequence
@@ -530,6 +575,96 @@ mod tests {
                 return g"},
         ParameterCollectionCapability::Sequence
     )]
+    #[case::augmented_assignment_requires_sequence(
+        "def f(x):\n    x += [1]",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::mutating_method_requires_sequence(
+        "def f(x):\n    x.append(1)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::iteration_and_mutating_method_requires_sequence(
+        indoc::indoc! {r"
+            def f(x):
+                for item in x:
+                    print(item)
+                x.append(1)"},
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::isinstance_guard_plus_single_pass(
+        indoc::indoc! {r"
+            def f(x):
+                if isinstance(x, str):
+                    raise TypeError()
+                return [item.lower() for item in x]"},
+        ParameterCollectionCapability::Iterable
+    )]
+    #[case::isinstance_guard_plus_len(
+        indoc::indoc! {r"
+            def f(x):
+                if isinstance(x, str):
+                    raise TypeError()
+                return len(x)"},
+        ParameterCollectionCapability::Collection
+    )]
+    #[case::isinstance_guard_alone_is_unused(
+        "def f(x):\n    return isinstance(x, str)",
+        ParameterCollectionCapability::Unused
+    )]
+    #[case::isinstance_classinfo_arg_requires_sequence(
+        "def f(x):\n    return isinstance(1, x)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::isinstance_starred_single_arg_escapes(
+        "def f(x):\n    return isinstance(*x)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::isinstance_starred_first_arg_escapes(
+        "def f(x):\n    return isinstance(*x, str)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::isinstance_with_keyword_escapes(
+        "def f(x):\n    return isinstance(x, str, extra=1)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::id_plus_single_pass(
+        indoc::indoc! {r"
+            def f(x):
+                _ = id(x)
+                return sum(x)"},
+        ParameterCollectionCapability::Iterable
+    )]
+    #[case::type_one_arg_plus_single_pass(
+        indoc::indoc! {r"
+            def f(x):
+                _ = type(x)
+                return sum(x)"},
+        ParameterCollectionCapability::Iterable
+    )]
+    #[case::type_three_arg_escapes(
+        "def f(x):\n    return type('C', (), x)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::type_starred_arg_escapes(
+        "def f(x):\n    return type(*x)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::type_with_keyword_escapes(
+        "def f(x):\n    return type(x, extra=1)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::id_with_keyword_escapes(
+        "def f(x):\n    return id(x, extra=1)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::parameter_called_directly_escapes(
+        "def f(x):\n    return x(1)",
+        ParameterCollectionCapability::Sequence
+    )]
+    #[case::subscript_del_slice_requires_sequence(
+        "def f(x):\n    del cache[x]",
+        ParameterCollectionCapability::Sequence
+    )]
     fn test_parameter_collection_capability(
         #[case] source: &str,
         #[case] expected: ParameterCollectionCapability,
@@ -542,47 +677,144 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_parameter_named_type_invoked_as_one_arg_callable_escapes() {
+        let file = ParsedFile::new("def f(type, val):\n    return type(val)", Language::Python);
+        let sigs = extract_function_signatures(&file);
+        let usages = summarize_parameter_usages(&sigs[0]);
+        assert!(usages["type"].is_mutated_or_escaping());
+        assert!(!usages["type"].is_mutated_in_place());
+        assert_eq!(
+            usages["type"].collection_capability(),
+            ParameterCollectionCapability::Sequence
+        );
+    }
+
     #[rstest::rstest]
-    #[case::method_mutation("def f(x):\n    x.append(1)", true)]
-    #[case::subscript_write("def f(x):\n    x[0] = 1", true)]
-    #[case::subscript_delete("def f(x):\n    del x[0]", true)]
-    #[case::augmented_assignment("def f(x):\n    x += [1]", true)]
-    #[case::alias(indoc::indoc! {r"
-        def f(x):
-            y = x
-            return len(y)"}, true)]
-    #[case::stored_in_container(indoc::indoc! {r"
-        def f(x):
-            y = [x]
-            return len(y)"}, true)]
-    #[case::returned("def f(x):\n    return x", true)]
-    #[case::yielded("def f(x):\n    yield x", true)]
-    #[case::passed_to_unknown_function("def f(x):\n    helper(x)", true)]
-    #[case::passed_to_method("def f(x):\n    registry.register(x)", true)]
-    #[case::mutated_in_closure(indoc::indoc! {r"
-        def f(x):
-            def g():
+    #[case::method_mutation("def f(x):\n    x.append(1)", true, true)]
+    #[case::sort_mutation("def f(x):\n    x.sort()", true, true)]
+    #[case::deque_appendleft_mutation("def f(x):\n    x.appendleft(1)", true, true)]
+    #[case::deque_extendleft_mutation("def f(x):\n    x.extendleft([1])", true, true)]
+    #[case::deque_popleft_mutation("def f(x):\n    x.popleft()", true, true)]
+    #[case::deque_rotate_mutation("def f(x):\n    x.rotate(1)", true, true)]
+    #[case::ordered_dict_move_to_end_mutation("def f(x):\n    x.move_to_end('k')", true, true)]
+    #[case::subscript_write("def f(x):\n    x[0] = 1", true, true)]
+    #[case::subscript_delete("def f(x):\n    del x[0]", true, true)]
+    #[case::augmented_assignment("def f(x):\n    x += [1]", true, true)]
+    #[case::subscript_augmented_assignment("def f(x):\n    x[0] += 1", true, true)]
+    #[case::mutated_and_passed_to_self("def f(x):\n    x.append(x)", true, true)]
+    #[case::mutated_then_escaped_stays_mutated(
+        indoc::indoc! {r"
+            def f(x):
                 x.append(1)
-            g()"}, true)]
+                return x"},
+        true,
+        true
+    )]
+    #[case::mutated_then_read_stays_mutated(
+        indoc::indoc! {r"
+            def f(x):
+                x.append(1)
+                return x[0]"},
+        true,
+        true
+    )]
+    #[case::escaped_then_read_stays_escaping(
+        indoc::indoc! {r"
+            def f(x):
+                helper(x)
+                return x[0]"},
+        false,
+        true
+    )]
+    #[case::unknown_method_escapes("def f(x):\n    x.custom()", false, true)]
+    #[case::passed_as_mutating_method_arg_escapes(
+        indoc::indoc! {r"
+            def f(x):
+                out = []
+                out.append(x)"},
+        false,
+        true
+    )]
+    #[case::alias(
+        indoc::indoc! {r"
+            def f(x):
+                y = x
+                return len(y)"},
+        false,
+        true
+    )]
+    #[case::plain_rebinding_escapes("def f(x):\n    x = [1]", false, true)]
+    #[case::stored_in_container(
+        indoc::indoc! {r"
+            def f(x):
+                y = [x]
+                return len(y)"},
+        false,
+        true
+    )]
+    #[case::returned("def f(x):\n    return x", false, true)]
+    #[case::yielded("def f(x):\n    yield x", false, true)]
+    #[case::passed_to_unknown_function("def f(x):\n    helper(x)", false, true)]
+    #[case::passed_to_method("def f(x):\n    registry.register(x)", false, true)]
+    #[case::aug_assign_rhs_escapes(
+        indoc::indoc! {r"
+            def f(x):
+                out = []
+                out += x"},
+        false,
+        true
+    )]
+    #[case::attribute_aug_assign_escapes("def f(x):\n    x.attr += 1", false, true)]
+    #[case::subscript_store_slice_escapes("def f(x):\n    cache[x] = 1", false, true)]
+    #[case::isinstance_starred_escapes("def f(x):\n    return isinstance(*x, str)", false, true)]
+    #[case::type_starred_escapes("def f(x):\n    return type(*x)", false, true)]
+    #[case::mutated_in_closure(
+        indoc::indoc! {r"
+            def f(x):
+                def g():
+                    x.append(1)
+                g()"},
+        true,
+        true
+    )]
     #[case::shadowing_nested_def_default(
         indoc::indoc! {r"
             def f(x):
                 def g(x=x):
                     x.append(1)
                 g()"},
+        false,
         true
     )]
-    #[case::read_only_iteration(indoc::indoc! {r"
-        def f(x):
-            for i in x:
-                print(i)"}, false)]
-    #[case::read_only_len("def f(x):\n    return len(x)", false)]
+    #[case::subscript_del_slice_is_readonly("def f(x):\n    del cache[x]", false, false)]
+    #[case::nested_element_method_mutation_is_readonly(
+        "def f(x):\n    x[0].append(1)",
+        false,
+        false
+    )]
+    #[case::nested_element_subscript_write_is_readonly("def f(x):\n    x[0][1] = 2", false, false)]
+    #[case::isinstance_classinfo_arg_is_readonly(
+        "def f(x):\n    return isinstance(1, x)",
+        false,
+        false
+    )]
+    #[case::read_only_iteration(
+        indoc::indoc! {r"
+            def f(x):
+                for i in x:
+                    print(i)"},
+        false,
+        false
+    )]
+    #[case::read_only_len("def f(x):\n    return len(x)", false, false)]
     #[case::shadowed_by_nested_def(
         indoc::indoc! {r"
             def f(x):
                 def g(x):
                     x.append(1)
                 g([])"},
+        false,
         false
     )]
     #[case::shadowed_by_lambda(
@@ -590,6 +822,7 @@ mod tests {
             def f(x):
                 g = lambda x: x.append(1)
                 return len(x)"},
+        false,
         false
     )]
     #[case::shadowed_while_sibling_mutated(
@@ -598,14 +831,18 @@ mod tests {
                 def g(x):
                     y.append(x)
                 return len(x)"},
+        false,
         false
     )]
-    fn test_parameter_mutated_or_escaping(#[case] source: &str, #[case] expected: bool) {
+    fn test_parameter_mutated_and_escaping(
+        #[case] source: &str,
+        #[case] expected_mutated: bool,
+        #[case] expected_mutated_or_escaping: bool,
+    ) {
         let file = ParsedFile::new(source, Language::Python);
         let sigs = extract_function_signatures(&file);
-        assert_eq!(
-            summarize_parameter_usages(&sigs[0])["x"].is_mutated_or_escaping(),
-            expected
-        );
+        let usage = summarize_parameter_usages(&sigs[0])["x"];
+        assert_eq!(usage.is_mutated_in_place(), expected_mutated);
+        assert_eq!(usage.is_mutated_or_escaping(), expected_mutated_or_escaping);
     }
 }

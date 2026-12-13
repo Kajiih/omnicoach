@@ -20,8 +20,8 @@ architecture_component!(CodeLintPolicy);
 
 use crate::code_lint::ast::LiteralValue;
 use crate::code_lint::ast::python::{
-    CollectionShape, PythonClassInfo, PythonCollectionType, PythonFunctionSignature,
-    enclosing_class,
+    CollectionShape, ParameterCollectionCapability, PythonClassInfo, PythonCollectionType,
+    PythonFunctionSignature, enclosing_class,
 };
 use crate::code_lint::project::PythonModuleContext;
 use crate::rule_declaration::{CountOption, LanguageDefaults, rule_options};
@@ -34,6 +34,7 @@ const STATEMENT_COUNT_METRIC: &str = "statement count";
 const COGNITIVE_COMPLEXITY_METRIC: &str = "cognitive complexity";
 const PYDANTIC_BASE_MODEL_PATHS: &[&str] =
     &["BaseModel", "pydantic.BaseModel", "pydantic.main.BaseModel"];
+const BACKTICKED_SEQUENCE_CAPABILITY_LADDER: &str = "`collections.abc.Iterable` (single pass), `collections.abc.Collection` (`len`/`in`/multi-pass), or `collections.abc.Sequence` (indexing)";
 
 rule_options! {
     /// Statement-count and cognitive-complexity thresholds for the Python function-complexity
@@ -205,6 +206,45 @@ pub(super) fn read_only_collection_replacements(
     })
 }
 
+/// Formatted read-only `collections.abc` replacements for `collection_types` scoped to a
+/// parameter's observed [`ParameterCollectionCapability`], carrying their own backticks so rule
+/// templates interpolate `{replacement}` bare.
+#[must_use]
+pub(super) fn read_only_parameter_replacements(
+    collection_types: &[PythonCollectionType],
+    capability: ParameterCollectionCapability,
+) -> String {
+    let all_sequence_like = collection_types.iter().all(|collection_type| {
+        matches!(
+            collection_type.shape,
+            CollectionShape::Sequence | CollectionShape::Iterable
+        )
+    });
+    replacements_by_shape(collection_types, |shape| match shape {
+        CollectionShape::Sequence | CollectionShape::Iterable => match capability {
+            ParameterCollectionCapability::Iterable => "`collections.abc.Iterable`",
+            ParameterCollectionCapability::Collection => "`collections.abc.Collection`",
+            ParameterCollectionCapability::Unused if all_sequence_like => {
+                BACKTICKED_SEQUENCE_CAPABILITY_LADDER
+            }
+            ParameterCollectionCapability::Sequence | ParameterCollectionCapability::Unused => {
+                backticked_read_only_abc(shape)
+            }
+        },
+        CollectionShape::Mapping | CollectionShape::Set => backticked_read_only_abc(shape),
+    })
+}
+
+/// The backticked read-only `collections.abc` interface for `shape`.
+#[must_use]
+pub(super) const fn backticked_read_only_abc(shape: CollectionShape) -> &'static str {
+    match shape {
+        CollectionShape::Mapping => "`collections.abc.Mapping`",
+        CollectionShape::Set => "`collections.abc.Set`",
+        CollectionShape::Sequence | CollectionShape::Iterable => "`collections.abc.Sequence`",
+    }
+}
+
 /// The `replacement` of each shape in `collection_types`, deduplicated in order and joined with
 /// `", "`.
 #[must_use]
@@ -212,14 +252,25 @@ pub(super) fn replacements_by_shape(
     collection_types: &[PythonCollectionType],
     replacement: impl Fn(CollectionShape) -> &'static str,
 ) -> String {
-    let mut replacements: Vec<&str> = Vec::new();
-    for collection_type in collection_types {
-        let replacement = replacement(collection_type.shape);
-        if !replacements.contains(&replacement) {
-            replacements.push(replacement);
+    joined_unique_replacements(
+        collection_types
+            .iter()
+            .map(|collection_type| replacement(collection_type.shape)),
+    )
+}
+
+/// Deduplicates `replacements` in iteration order and joins them with `", "`.
+#[must_use]
+pub(super) fn joined_unique_replacements<'a>(
+    replacements: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for replacement in replacements {
+        if !unique.contains(&replacement) {
+            unique.push(replacement);
         }
     }
-    replacements.join(", ")
+    unique.join(", ")
 }
 
 #[cfg(test)]
@@ -319,6 +370,76 @@ mod tests {
             read_only_collection_replacements(&collection_types),
             expected,
             "{collection_types:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::sequence_iterable(
+        vec![collection_type("list", CollectionShape::Sequence)],
+        ParameterCollectionCapability::Iterable,
+        "`collections.abc.Iterable`"
+    )]
+    #[case::sequence_collection(
+        vec![collection_type("list", CollectionShape::Sequence)],
+        ParameterCollectionCapability::Collection,
+        "`collections.abc.Collection`"
+    )]
+    #[case::sequence_sequence(
+        vec![collection_type("list", CollectionShape::Sequence)],
+        ParameterCollectionCapability::Sequence,
+        "`collections.abc.Sequence`"
+    )]
+    #[case::sequence_unused_ladder(
+        vec![collection_type("list", CollectionShape::Sequence)],
+        ParameterCollectionCapability::Unused,
+        BACKTICKED_SEQUENCE_CAPABILITY_LADDER
+    )]
+    #[case::iterable_shape_iterable(
+        vec![collection_type("Collection", CollectionShape::Iterable)],
+        ParameterCollectionCapability::Iterable,
+        "`collections.abc.Iterable`"
+    )]
+    #[case::iterable_shape_unused_ladder(
+        vec![collection_type("Collection", CollectionShape::Iterable)],
+        ParameterCollectionCapability::Unused,
+        BACKTICKED_SEQUENCE_CAPABILITY_LADDER
+    )]
+    #[case::mapping_ignores_capability(
+        vec![collection_type("dict", CollectionShape::Mapping)],
+        ParameterCollectionCapability::Iterable,
+        "`collections.abc.Mapping`"
+    )]
+    #[case::set_ignores_capability(
+        vec![collection_type("set", CollectionShape::Set)],
+        ParameterCollectionCapability::Unused,
+        "`collections.abc.Set`"
+    )]
+    #[case::mixed_union_unused_avoids_ladder(
+        vec![
+            collection_type("list", CollectionShape::Sequence),
+            collection_type("dict", CollectionShape::Mapping),
+        ],
+        ParameterCollectionCapability::Unused,
+        "`collections.abc.Sequence`, `collections.abc.Mapping`"
+    )]
+    #[case::mixed_union_deduplicates_and_preserves_order(
+        vec![
+            collection_type("list", CollectionShape::Sequence),
+            collection_type("dict", CollectionShape::Mapping),
+            collection_type("Collection", CollectionShape::Iterable),
+        ],
+        ParameterCollectionCapability::Iterable,
+        "`collections.abc.Iterable`, `collections.abc.Mapping`"
+    )]
+    fn test_read_only_parameter_replacements(
+        #[case] collection_types: Vec<PythonCollectionType>,
+        #[case] capability: ParameterCollectionCapability,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            read_only_parameter_replacements(&collection_types, capability),
+            expected,
+            "{collection_types:?} ({capability:?})"
         );
     }
 

@@ -30,7 +30,7 @@ const SEQUENCE: &str = "Sequence";
 const TEMPLATE: ViolationTemplate = violation_template! {
     summary: "Parameter `{name}` of `{function}` has annotation `{expression}`, but `{function}` appears to need only `{replacement}` operations on `{name}`.",
     rationale: "Requiring a narrower collection interface than `{function}` uses rejects compatible inputs, such as sets and dictionary views where a `Collection` suffices or generators where an `Iterable` suffices, unless callers first copy them into a sequence.",
-    suggestion: "Replace `{token}` in `{name}` with `{replacement}` unless the narrower interface is a deliberate part of the contract of `{function}`.",
+    suggestion: "Replace `{token}` in `{name}` with `{replacement}` unless the narrower interface is a deliberate contract of `{function}` (such as preserving element order against unordered sets); note that `Sequence[str]` does not reject a bare `str`.",
 };
 
 /// The rule's declaration.
@@ -64,7 +64,18 @@ pub const RULE: CodeRule = CodeRule {
                 truthiness, or multi-pass iteration. Keep `Sequence[T]` only as a deliberate
                 contract, for example to reserve indexing for a later version. The suggested
                 interface comes from a syntactic analysis of the function body."},
-            when_to_allow: None,
+            when_to_allow: Some(indoc::indoc! {r"
+                - Ordering-sensitive API contracts (for example, priority chains or sequential
+                  deltas where callers passing an unordered `set` or `frozenset` would break
+                  behavior): keep `Sequence` and suppress that parameter with
+                  `# omni:ignore[specific-collection-parameter]` and a reason.
+                - Re-iterability or future indexing contracts (rejecting single-use generators):
+                  keep `Collection` or `Sequence` and suppress with
+                  `# omni:ignore[specific-collection-parameter]` and a reason.
+                - Do not keep `Sequence[str]` to reject a bare `str`: in Python and typeshed, `str`
+                  subclasses `Sequence[str]` and `bytes` subclasses `Sequence[int]`. Widen to
+                  `Iterable[str]` with a runtime `isinstance(..., str)` guard, or use a structural
+                  `Protocol` excluding `str` (such as `SequenceNotStr`)."}),
             known_problems: Some(indoc::indoc! {r"
                 Type aliases such as `Names: TypeAlias = Sequence[str]` are not expanded, so
                 annotations that use them are not checked."}),
@@ -268,6 +279,13 @@ crate::test_utils::rule_test!(
                         return 42
                 ",
 
+                isinstance_only_parameter_not_flagged => r"
+                    from collections.abc import Sequence
+
+                    def is_text(labels: Sequence[str]) -> bool:
+                        return isinstance(labels, str)
+                ",
+
                 protocol_class_exempt => r"
                     from typing import Protocol
                     from collections.abc import Sequence
@@ -400,6 +418,18 @@ crate::test_utils::rule_test!(
                         def run(self, items: Sequence[int]) -> int:
                             return sum(items)
                 " => "Sequence[int]",
+
+                isinstance_guarded_single_pass_suggests_iterable => r#"
+                    from collections.abc import Sequence
+
+                    def normalize(labels: Sequence[str]) -> frozenset[str]:
+                        if isinstance(labels, str):
+                            raise TypeError("labels must be a collection")
+                        return frozenset(label.lower() for label in labels)
+                "# => {
+                    span: "Sequence[str]",
+                    suggestion: "with `collections.abc.Iterable` unless the narrower interface is a deliberate contract of `normalize` (such as preserving element order against unordered sets); note that `Sequence[str]` does not reject a bare `str`.",
+                },
             ]
         }
     }

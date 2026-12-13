@@ -7,22 +7,31 @@
 
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::ast::python::{
-    AnnotationTraversalDepth, CollectionAbstraction, PythonCollectionType, PythonParameterKind,
-    collect_collection_types, extract_function_signatures,
+    CollectionAbstraction, CollectionMutability, CollectionShape, ParameterCollectionCapability,
+    ParameterUsage, PythonCollectionType, PythonParameterKind, collect_covariant_collection_types,
+    extract_function_signatures, summarize_parameter_usages,
 };
 use crate::code_lint::contract::{CodeRule, RuleTarget};
-use crate::code_lint::policy::read_only_collection_replacements;
+use crate::code_lint::policy::{
+    backticked_read_only_abc, is_exempt_from_body_usage_rules, joined_unique_replacements,
+    read_only_parameter_replacements,
+};
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, Consensus, Declaration, Example, ImpactedQuality, Reference, RuleDoc,
     RuleOptions, Topic,
 };
+use std::cell::LazyCell;
 use std::path::Path;
+
+const FOR_READ_ONLY_ACCESS: &str = "for read-only access";
+const FOR_IN_PLACE_MUTATION: &str = "for in-place mutation";
+const CONCRETE_ONLY_IGNORE_DIRECTIVE: &str = "# omni:ignore[concrete-collection-parameter]";
 
 const TEMPLATE: ViolationTemplate = violation_template! {
     summary: "Parameter `{name}` of `{function}` has annotation `{expression}`, which contains concrete collection type `{token}`.",
     rationale: "Concrete collection types such as `list`, `dict`, `set`, `tuple`, and `frozenset` require that exact container at call sites—and mutable containers are invariant in their type arguments—rejecting compatible `Sequence`, `Mapping`, or `Set` inputs.",
-    suggestion: "Replace `{token}` in `{name}` with the most general `collections.abc` type that supports every operation `{function}` performs on `{name}`, such as `{replacement}` for read-only access or its `Mutable` counterpart for in-place mutation.",
+    suggestion: "Replace `{token}` in `{name}` with {replacement}.",
 };
 
 /// The rule's declaration.
@@ -60,9 +69,11 @@ pub const RULE: CodeRule = CodeRule {
                 Choose the annotation from what the function does with the parameter: `Iterable` for
                 a single pass, `Collection` for `len()`, `in`, or several passes, `Sequence`,
                 `Mapping`, or `Set` (imported as `AbstractSet`) for indexed or keyed reads, and
-                their `Mutable` counterparts for in-place mutation. The message names the read-only
-                counterpart of the flagged type as a starting point; it does not inspect how the
-                parameter is used."},
+                their `Mutable` counterparts for in-place mutation. For top-level parameters of
+                concrete bodies, the message inspects body usage to suggest the matching
+                `collections.abc` type directly, falling back to read-only or mutable counterparts
+                for nested covariant wrappers and to the capability ladder for stubs,
+                `@abstractmethod` declarations, `Protocol` methods, and unused parameters."},
             when_to_allow: Some(indoc::indoc! {r"
                 Functions that mutate a concrete container in place using methods not on
                 `MutableSequence`, `MutableMapping`, or `MutableSet` (such as `list.sort`), or public
@@ -70,8 +81,16 @@ pub const RULE: CodeRule = CodeRule {
                 (`list[str]`); suppress that parameter with
                 `# omni:ignore[concrete-collection-parameter]` and a reason."}),
             known_problems: Some(indoc::indoc! {r"
-                Type aliases such as `Names: TypeAlias = list[str]` are not expanded, so annotations
-                that use them are not checked."}),
+                - Type aliases such as `Names: TypeAlias = list[str]` are not expanded, so
+                  annotations that use them are not checked.
+                - Neither `Sequence[str]` nor `Iterable[str]` rejects a bare `str` (`str` subclasses
+                  `Sequence[str]`, and `bytes` subclasses `Sequence[int]`); rather than keeping
+                  concrete `list[str]`, use a structural `Protocol` excluding `str` (such as
+                  `SequenceNotStr`) or guard with `isinstance(..., str)` at runtime.
+                - `collections.defaultdict.__getitem__` mutates on missing keys even though
+                  subscript reads look read-only syntactically (`index[key].append(value)`); verify
+                  whether a `defaultdict` parameter relies on missing-key insertion before switching
+                  it to `Mapping`."}),
             references: &[
                 Reference {
                     title: "PEP 585: Type Hinting Generics In Standard Collections",
@@ -105,6 +124,8 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
         if signature.has_imposed_signature() {
             continue;
         }
+        let body_exempt = is_exempt_from_body_usage_rules(&signature);
+        let usages = LazyCell::new(|| summarize_parameter_usages(&signature));
         for param in &signature.parameters {
             if param.is_variadic() || param.kind == PythonParameterKind::Receiver {
                 continue;
@@ -112,18 +133,26 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
             let Some(ref type_node) = param.type_node else {
                 continue;
             };
-            let matched: Vec<_> =
-                collect_collection_types(type_node, AnnotationTraversalDepth::CovariantPositions)
-                    .into_iter()
-                    .filter(|collection_type| {
-                        collection_type.abstraction == CollectionAbstraction::Concrete
-                    })
-                    .collect();
+            let mut matched = Vec::new();
+            let mut has_nested_concrete = false;
+            for entry in collect_covariant_collection_types(type_node) {
+                if entry.collection.abstraction == CollectionAbstraction::Concrete {
+                    has_nested_concrete |= entry.in_nested_covariant;
+                    matched.push(entry.collection);
+                }
+            }
             if matched.is_empty() {
                 continue;
             }
+            let usage = if has_nested_concrete {
+                None
+            } else if body_exempt {
+                Some(ParameterUsage::default())
+            } else {
+                Some(usages.get(param.name.as_str()).copied().unwrap_or_default())
+            };
             let token = PythonCollectionType::joined_paths(&matched);
-            let replacement = read_only_collection_replacements(&matched);
+            let replacement = parameter_replacement(&matched, usage);
             let expression = type_node.text();
             diagnostics.push(rule.diagnostic_at_node(
                 path,
@@ -139,6 +168,110 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
         }
     }
     diagnostics
+}
+
+fn parameter_replacement(
+    matched: &[PythonCollectionType],
+    usage: Option<ParameterUsage>,
+) -> String {
+    let Some(usage) = usage else {
+        return read_only_or_mutable(matched, FOR_IN_PLACE_MUTATION);
+    };
+    if usage.is_mutated_in_place()
+        && matched
+            .iter()
+            .any(|collection_type| collection_type.mutability == CollectionMutability::Mutable)
+    {
+        let replacements = joined_unique_replacements(matched.iter().map(|collection_type| {
+            if collection_type.mutability == CollectionMutability::Mutable {
+                mutable_abc_for_shape(collection_type.shape)
+            } else {
+                backticked_read_only_abc(collection_type.shape)
+            }
+        }));
+        let note = concrete_only_mutation_note(matched);
+        return format!("{replacements} {FOR_IN_PLACE_MUTATION} {note}");
+    }
+    if usage.is_mutated_or_escaping() {
+        return read_only_or_mutable(matched, "if mutated downstream");
+    }
+    let capability = usage.collection_capability();
+    let target = read_only_parameter_replacements(matched, capability);
+    let sequence_reason = match capability {
+        ParameterCollectionCapability::Unused => {
+            let mutable = mutable_counterparts(matched);
+            if mutable.is_empty() {
+                return format!(
+                    "the most general `collections.abc` type for its contract: {target}"
+                );
+            }
+            return format!(
+                "the most general `collections.abc` type for its contract: {target} \
+                 {FOR_READ_ONLY_ACCESS}, or {mutable} {FOR_IN_PLACE_MUTATION}"
+            );
+        }
+        ParameterCollectionCapability::Iterable => "single-pass read",
+        ParameterCollectionCapability::Collection => "`len`, `in`, truthiness, or multi-pass read",
+        ParameterCollectionCapability::Sequence => "indexed or reversible read-only access",
+    };
+    let only_sequences = matched
+        .iter()
+        .all(|collection_type| collection_type.shape == CollectionShape::Sequence);
+    let reason = if only_sequences {
+        sequence_reason
+    } else {
+        "read-only access"
+    };
+    format!("{target} ({reason})")
+}
+
+fn read_only_or_mutable(matched: &[PythonCollectionType], mutable_clause: &str) -> String {
+    let read_only =
+        read_only_parameter_replacements(matched, ParameterCollectionCapability::Sequence);
+    let mutable = mutable_counterparts(matched);
+    if mutable.is_empty() {
+        format!("{read_only} {FOR_READ_ONLY_ACCESS}")
+    } else {
+        format!("{read_only} {FOR_READ_ONLY_ACCESS}, or {mutable} {mutable_clause}")
+    }
+}
+
+fn concrete_only_mutation_note(matched: &[PythonCollectionType]) -> String {
+    let example = if matched
+        .iter()
+        .all(|collection_type| collection_type.shape == CollectionShape::Sequence)
+    {
+        " such as `list.sort`"
+    } else if matched
+        .iter()
+        .all(|collection_type| collection_type.shape == CollectionShape::Set)
+    {
+        " such as `set.update`"
+    } else {
+        ""
+    };
+    format!(
+        "(or suppress with `{CONCRETE_ONLY_IGNORE_DIRECTIVE}` for concrete-only methods{example})"
+    )
+}
+
+fn mutable_counterparts(matched: &[PythonCollectionType]) -> String {
+    joined_unique_replacements(
+        matched
+            .iter()
+            .filter(|collection_type| collection_type.mutability == CollectionMutability::Mutable)
+            .map(|collection_type| mutable_abc_for_shape(collection_type.shape)),
+    )
+}
+
+const fn mutable_abc_for_shape(shape: CollectionShape) -> &'static str {
+    match shape {
+        CollectionShape::Mapping => "`collections.abc.MutableMapping`",
+        CollectionShape::Set => "`collections.abc.MutableSet`",
+        CollectionShape::Sequence | CollectionShape::Iterable => {
+            "`collections.abc.MutableSequence`"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +494,10 @@ crate::test_utils::rule_test!(
 
                     def process(index: Mapping[str, list[int]]) -> None:
                         pass
-                "# => "Mapping[str, list[int]]",
+                "# => {
+                    span: "Mapping[str, list[int]]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
                 covariant_callable_return_type => r#"
                     from collections.abc import Callable
 
@@ -423,6 +559,211 @@ crate::test_utils::rule_test!(
                         def compute(self, table: dict[str, int]) -> None:
                             pass
                 "# => "dict[str, int]",
+                single_pass_list_suggests_iterable => r#"
+                    def total(items: list[int]) -> int:
+                        return sum(items)
+                "# => {
+                    span: "list[int]",
+                    suggestion: "with `collections.abc.Iterable` (single-pass read).",
+                },
+                sized_list_suggests_collection => r#"
+                    def count_items(items: list[int]) -> int:
+                        return len(items)
+                "# => {
+                    span: "list[int]",
+                    suggestion: "with `collections.abc.Collection` (`len`, `in`, truthiness, or multi-pass read).",
+                },
+                indexed_list_suggests_sequence => r#"
+                    def first(items: list[int]) -> int:
+                        return items[0]
+                "# => {
+                    span: "list[int]",
+                    suggestion: "with `collections.abc.Sequence` (indexed or reversible read-only access).",
+                },
+                non_stub_unused_list_suggests_ladder_and_mutable_sequence => r#"
+                    def ignore(items: list[int]) -> int:
+                        return 0
+                "# => {
+                    span: "list[int]",
+                    suggestion: "for its contract: `collections.abc.Iterable` (single pass), `collections.abc.Collection` (`len`/`in`/multi-pass), or `collections.abc.Sequence` (indexing) for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
+                non_stub_unused_dict_suggests_mapping_and_mutable_mapping => r#"
+                    def ignore(mapping: dict[str, int]) -> int:
+                        return 0
+                "# => {
+                    span: "dict[str, int]",
+                    suggestion: "for its contract: `collections.abc.Mapping` for read-only access, or `collections.abc.MutableMapping` for in-place mutation.",
+                },
+                non_stub_unused_set_suggests_set_and_mutable_set => r#"
+                    def ignore(tags: set[str]) -> int:
+                        return 0
+                "# => {
+                    span: "set[str]",
+                    suggestion: "for its contract: `collections.abc.Set` for read-only access, or `collections.abc.MutableSet` for in-place mutation.",
+                },
+                non_stub_unused_immutable_tuple_omits_mutable => r#"
+                    def ignore(items: tuple[int, ...]) -> int:
+                        return 0
+                "# => {
+                    span: "tuple[int, ...]",
+                    suggestion: "for its contract: `collections.abc.Iterable` (single pass), `collections.abc.Collection` (`len`/`in`/multi-pass), or `collections.abc.Sequence` (indexing).",
+                },
+                escaping_mixed_mutable_and_immutable_filters_mutable_counterparts => r#"
+                    def forward(items: list[int] | frozenset[str]) -> object:
+                        return helper(items)
+                "# => {
+                    span: "list[int] | frozenset[str]",
+                    suggestion: "with `collections.abc.Sequence`, `collections.abc.Set` for read-only access, or `collections.abc.MutableSequence` if mutated downstream.",
+                },
+                non_stub_protocol_method_uses_contract_ladder => r#"
+                    from typing import Protocol
+
+                    class Summer(Protocol):
+                        def total(self, records: list[int]) -> int:
+                            return sum(records)
+                "# => {
+                    span: "list[int]",
+                    suggestion: "for its contract: `collections.abc.Iterable` (single pass), `collections.abc.Collection` (`len`/`in`/multi-pass), or `collections.abc.Sequence` (indexing) for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
+                nested_mutable_in_mapping_uses_nested_covariant_fallback => r#"
+                    from collections.abc import Mapping
+
+                    def count_keys(index: Mapping[str, list[int]]) -> int:
+                        return sum(1 for _ in index)
+                "# => {
+                    span: "Mapping[str, list[int]]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
+                nested_immutable_in_mapping_omits_mutable => r#"
+                    from collections.abc import Mapping
+
+                    def count_keys(index: Mapping[str, tuple[int, ...]]) -> int:
+                        return sum(1 for _ in index)
+                "# => {
+                    span: "Mapping[str, tuple[int, ...]]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access.",
+                },
+                deduplicated_top_and_nested_list_uses_nested_fallback => r#"
+                    from collections.abc import Mapping
+
+                    def count_entries(items: list[int] | Mapping[str, list[int]]) -> int:
+                        return sum(1 for _ in items)
+                "# => {
+                    span: "list[int] | Mapping[str, list[int]]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
+                nested_same_path_tuple_uses_nested_fallback => r#"
+                    def count_rows(matrix: tuple[tuple[int, ...], ...]) -> int:
+                        return sum(1 for _ in matrix)
+                "# => {
+                    span: "tuple[tuple[int, ...], ...]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access.",
+                },
+                top_and_nested_distinct_concrete_uses_nested_fallback => r#"
+                    def count_rows(rows: tuple[list[int], ...]) -> int:
+                        return sum(1 for _ in rows)
+                "# => {
+                    span: "tuple[list[int], ...]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access, or `collections.abc.MutableSequence` for in-place mutation.",
+                },
+                mutated_list_suggests_mutable_sequence_with_sort_note => r#"
+                    def sort_values(items: list[int]) -> None:
+                        items.sort()
+                "# => {
+                    span: "list[int]",
+                    suggestion: "with `collections.abc.MutableSequence` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods such as `list.sort`).",
+                },
+                mutated_same_shape_union_deduplicates_mutable_sequence => r#"
+                    from collections import deque
+
+                    def reset(items: list[int] | deque[int]) -> None:
+                        items.clear()
+                "# => {
+                    span: "list[int] | deque[int]",
+                    suggestion: "with `collections.abc.MutableSequence` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods such as `list.sort`).",
+                },
+                mutated_set_suggests_mutable_set_with_update_note => r#"
+                    def record_tag(tags: set[str]) -> None:
+                        tags.add("ready")
+                "# => {
+                    span: "set[str]",
+                    suggestion: "with `collections.abc.MutableSet` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods such as `set.update`).",
+                },
+                mutated_dict_suggests_mutable_mapping_with_generic_note => r#"
+                    def ensure_key(mapping: dict[str, int]) -> int:
+                        return mapping.setdefault("count", 0)
+                "# => {
+                    span: "dict[str, int]",
+                    suggestion: "with `collections.abc.MutableMapping` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods).",
+                },
+                mutated_mixed_union_suggests_both_mutable_abcs => r#"
+                    def reset(items: list[int] | set[str]) -> None:
+                        items.clear()
+                "# => {
+                    span: "list[int] | set[str]",
+                    suggestion: "with `collections.abc.MutableSequence`, `collections.abc.MutableSet` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods).",
+                },
+                mutated_mixed_mutable_and_immutable_preserves_readonly_set => r#"
+                    def maybe_append(items: list[int] | frozenset[str]) -> None:
+                        if isinstance(items, list):
+                            items.append(1)
+                "# => {
+                    span: "list[int] | frozenset[str]",
+                    suggestion: "with `collections.abc.MutableSequence`, `collections.abc.Set` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods).",
+                },
+                mutated_mixed_dict_and_tuple_preserves_readonly_sequence => r#"
+                    def maybe_insert(items: dict[str, int] | tuple[int, ...]) -> None:
+                        if isinstance(items, dict):
+                            items["k"] = 1
+                "# => {
+                    span: "dict[str, int] | tuple[int, ...]",
+                    suggestion: "with `collections.abc.MutableMapping`, `collections.abc.Sequence` for in-place mutation (or suppress with `# omni:ignore[concrete-collection-parameter]` for concrete-only methods).",
+                },
+                escaping_list_suggests_sequence_or_downstream_mutable => r#"
+                    def passthrough(items: list[int]) -> list[int]:
+                        return items
+                "# => {
+                    span: "list[int]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access, or `collections.abc.MutableSequence` if mutated downstream.",
+                },
+                escaping_immutable_tuple_omits_mutable => r#"
+                    def passthrough(items: tuple[int, ...]) -> tuple[int, ...]:
+                        return items
+                "# => {
+                    span: "tuple[int, ...]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access.",
+                },
+                augmented_immutable_tuple_omits_mutable => r#"
+                    def append_one(items: tuple[int, ...]) -> int:
+                        items += (1,)
+                        return len(items)
+                "# => {
+                    span: "tuple[int, ...]",
+                    suggestion: "with `collections.abc.Sequence` for read-only access.",
+                },
+                isinstance_guarded_single_pass_list_suggests_iterable => r#"
+                    def normalize(labels: list[str]) -> frozenset[str]:
+                        if isinstance(labels, str):
+                            raise TypeError("labels must be a collection")
+                        return frozenset(label.lower() for label in labels)
+                "# => {
+                    span: "list[str]",
+                    suggestion: "with `collections.abc.Iterable` (single-pass read).",
+                },
+                readonly_dict_suggests_mapping => r#"
+                    def count_keys(mapping: dict[str, int]) -> int:
+                        return len(mapping)
+                "# => {
+                    span: "dict[str, int]",
+                    suggestion: "with `collections.abc.Mapping` (read-only access).",
+                },
+                readonly_mixed_list_and_set_suggests_collection_and_set => r#"
+                    def count_entries(items: list[int] | set[str]) -> int:
+                        return len(items)
+                "# => {
+                    span: "list[int] | set[str]",
+                    suggestion: "with `collections.abc.Collection`, `collections.abc.Set` (read-only access).",
+                },
             ],
         },
     }

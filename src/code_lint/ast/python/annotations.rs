@@ -194,6 +194,20 @@ impl PythonCollectionType {
     }
 }
 
+/// A standard-library collection type extracted from a type annotation, paired with whether
+/// any occurrence appeared inside a covariant generic argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationCollectionType {
+    /// The resolved standard-library collection type.
+    pub collection: PythonCollectionType,
+    /// True if at least one occurrence of this path sat inside a covariant generic position
+    /// (such as `Mapping[str, list[int]]`, `tuple[tuple[int, ...], ...]`, or
+    /// `list[int] | Sequence[list[int]]`) rather than solely at top level or under transparent
+    /// wrappers (`|`, `Optional`, `Union`, `Annotated`, `Final`, `ClassVar`, `InitVar`,
+    /// `Required`, `NotRequired`, `ReadOnly`).
+    pub in_nested_covariant: bool,
+}
+
 /// True if `type_expr` is `Final` or `Final[T]` from `typing` / `typing_extensions` (or bare
 /// `Final`, optionally wrapped in `Annotated`).
 pub(super) fn has_final_annotation_expr(type_expr: &Expr, file: &ParsedFile) -> bool {
@@ -268,108 +282,24 @@ pub fn collect_collection_types(
     type_node: &AstNode<'_>,
     depth: AnnotationTraversalDepth,
 ) -> Vec<PythonCollectionType> {
-    let Some(expr) = find_expr(type_node) else {
-        return Vec::new();
-    };
-    let mut collection_types = Vec::new();
-    collect_collection_types_expr(expr, type_node.file, depth, &mut collection_types);
-    collection_types
+    collect_collection_types_in_node(type_node, depth)
+        .into_iter()
+        .map(|entry| entry.collection)
+        .collect()
 }
 
-/// Recursively collects the collection types named in `expr` according to `depth`, deduplicated
-/// by path.
-fn collect_collection_types_expr(
-    expr: &Expr,
-    file: &ParsedFile,
-    depth: AnnotationTraversalDepth,
-    out: &mut Vec<PythonCollectionType>,
-) {
-    match expr {
-        Expr::BinOp(bin_op) if bin_op.op == Operator::BitOr => {
-            collect_collection_types_expr(&bin_op.left, file, depth, out);
-            collect_collection_types_expr(&bin_op.right, file, depth, out);
-        }
-        Expr::Name(_) | Expr::Attribute(_) => push_collection_type(expr, file, out),
-        Expr::Subscript(_) => {
-            let Some(GenericType {
-                base: base_node,
-                arguments: type_args,
-            }) = extract_generic_base_and_args(expr)
-            else {
-                return;
-            };
-            let Some(QualifiedName {
-                path: base_path,
-                terminal: base_terminal,
-            }) = written_name(base_node, &file.source).resolve(file)
-            else {
-                return;
-            };
-
-            if is_std_type_constructor(&base_path, &base_terminal, TRANSPARENT_UNION_WRAPPERS) {
-                for arg in &type_args {
-                    collect_collection_types_expr(arg, file, depth, out);
-                }
-                return;
-            }
-
-            if is_std_type_constructor(&base_path, &base_terminal, TRANSPARENT_FIRST_ARG_WRAPPERS) {
-                if let Some(first_arg) = type_args.first() {
-                    collect_collection_types_expr(first_arg, file, depth, out);
-                }
-                return;
-            }
-
-            push_collection_type(expr, file, out);
-
-            if depth == AnnotationTraversalDepth::CovariantPositions
-                && is_std_type_constructor_prefix(&base_path, &base_terminal)
-                && !is_concrete_mutable_collection_constructor(&base_path, &base_terminal)
-            {
-                match base_terminal.as_str() {
-                    terminal_name if SINGLE_ARG_COVARIANT_CONTAINERS.contains(&terminal_name) => {
-                        if let Some(first_arg) = type_args.first() {
-                            collect_collection_types_expr(first_arg, file, depth, out);
-                        }
-                    }
-                    TUPLE_CONSTRUCTOR | TYPING_TUPLE_CONSTRUCTOR => {
-                        for arg in &type_args {
-                            collect_collection_types_expr(arg, file, depth, out);
-                        }
-                    }
-                    TYPE_MAPPING | TYPE_CALLABLE => {
-                        if let Some(second_arg) = type_args.get(1) {
-                            collect_collection_types_expr(second_arg, file, depth, out);
-                        }
-                    }
-                    "Generator" | TYPE_COROUTINE => {
-                        if let Some(yield_arg) = type_args.first() {
-                            collect_collection_types_expr(yield_arg, file, depth, out);
-                        }
-                        if let Some(return_arg) = type_args.get(2) {
-                            collect_collection_types_expr(return_arg, file, depth, out);
-                        }
-                    }
-                    "AsyncGenerator" => {
-                        if let Some(yield_arg) = type_args.first() {
-                            collect_collection_types_expr(yield_arg, file, depth, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Appends the collection type that `expr` names to `out` if its path is not there yet.
-fn push_collection_type(expr: &Expr, file: &ParsedFile, out: &mut Vec<PythonCollectionType>) {
-    if let Some(collection) = collection_type_expr(expr, file)
-        && !out.iter().any(|seen| seen.path == collection.path)
-    {
-        out.push(collection);
-    }
+/// Collects the standard-library collection types in `type_node` across transparent wrappers and
+/// covariant generic positions, in source order and deduplicated by path, recording whether any
+/// occurrence appeared inside a covariant generic argument.
+///
+/// When the same collection path appears both at top level and inside a covariant generic argument
+/// (for example `list[int] | Mapping[str, list[int]]` or `tuple[tuple[int, ...], ...]`), the
+/// deduplicated entry sets [`AnnotationCollectionType::in_nested_covariant`] to `true`.
+#[must_use]
+pub fn collect_covariant_collection_types(
+    type_node: &AstNode<'_>,
+) -> Vec<AnnotationCollectionType> {
+    collect_collection_types_in_node(type_node, AnnotationTraversalDepth::CovariantPositions)
 }
 
 /// The standard-library collection type that `expression` (an identifier or a dotted attribute,
@@ -710,6 +640,131 @@ pub(in crate::code_lint::ast) fn collect_type_annotation_candidates<'a>(
         collect_python_candidates_expr(expr, file, &expression, &mut candidates);
     }
     candidates
+}
+
+fn collect_collection_types_in_node(
+    type_node: &AstNode<'_>,
+    depth: AnnotationTraversalDepth,
+) -> Vec<AnnotationCollectionType> {
+    let Some(expr) = find_expr(type_node) else {
+        return Vec::new();
+    };
+    let mut collection_types = Vec::new();
+    collect_collection_types_expr(expr, type_node.file, depth, false, &mut collection_types);
+    collection_types
+}
+
+/// Recursively collects the collection types named in `expr` according to `depth`, deduplicated
+/// by path and merging `in_nested_covariant` across repeated occurrences.
+fn collect_collection_types_expr(
+    expr: &Expr,
+    file: &ParsedFile,
+    depth: AnnotationTraversalDepth,
+    in_nested_covariant: bool,
+    out: &mut Vec<AnnotationCollectionType>,
+) {
+    match expr {
+        Expr::BinOp(bin_op) if bin_op.op == Operator::BitOr => {
+            collect_collection_types_expr(&bin_op.left, file, depth, in_nested_covariant, out);
+            collect_collection_types_expr(&bin_op.right, file, depth, in_nested_covariant, out);
+        }
+        Expr::Name(_) | Expr::Attribute(_) => {
+            push_collection_type(expr, file, in_nested_covariant, out);
+        }
+        Expr::Subscript(_) => {
+            let Some(GenericType {
+                base: base_node,
+                arguments: type_args,
+            }) = extract_generic_base_and_args(expr)
+            else {
+                return;
+            };
+            let Some(QualifiedName {
+                path: base_path,
+                terminal: base_terminal,
+            }) = written_name(base_node, &file.source).resolve(file)
+            else {
+                return;
+            };
+
+            if is_std_type_constructor(&base_path, &base_terminal, TRANSPARENT_UNION_WRAPPERS) {
+                for arg in &type_args {
+                    collect_collection_types_expr(arg, file, depth, in_nested_covariant, out);
+                }
+                return;
+            }
+
+            if is_std_type_constructor(&base_path, &base_terminal, TRANSPARENT_FIRST_ARG_WRAPPERS) {
+                if let Some(first_arg) = type_args.first() {
+                    collect_collection_types_expr(first_arg, file, depth, in_nested_covariant, out);
+                }
+                return;
+            }
+
+            push_collection_type(expr, file, in_nested_covariant, out);
+
+            if depth == AnnotationTraversalDepth::CovariantPositions
+                && is_std_type_constructor_prefix(&base_path, &base_terminal)
+                && !is_concrete_mutable_collection_constructor(&base_path, &base_terminal)
+            {
+                match base_terminal.as_str() {
+                    terminal_name if SINGLE_ARG_COVARIANT_CONTAINERS.contains(&terminal_name) => {
+                        if let Some(first_arg) = type_args.first() {
+                            collect_collection_types_expr(first_arg, file, depth, true, out);
+                        }
+                    }
+                    TUPLE_CONSTRUCTOR | TYPING_TUPLE_CONSTRUCTOR => {
+                        for arg in &type_args {
+                            collect_collection_types_expr(arg, file, depth, true, out);
+                        }
+                    }
+                    TYPE_MAPPING | TYPE_CALLABLE => {
+                        if let Some(second_arg) = type_args.get(1) {
+                            collect_collection_types_expr(second_arg, file, depth, true, out);
+                        }
+                    }
+                    "Generator" | TYPE_COROUTINE => {
+                        if let Some(yield_arg) = type_args.first() {
+                            collect_collection_types_expr(yield_arg, file, depth, true, out);
+                        }
+                        if let Some(return_arg) = type_args.get(2) {
+                            collect_collection_types_expr(return_arg, file, depth, true, out);
+                        }
+                    }
+                    "AsyncGenerator" => {
+                        if let Some(yield_arg) = type_args.first() {
+                            collect_collection_types_expr(yield_arg, file, depth, true, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Appends the collection type that `expr` names to `out`, or merges `in_nested_covariant` into
+/// an existing entry with the same path.
+fn push_collection_type(
+    expr: &Expr,
+    file: &ParsedFile,
+    in_nested_covariant: bool,
+    out: &mut Vec<AnnotationCollectionType>,
+) {
+    if let Some(collection) = collection_type_expr(expr, file) {
+        if let Some(seen) = out
+            .iter_mut()
+            .find(|seen| seen.collection.path == collection.path)
+        {
+            seen.in_nested_covariant |= in_nested_covariant;
+        } else {
+            out.push(AnnotationCollectionType {
+                collection,
+                in_nested_covariant,
+            });
+        }
+    }
 }
 
 /// The largest element count among the fixed-length tuple branches (`tuple[A, B]`, `Tuple[A, B]`)
@@ -1410,6 +1465,99 @@ mod tests {
             .collect();
         assert_eq!(sigs.len(), 1);
         assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::top_level_bare_list("def f(x: list): pass", &[("list", false)])]
+    #[case::top_level_list("def f(x: list[int]): pass", &[("list", false)])]
+    #[case::transparent_wrappers(
+        "def f(x: Annotated[Optional[list[int]], 'meta']): pass",
+        &[("list", false)]
+    )]
+    #[case::invariant_outer_not_recursed("def f(x: list[set[str]]): pass", &[("list", false)])]
+    #[case::nested_mapping_value(
+        "def f(x: Mapping[str, list[int]]): pass",
+        &[("Mapping", false), ("list", true)]
+    )]
+    #[case::nested_transparent_wrappers(
+        "def f(x: Mapping[str, Annotated[Optional[list[int]], 'meta'] | None]): pass",
+        &[("Mapping", false), ("list", true)]
+    )]
+    #[case::nested_union_right_branch(
+        "def f(x: Mapping[str, None | list[int]]): pass",
+        &[("Mapping", false), ("list", true)]
+    )]
+    #[case::nested_unsubscripted_name(
+        "def f(x: Mapping[str, list]): pass",
+        &[("Mapping", false), ("list", true)]
+    )]
+    #[case::dedup_top_level_twice_stays_false(
+        "def f(x: list[int] | list[str]): pass",
+        &[("list", false)]
+    )]
+    #[case::nested_callable_return(
+        "def f(x: Callable[[int], list[str]]): pass",
+        &[("list", true)]
+    )]
+    #[case::nested_generator_yield_and_return(
+        "def f(x: Generator[list[int], set[str], dict[str, int]]): pass",
+        &[("list", true), ("dict", true)]
+    )]
+    #[case::nested_async_generator_yield(
+        "def f(x: AsyncGenerator[list[int], set[str]]): pass",
+        &[("list", true)]
+    )]
+    #[case::dedup_top_then_nested(
+        "def f(x: list[int] | Mapping[str, list[int]]): pass",
+        &[("list", true), ("Mapping", false)]
+    )]
+    #[case::dedup_nested_then_top(
+        "def f(x: Mapping[str, list[int]] | list[int]): pass",
+        &[("Mapping", false), ("list", true)]
+    )]
+    #[case::dedup_nested_twice(
+        "def f(x: Mapping[str, list[int]] | Sequence[list[int]]): pass",
+        &[("Mapping", false), ("list", true), ("Sequence", false)]
+    )]
+    #[case::nested_same_path_tuple(
+        "def f(x: tuple[tuple[int, ...], ...]): pass",
+        &[("tuple", true)]
+    )]
+    #[case::nested_same_path_frozenset(
+        "def f(x: frozenset[frozenset[str]]): pass",
+        &[("frozenset", true)]
+    )]
+    #[case::top_level_tuple_holding_nested_list(
+        "def f(x: tuple[list[int], ...]): pass",
+        &[("tuple", false), ("list", true)]
+    )]
+    #[case::non_union_binop_ignored("def f(x: list[int] + dict[str, int]): pass", &[])]
+    fn test_collect_covariant_collection_types(
+        #[case] source: &str,
+        #[case] expected: &[(&str, bool)],
+    ) {
+        let file = ParsedFile::new(source, Language::Python);
+        let sigs = extract_function_signatures(&file);
+        let type_node = sigs[0].parameters[0]
+            .type_node
+            .as_ref()
+            .expect("param should be typed");
+        let actual: Vec<(String, bool)> = collect_covariant_collection_types(type_node)
+            .into_iter()
+            .map(|entry| (entry.collection.path, entry.in_nested_covariant))
+            .collect();
+        let expected: Vec<(String, bool)> = expected
+            .iter()
+            .map(|&(path, nested)| (path.to_owned(), nested))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_collect_covariant_collection_types_returns_empty_for_non_expr_node() {
+        let file = ParsedFile::new("pass", Language::Python);
+        let non_expr = AstNode::from_span(&file, crate::diagnostic::SourceSpan::new(0, 4));
+        assert_eq!(collect_covariant_collection_types(&non_expr), Vec::new());
     }
 
     /// Collects the top-level collection types of the annotation of the first parameter of the

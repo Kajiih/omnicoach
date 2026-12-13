@@ -7,9 +7,7 @@ use crate::code_lint::ast::python::{
     summarize_parameter_usages,
 };
 use crate::code_lint::contract::{CodeRule, RuleTarget};
-use crate::code_lint::policy::{
-    is_exempt_from_body_usage_rules, read_only_collection_replacements,
-};
+use crate::code_lint::policy::{is_exempt_from_body_usage_rules, read_only_parameter_replacements};
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
 use crate::rule_declaration::{
     Classification, Consensus, Declaration, Example, ImpactedQuality, Reference, RuleDoc,
@@ -21,7 +19,7 @@ use std::path::Path;
 const TEMPLATE: ViolationTemplate = violation_template! {
     summary: "Parameter `{name}` of `{function}` has annotation `{expression}`, which contains mutable collection type `{token}`, but `{function}` does not appear to mutate `{name}`.",
     rationale: "Annotating a read-only parameter as `MutableSequence`, `MutableMapping`, or `MutableSet` makes its type invariant and prevents callers from passing immutable collections such as `tuple` or `MappingProxyType`.",
-    suggestion: "Replace `{token}` in `{name}` with `{replacement}` if `{function}` is not meant to mutate `{name}`.",
+    suggestion: "Replace `{token}` in `{name}` with {replacement} if `{function}` is not meant to mutate `{name}`.",
 };
 
 /// The rule's declaration.
@@ -43,9 +41,10 @@ pub const RULE: CodeRule = CodeRule {
                 (`MutableSequence`, `MutableMapping` or `MutableSet`) that the function only reads,
                 never mutating, aliasing, returning or passing them to an unknown function.
                 Imposed signatures (`@override`, `@overload`, most dunder methods), stub bodies,
-                `@abstractmethod` declarations and `Protocol` methods are skipped. Once fixed,
-                `specific-collection-parameter` may suggest a still broader type for a parameter
-                that is only iterated."},
+                `@abstractmethod` declarations and `Protocol` methods are skipped. Suggests
+                `Iterable`, `Collection`, or `Sequence` directly for read-only `MutableSequence`
+                parameters based on body usage, and `Mapping` or `Set` for `MutableMapping` and
+                `MutableSet`."},
             why_is_this_bad: indoc::indoc! {r"
                 `MutableSequence`, `MutableMapping`, and `MutableSet` are invariant in their type
                 arguments and require a mutable container at call sites. Requiring
@@ -53,10 +52,10 @@ pub const RULE: CodeRule = CodeRule {
                 rejects `tuple[int, ...]`, `Sequence[int]`, and covariant subtypes (`list[bool]`),
                 and misleads callers into expecting in-place mutation.
 
-                Whether a function may mutate its argument is part of its contract: use `Sequence`,
-                `Mapping`, or `Set` (imported as `AbstractSet`) unless mutating the argument is the
-                point of the function. The mutation check is syntactic, so confirm that intent
-                before applying the suggested read-only type."},
+                Whether a function may mutate its argument is part of its contract: use `Iterable`,
+                `Collection`, `Sequence`, `Mapping`, or `Set` (imported as `AbstractSet`) unless
+                mutating the argument is the point of the function. The mutation check is syntactic,
+                so confirm that intent before applying the suggested read-only type."},
             when_to_allow: None,
             known_problems: Some(indoc::indoc! {r"
                 - A mutable type nested in another, such as `Sequence[MutableMapping[K, V]]`, is not
@@ -127,7 +126,8 @@ fn check_file(rule: &CodeRule, path: &Path, file: &ParsedFile, (): ()) -> Vec<Di
                 continue;
             }
             let token = PythonCollectionType::joined_paths(&matched);
-            let replacement = read_only_collection_replacements(&matched);
+            let replacement =
+                read_only_parameter_replacements(&matched, usage.collection_capability());
             let expression = type_node.text();
             diagnostics.push(rule.diagnostic_at_node(
                 path,
@@ -336,7 +336,10 @@ crate::test_utils::rule_test!(
 
                     def first_plus_sum(items: MutableSequence[int]) -> int:
                         return sum(value for value in items) + items[0]
-                " => "MutableSequence[int]",
+                " => {
+                    span: "MutableSequence[int]",
+                    suggestion: "with `collections.abc.Sequence` if",
+                },
 
                 readonly_sequence_methods => r"
                     from collections.abc import MutableSequence
@@ -350,14 +353,50 @@ crate::test_utils::rule_test!(
 
                     def inspect_mapping(counts: MutableMapping[str, int]) -> int:
                         return counts.get("a", 0) + len(counts.keys())
-                "# => "MutableMapping[str, int]",
+                "# => {
+                    span: "MutableMapping[str, int]",
+                    suggestion: "with `collections.abc.Mapping` if",
+                },
 
                 readonly_set_methods => r#"
                     from collections.abc import MutableSet
 
                     def inspect_set(tags: MutableSet[str]) -> bool:
                         return tags.isdisjoint({"skip"})
-                "# => "MutableSet[str]",
+                "# => {
+                    span: "MutableSet[str]",
+                    suggestion: "with `collections.abc.Set` if",
+                },
+
+                single_pass_mutable_sequence_suggests_iterable => r"
+                    from collections.abc import MutableSequence
+
+                    def total(items: MutableSequence[int]) -> int:
+                        return sum(items)
+                " => {
+                    span: "MutableSequence[int]",
+                    suggestion: "with `collections.abc.Iterable` if",
+                },
+
+                sized_mutable_sequence_suggests_collection => r"
+                    from collections.abc import MutableSequence
+
+                    def count_items(items: MutableSequence[int]) -> int:
+                        return len(items)
+                " => {
+                    span: "MutableSequence[int]",
+                    suggestion: "with `collections.abc.Collection` if",
+                },
+
+                non_stub_unused_mutable_sequence_suggests_ladder => r"
+                    from collections.abc import MutableSequence
+
+                    def ignore(items: MutableSequence[int]) -> int:
+                        return 0
+                " => {
+                    span: "MutableSequence[int]",
+                    suggestion: "with `collections.abc.Iterable` (single pass), `collections.abc.Collection` (`len`/`in`/multi-pass), or `collections.abc.Sequence` (indexing) if",
+                },
 
                 safe_readonly_builtins => r"
                     from collections.abc import MutableSequence

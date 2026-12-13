@@ -3,19 +3,24 @@
 use ruff_python_ast::Expr;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr};
 
-/// Methods that mutate a `list`, `dict` or `set` in place.
+/// Methods that mutate a `list`, `dict`, `set`, `deque`, or `OrderedDict` in place.
 pub(super) const MUTATING_METHODS: &[&str] = &[
     "append",
+    "appendleft",
     "extend",
+    "extendleft",
     "insert",
     "pop",
+    "popleft",
     "remove",
     "clear",
     "sort",
     "reverse",
+    "rotate",
     "update",
     "setdefault",
     "popitem",
+    "move_to_end",
     "add",
     "discard",
     "intersection_update",
