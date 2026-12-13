@@ -295,77 +295,9 @@ crate::test_utils::rule_test!(
                     first = cast("list[Node]", a)
                     second = cast("list[Node]", b)
                 "#,
-                repeated_typed_dict_keys_in_key_positions => r#"
-                    class TradeFillPayload(TypedDict):
-                        symbol: str
-                        price: float
-
-                    def build_fill(symbol: str, price: float) -> TradeFillPayload:
-                        return {"symbol": symbol, "price": price}
-
-                    def read_price(fill: TradeFillPayload) -> float:
-                        if "symbol" in fill:
-                            return fill.get("price", fill["price"])
-                        return fill["price"]
-                "#,
                 repeated_interpolated_fstrings => r#"
                     log(f"user {name} logged in")
                     log(f"user {name} logged in")
-                "#,
-                repeated_frozen_dataclass_field_names_in_object_setattr => r#"
-                    from collections.abc import Sequence
-                    from dataclasses import dataclass
-
-                    @dataclass(frozen=True)
-                    class BuyOrder:
-                        legs: Sequence[str]
-
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "legs", tuple(self.legs))
-
-                    @dataclass(frozen=True)
-                    class SellOrder:
-                        legs: Sequence[str]
-
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "legs", tuple(self.legs))
-                "#,
-                frozen_dataclass_field_name_matching_constant_skipped => r#"
-                    from collections.abc import Sequence
-                    from dataclasses import dataclass
-
-                    LEGS_KEY = "legs"
-
-                    @dataclass(frozen=True)
-                    class Order:
-                        legs: Sequence[str]
-
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "legs", tuple(self.legs))
-                "#,
-                frozen_dataclass_field_name_equal_to_single_value_literal => r#"
-                    from dataclasses import dataclass
-
-                    @dataclass(frozen=True)
-                    class Order:
-                        status: str
-
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "status", "status")
-                "#,
-                undecorated_frozen_subclass_field_name_skipped => r#"
-                    from dataclasses import dataclass
-
-                    @dataclass(frozen=True)
-                    class BaseOrder:
-                        legs: tuple[str, ...]
-
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "legs", tuple(self.legs))
-
-                    class ChildOrder(BaseOrder):
-                        def __post_init__(self) -> None:
-                            object.__setattr__(self, "legs", ())
                 "#,
                 known_gap_application_owned_identifiers => r#"
                     connect("primary-db")

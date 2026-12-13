@@ -1,19 +1,14 @@
 //! Python literal occurrences.
 
 use super::bindings::constant_assignment_value;
-use super::classes::{extract_classes, frozen_dataclass_field_inits_in, typed_dict_keys};
 use super::names::written_name;
 use crate::code_lint::ast::literals::{
     LiteralOccurrence, LiteralRole, LiteralValue, parse_float_literal, parse_integer_literal,
 };
 use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_ruff_range};
-use crate::diagnostic::SourceSpan;
-use ruff_python_ast::visitor::source_order::{
-    SourceOrderVisitor, walk_expr, walk_pattern, walk_stmt,
-};
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr, walk_stmt};
 use ruff_python_ast::{ExceptHandler, Expr, Stmt};
 use ruff_text_size::Ranged as _;
-use std::collections::HashSet;
 
 /// Calls whose first argument is the declared type's name (`TypeVar("T")`, `cast("Node", x)`).
 const TYPE_NAME_FIRST_ARGUMENT_CALLS: &[&str] = &[
@@ -26,24 +21,14 @@ const TYPE_NAME_FIRST_ARGUMENT_CALLS: &[&str] = &[
     "cast",
 ];
 
-/// Dictionary methods whose first argument is a key lookup (`d.get("k")`, `d.pop("k")`).
-const DICT_KEY_FIRST_ARGUMENT_METHODS: &[&str] = &["get", "pop", "setdefault"];
-
 /// Collects Python literal occurrences (see [`crate::code_lint::ast::collect_literal_occurrences`]).
 #[must_use]
 pub fn collect_literal_occurrences(file: &ParsedFile) -> Vec<LiteralOccurrence<'_>> {
     let Some(parsed) = file.py_module() else {
         return Vec::new();
     };
-    let classes = extract_classes(file);
-    let frozen_dataclass_field_name_spans = frozen_dataclass_field_inits_in(&classes)
-        .into_iter()
-        .map(|init| init.field_name_span)
-        .collect();
     let mut collector = LiteralOccurrenceCollector {
         file,
-        typed_dict_keys: typed_dict_keys(&classes),
-        frozen_dataclass_field_name_spans,
         in_constant_scope: true,
         out: Vec::new(),
     };
@@ -53,8 +38,6 @@ pub fn collect_literal_occurrences(file: &ParsedFile) -> Vec<LiteralOccurrence<'
 
 struct LiteralOccurrenceCollector<'a> {
     file: &'a ParsedFile,
-    typed_dict_keys: HashSet<String>,
-    frozen_dataclass_field_name_spans: HashSet<SourceSpan>,
     in_constant_scope: bool,
     out: Vec<LiteralOccurrence<'a>>,
 }
@@ -82,13 +65,7 @@ impl<'a> LiteralOccurrenceCollector<'a> {
                     .as_str(),
             )
         {
-            if let Expr::Attribute(attr) = call.func.as_ref()
-                && DICT_KEY_FIRST_ARGUMENT_METHODS.contains(&attr.attr.as_str())
-            {
-                self.visit_dict_key(first_arg);
-            } else {
-                self.visit_expr(first_arg);
-            }
+            self.visit_expr(first_arg);
         }
         for arg in args {
             self.visit_expr(arg);
@@ -96,16 +73,6 @@ impl<'a> LiteralOccurrenceCollector<'a> {
         for keyword in &call.arguments.keywords {
             self.visit_keyword(keyword);
         }
-    }
-
-    fn visit_dict_key(&mut self, expr: &'a Expr) {
-        if let Expr::StringLiteral(str_lit) = expr
-            && let [part] = str_lit.value.as_slice()
-            && self.typed_dict_keys.contains(part.as_str())
-        {
-            return;
-        }
-        self.visit_expr(expr);
     }
 
     fn visit_fstring(&mut self, fstr: &'a ruff_python_ast::ExprFString) {
@@ -217,37 +184,9 @@ impl<'a> SourceOrderVisitor<'a> for LiteralOccurrenceCollector<'a> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::Dict(dict) => {
-                for item in &dict.items {
-                    if let Some(key) = &item.key {
-                        self.visit_dict_key(key);
-                    }
-                    self.visit_expr(&item.value);
-                }
-                return;
-            }
-            Expr::Subscript(sub) => {
-                if written_name(&sub.value, &self.file.source).terminal != "Literal" {
-                    self.visit_expr(&sub.value);
-                    self.visit_dict_key(&sub.slice);
-                }
-                return;
-            }
-            Expr::Compare(cmp) => {
-                let mut operands = cmp.operands.iter();
-                if let Some(left) = operands.next() {
-                    if matches!(
-                        cmp.ops.first(),
-                        Some(ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)
-                    ) {
-                        self.visit_dict_key(left);
-                    } else {
-                        self.visit_expr(left);
-                    }
-                }
-                for comparator in operands {
-                    self.visit_expr(comparator);
-                }
+            Expr::Subscript(sub)
+                if written_name(&sub.value, &self.file.source).terminal == "Literal" =>
+            {
                 return;
             }
             Expr::Call(call) => {
@@ -277,12 +216,6 @@ impl<'a> SourceOrderVisitor<'a> for LiteralOccurrenceCollector<'a> {
                 return;
             }
             Expr::StringLiteral(str_lit) => {
-                if self
-                    .frozen_dataclass_field_name_spans
-                    .contains(&span_from_ruff_range(str_lit.range()))
-                {
-                    return;
-                }
                 for part in str_lit.value.as_slice() {
                     self.out.push(LiteralOccurrence {
                         node: AstNode::from_span(self.file, span_from_ruff_range(part.range())),
@@ -311,19 +244,6 @@ impl<'a> SourceOrderVisitor<'a> for LiteralOccurrenceCollector<'a> {
             _ => {}
         }
         walk_expr(self, expr);
-    }
-
-    fn visit_pattern(&mut self, pattern: &'a ruff_python_ast::Pattern) {
-        if let ruff_python_ast::Pattern::MatchMapping(mapping) = pattern {
-            for key in &mapping.keys {
-                self.visit_dict_key(key);
-            }
-            for sub_pattern in &mapping.patterns {
-                self.visit_pattern(sub_pattern);
-            }
-            return;
-        }
-        walk_pattern(self, pattern);
     }
 }
 
@@ -468,45 +388,28 @@ mod tests {
         "v = f('rx').cast('Node', 'vv')",
         &[("'rx'", Inline), ("'vv'", Inline)]
     )]
-    #[case::typed_dict_keys_skipped_only_in_dict_key_positions(
+    #[case::keys_collected_in_source_order(
         indoc::indoc! {r"
-            class Fill(TypedDict):
-                symbol: str
-                price: float
-            f = {'symbol': 'symbol', 'other': 'val'}
-            _ = f['price'], f.get('symbol', 'fb'), f.pop('price'), f.setdefault('symbol', 'df')
-            _ = 'price' in f, 'symbol' not in f, 'price' == 'other', get('symbol')
+            f = {'kx': 'vx'}
+            _ = f['sx'], f.get('gx'), 'ix' in f, 'lx' == 'rx'
             match f:
-                case {'symbol': _, 'other': 'mv'}:
+                case {'px': 'qx', 'py': _}:
                     pass
         "},
         &[
-            ("'symbol'", Inline),
-            ("'other'", Inline),
-            ("'val'", Inline),
-            ("'fb'", Inline),
-            ("'df'", Inline),
-            ("'price'", Inline),
-            ("'other'", Inline),
-            ("'symbol'", Inline),
-            ("'other'", Inline),
-            ("'mv'", Inline),
+            ("'kx'", Inline),
+            ("'vx'", Inline),
+            ("'sx'", Inline),
+            ("'gx'", Inline),
+            ("'ix'", Inline),
+            ("'lx'", Inline),
+            ("'rx'", Inline),
+            ("'px'", Inline),
+            ("'qx'", Inline),
+            ("'py'", Inline),
         ]
     )]
     #[case::interpolated_fstring_walked("print(f\"{row['st']} and\", f'plain')", &[("'st'", Inline), ("f'plain'", Inline)])]
-    #[case::frozen_dataclass_field_name_skipped_only_at_field_arg(
-        indoc::indoc! {r#"
-            from dataclasses import dataclass
-
-            @dataclass(frozen=True)
-            class Order:
-                status: str
-
-                def __post_init__(self) -> None:
-                    object.__setattr__(self, "status", 'status')
-        "#},
-        &[("'status'", Inline)],
-    )]
     #[case::imaginary_skipped("z = 2j", &[])]
     fn test_collect_literal_occurrences_python(
         #[case] source: &str,

@@ -53,9 +53,7 @@ pub struct LiteralOccurrence<'a> {
 /// Collects the literals in `file` that could be replaced by a named constant, in source order.
 ///
 /// Literals the language or type system requires (annotations, attributes, ABI strings, format
-/// strings, type-declaration names, in-file `TypedDict` keys in dictionary-key positions, field
-/// names in `object.__setattr__` inside `__init__`/`__post_init__` of a `@dataclass(frozen=True)`
-/// or an undecorated in-file subclass) and the parts of composite constant initializers are not
+/// strings, type-declaration names) and the parts of composite constant initializers are not
 /// collected.
 #[must_use]
 pub fn collect_literal_occurrences(file: &ParsedFile) -> Vec<LiteralOccurrence<'_>> {

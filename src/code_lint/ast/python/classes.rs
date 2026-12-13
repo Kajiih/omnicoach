@@ -617,39 +617,6 @@ pub fn extract_classes(file: &ParsedFile) -> Vec<PythonClassInfo<'_>> {
     visitor.classes
 }
 
-/// The field names declared by `TypedDict` classes in `classes`, including subclasses of an
-/// in-file `TypedDict`.
-#[must_use]
-pub(super) fn typed_dict_keys(classes: &[PythonClassInfo<'_>]) -> HashSet<String> {
-    classes
-        .iter()
-        .enumerate()
-        .filter(|&(index, class)| {
-            class.is_typed_dict()
-                || local_ancestors(classes, index)
-                    .into_iter()
-                    .any(|ancestor| classes[ancestor].is_typed_dict())
-        })
-        .flat_map(|(_, class)| {
-            class
-                .annotated_attributes()
-                .into_iter()
-                .map(|attribute| attribute.name)
-        })
-        .collect()
-}
-
-/// An `object.__setattr__(self, "<field>", <value>)` field initialization directly inside
-/// `__init__` or `__post_init__` of a frozen dataclass (or an undecorated in-file subclass that
-/// inherits frozen assignment), from [`frozen_dataclass_field_inits_in`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PythonFrozenFieldInit {
-    /// Byte span of the full `object.__setattr__(...)` call expression.
-    pub(super) call_span: SourceSpan,
-    /// Byte span of the second-argument string literal naming the initialized field.
-    pub(super) field_name_span: SourceSpan,
-}
-
 /// Collects byte spans of `object.__setattr__(<receiver>, "<field>", <value>)` calls directly
 /// inside `__init__` or `__post_init__` of a `@dataclass(frozen=True)` (or an undecorated in-file
 /// subclass that inherits frozen assignment without defining `__setattr__`) that target a
@@ -663,33 +630,21 @@ pub(super) struct PythonFrozenFieldInit {
 pub(in crate::code_lint) fn collect_frozen_dataclass_field_init_spans(
     file: &ParsedFile,
 ) -> Vec<SourceSpan> {
-    frozen_dataclass_field_inits_in(&extract_classes(file))
-        .into_iter()
-        .map(|init| init.call_span)
-        .collect()
-}
-
-/// Collects [`PythonFrozenFieldInit`] records across `classes` using an already-extracted class
-/// slice (symmetric with [`typed_dict_keys`]).
-#[must_use]
-pub(super) fn frozen_dataclass_field_inits_in(
-    classes: &[PythonClassInfo<'_>],
-) -> Vec<PythonFrozenFieldInit> {
-    let mut inits = Vec::new();
+    let classes = extract_classes(file);
+    let mut spans = Vec::new();
     for (index, class) in classes.iter().enumerate() {
-        if !is_frozen_class(classes, index) {
+        if !is_frozen_class(&classes, index) {
             continue;
         }
         let mut seen = HashSet::new();
         let mut fields = HashSet::new();
         class.collect_dataclass_fields(&mut seen, &mut fields);
-        for ancestor in local_ancestors(classes, index) {
+        for ancestor in local_ancestors(&classes, index) {
             classes[ancestor].collect_dataclass_fields(&mut seen, &mut fields);
         }
         if fields.is_empty() {
             continue;
         }
-        let file = class.name_node.file;
         for function_def in direct_function_definitions(&class.definition.body) {
             if function_def.is_async
                 || !matches!(
@@ -707,11 +662,11 @@ pub(super) fn frozen_dataclass_field_inits_in(
                 file,
                 &receiver,
                 &fields,
-                &mut inits,
+                &mut spans,
             );
         }
     }
-    inits
+    spans
 }
 
 /// Returns true if `classes[index]` inherits `@dataclass(frozen=True)` attribute protection: it
@@ -732,20 +687,20 @@ fn is_frozen_class(classes: &[PythonClassInfo<'_>], index: usize) -> bool {
 }
 
 /// Walks statements and expressions inside a frozen dataclass initializer body (stopping at
-/// nested `def`, `class`, `lambda`, and generator-expression boundaries) and records
+/// nested `def`, `class`, `lambda`, and generator-expression boundaries) and records the spans of
 /// `object.__setattr__(<receiver>, "<field>", <value>)` calls targeting a field in `fields`.
 fn collect_object_setattr_field_inits(
     body: &[Stmt],
     file: &ParsedFile,
     receiver: &str,
     fields: &HashSet<&str>,
-    out: &mut Vec<PythonFrozenFieldInit>,
+    out: &mut Vec<SourceSpan>,
 ) {
     struct FieldInitVisitor<'a, 'b> {
         file: &'a ParsedFile,
         receiver: &'a str,
         fields: &'b HashSet<&'a str>,
-        out: &'b mut Vec<PythonFrozenFieldInit>,
+        out: &'b mut Vec<SourceSpan>,
     }
 
     impl<'a> SourceOrderVisitor<'a> for FieldInitVisitor<'a, '_> {
@@ -759,15 +714,15 @@ fn collect_object_setattr_field_inits(
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
                 Expr::Lambda(_) | Expr::Generator(_) => return,
-                Expr::Call(call) => {
-                    if let Some(field_name_span) =
-                        object_setattr_field_name_span(call, self.file, self.receiver, self.fields)
-                    {
-                        self.out.push(PythonFrozenFieldInit {
-                            call_span: span_from_ruff_range(call.range()),
-                            field_name_span,
-                        });
-                    }
+                Expr::Call(call)
+                    if is_object_setattr_field_init(
+                        call,
+                        self.file,
+                        self.receiver,
+                        self.fields,
+                    ) =>
+                {
+                    self.out.push(span_from_ruff_range(call.range()));
                 }
                 _ => {}
             }
@@ -784,40 +739,78 @@ fn collect_object_setattr_field_inits(
     visitor.visit_body(body);
 }
 
-/// Returns the byte span of the field-name string literal when `call` is
-/// `object.__setattr__(<receiver>, "<field>", <value>)` with three positional non-starred
-/// arguments, no keyword arguments, and `"<field>"` in `fields`.
-fn object_setattr_field_name_span(
+/// Returns true if `call` is `object.__setattr__(<receiver>, "<field>", <value>)` with three
+/// positional non-starred arguments, no keyword arguments, and `"<field>"` in `fields`.
+fn is_object_setattr_field_init(
     call: &ruff_python_ast::ExprCall,
     file: &ParsedFile,
     receiver: &str,
     fields: &HashSet<&str>,
-) -> Option<SourceSpan> {
+) -> bool {
     if !call.arguments.keywords.is_empty() {
-        return None;
+        return false;
     }
     let [target, field_name, value] = call.arguments.args.as_ref() else {
-        return None;
+        return false;
     };
     if matches!(value, Expr::Starred(_)) {
-        return None;
+        return false;
     }
     let Expr::Name(target_name) = target else {
-        return None;
+        return false;
     };
     if target_name.id != receiver {
-        return None;
+        return false;
     }
     let Expr::StringLiteral(field_literal) = field_name else {
-        return None;
+        return false;
     };
     if !fields.contains(field_literal.value.to_str()) {
-        return None;
+        return false;
     }
     written_name(&call.func, &file.source)
         .resolve(file)
-        .filter(|name| OBJECT_SETATTR_PATHS.contains(&name.path.as_str()))
-        .map(|_| span_from_ruff_range(field_literal.range()))
+        .is_some_and(|name| OBJECT_SETATTR_PATHS.contains(&name.path.as_str()))
+}
+
+/// The indexes of the in-file ancestors of `classes[index]`, depth-first and left to right.
+///
+/// Each class of [`local_base_classes`], transitively, appears once: an approximation of the
+/// method resolution order as far as the file shows it.
+#[must_use]
+fn local_ancestors(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut pending: Vec<usize> = local_base_classes(classes, index)
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(next) = pending.pop() {
+        if !ancestors.contains(&next) {
+            ancestors.push(next);
+            pending.extend(local_base_classes(classes, next).into_iter().rev());
+        }
+    }
+    ancestors
+}
+
+/// The indexes in `classes` of the classes that the bases of `classes[index]` name, in base
+/// order. `classes` is in source order, as [`extract_classes`] returns it.
+///
+/// As at runtime, a base written as a simple name (optionally subscripted, `Base[T]`) refers to
+/// the last class of that name defined before the subclass. Dotted bases (`module.Base`),
+/// imported names and classes defined after the subclass are not resolved.
+#[must_use]
+fn local_base_classes(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
+    classes[index]
+        .bases
+        .iter()
+        .filter_map(|base| {
+            let name = base.unsubscripted_name();
+            classes[..index].iter().rposition(|candidate| {
+                candidate.name == name && candidate.is_visible_at(&classes[index])
+            })
+        })
+        .collect()
 }
 
 /// The first definition of a Python class attribute, from
@@ -897,46 +890,6 @@ enum EnclosingScope {
     Function(SourceSpan),
     /// Directly inside the `class` body at this byte span.
     Class(SourceSpan),
-}
-
-/// The indexes of the in-file ancestors of `classes[index]`, depth-first and left to right.
-///
-/// Each class of [`local_base_classes`], transitively, appears once: an approximation of the
-/// method resolution order as far as the file shows it.
-#[must_use]
-fn local_ancestors(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
-    let mut ancestors = Vec::new();
-    let mut pending: Vec<usize> = local_base_classes(classes, index)
-        .into_iter()
-        .rev()
-        .collect();
-    while let Some(next) = pending.pop() {
-        if !ancestors.contains(&next) {
-            ancestors.push(next);
-            pending.extend(local_base_classes(classes, next).into_iter().rev());
-        }
-    }
-    ancestors
-}
-
-/// The indexes in `classes` of the classes that the bases of `classes[index]` name, in base
-/// order. `classes` is in source order, as [`extract_classes`] returns it.
-///
-/// As at runtime, a base written as a simple name (optionally subscripted, `Base[T]`) refers to
-/// the last class of that name defined before the subclass. Dotted bases (`module.Base`),
-/// imported names and classes defined after the subclass are not resolved.
-#[must_use]
-fn local_base_classes(classes: &[PythonClassInfo<'_>], index: usize) -> Vec<usize> {
-    classes[index]
-        .bases
-        .iter()
-        .filter_map(|base| {
-            let name = base.unsubscripted_name();
-            classes[..index].iter().rposition(|candidate| {
-                candidate.name == name && candidate.is_visible_at(&classes[index])
-            })
-        })
-        .collect()
 }
 
 /// Walks `body` (without entering nested `Stmt::ClassDef`s) and records attribute names
@@ -1721,24 +1674,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn typed_dict_keys_reads_typed_dict_classes_and_local_subclasses() {
-        let source = indoc::indoc! {r"
-            import typing
-            class BaseFill(typing.TypedDict):
-                symbol: str
-            class TradeFill(BaseFill, total=False):
-                price: float
-            class RegularClass:
-                ignored: int
-        "};
-        let file = ParsedFile::new(source, Language::Python);
-        assert_eq!(
-            typed_dict_keys(&extract_classes(&file)),
-            HashSet::from(["symbol".to_owned(), "price".to_owned()])
-        );
-    }
-
     #[rstest::rstest]
     #[case::frozen_dataclass(
         indoc::indoc! {r"
@@ -1866,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_frozen_dataclass_field_inits_extracts_call_and_field_name_spans() {
+    fn test_collect_frozen_dataclass_field_init_spans_extracts_call_spans() {
         let source = indoc::indoc! {r#"
             from dataclasses import dataclass
             import builtins
@@ -1910,27 +1845,16 @@ mod tests {
                     object.__setattr__(self, "legs", (), "extra")
         "#};
         let file = ParsedFile::new(source, Language::Python);
-        let pairs: Vec<(&str, &str)> = frozen_dataclass_field_inits_in(&extract_classes(&file))
+        let calls: Vec<&str> = collect_frozen_dataclass_field_init_spans(&file)
             .into_iter()
-            .map(|init| {
-                (
-                    &source[init.call_span.start..init.call_span.end],
-                    &source[init.field_name_span.start..init.field_name_span.end],
-                )
-            })
+            .map(|span| &source[span.start..span.end])
             .collect();
         assert_eq!(
-            pairs,
+            calls,
             vec![
-                (r#"object.__setattr__(self, "legs", ())"#, r#""legs""#,),
-                (
-                    r#"object.__setattr__(self, "legs", tuple(self.legs))"#,
-                    r#""legs""#,
-                ),
-                (
-                    r#"builtins.object.__setattr__(self, "label", self.label.strip())"#,
-                    r#""label""#,
-                ),
+                r#"object.__setattr__(self, "legs", ())"#,
+                r#"object.__setattr__(self, "legs", tuple(self.legs))"#,
+                r#"builtins.object.__setattr__(self, "label", self.label.strip())"#,
             ]
         );
     }
