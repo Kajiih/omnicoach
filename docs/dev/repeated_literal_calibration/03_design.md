@@ -1,8 +1,9 @@
 # `repeated-literal` calibration: 03 Design
 
 > [!NOTE]
-> **Status: VALIDATED (lead, 2026-12-13).**
+> **Status: IMPLEMENTED (2026-12-13).** Validated by the lead; results in §8.
 > Implements the direction validated in [02_prototype_benchmark.md](02_prototype_benchmark.md): identifier-like strings stop counting, numbers keep their policy, and the suggestion text changes.
+> §3, §4, §6 and §7 describe the code before the implementation commits (§10) and the edits to it, so they quote contracts and name items those commits changed, removed or renamed.
 
 ## 1. Decisions
 
@@ -206,11 +207,20 @@ These use identifier-like strings that the shared predicate now skips. Switch th
 
 ## 8. Verification
 
-- **Standard checks:** `cargo fmt`, `cargo clippy --all-targets`, `cargo test`, and `omnicoach code` on the repository itself (`test_self_dogfooding_code_lint`), on each commit of §10.
-- **Mutation testing**, scoped to the changed functions with `cargo mutants --cap-lints=true -f <file> --re <functions> -- --lib`: the predicate with its identifier-like helper, and the refactored collector and class-model functions. The identifier-like helper needs cases on both sides of each character class so that no mutant survives.
-- **One-off replay.** Rerun the investigation's benchmark on the commit-1 binary. The benchmark scripts and corpus stay outside the repository because six corpus repositories are private ([01_understand.md](01_understand.md)).
-  - Expected: on the labelled findings, 42 of 49 genuine and 68 of 482 false-positive groups kept; on the holdout, 9 of 160 tautological and 0 of 53 schema-table constants re-flagged.
-  - The only allowed difference from the prototype's ASCII test: groups whose literal contains a non-ASCII identifier character (D2). The §4 difference arrives with commit 2 and is pinned by unit tests, not by the replay.
+- **Standard checks:** `cargo fmt`, `cargo clippy --all-targets`, `cargo test`, and `omnicoach code` on the repository itself (`test_self_dogfooding_code_lint`). Each commit of §10 passes them on its own.
+- **Mutation testing**, scoped to the changed functions with `cargo mutants --cap-lints=true -f <file> --re <functions> -- --lib`:
+  - The predicate and its identifier-like helper: 11 mutants, all caught.
+  - The refactored collector and class-model functions: 33 mutants, of which 29 were caught, 3 did not compile and 1 survived. The survivor is in an arm this change does not touch: the unary-minus guard of the Python collector, where no test applies another unary operator to a number.
+- **One-off replay.** The investigation's benchmark was rerun on the implementation. The benchmark scripts and corpus stay outside the repository because six corpus repositories are private ([01_understand.md](01_understand.md)).
+
+  | Measure | Prototype (ASCII) | Implementation |
+  | :--- | ---: | ---: |
+  | Genuine groups kept (of 49) | 42 | 42 |
+  | False-positive groups kept (of 482) | 68 | 68 |
+  | Holdout tautological constants re-flagged (of 160) | 9 | 9 |
+  | Holdout schema-table constants re-flagged (of 53) | 0 | 0 |
+
+  No group changed with the switch to Unicode identifier characters (D2) or with the removal of the two collector exemptions (§4): the consumer corpus holds no repeated non-ASCII string. On the non-ASCII sample of [02 §9](02_prototype_benchmark.md), the implementation reports 14 of the 4,771 groups that hold no space, punctuation or symbol. On the numeric holdout of [02 §7](02_prototype_benchmark.md), numbers behave as before the change: 185 of 231 repeated constants caught and 51 of 275 single-use constants merged.
 
 ## 9. Adopter impact
 

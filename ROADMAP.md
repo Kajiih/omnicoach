@@ -211,16 +211,18 @@ Candidates and known-gap follow-ups to prioritize, not commitments. Evaluated ca
     - **Intra-module vs. cross-file scope**: Evaluate whether purely intra-module `ScopeGraph` structure suffices, or whether cross-module caller/co-import clustering from `ProjectFacts` / `GraphIndex` (checking whether two groups in the same file are consumed by disjoint callers) and component-level aggregation produce substantially higher precision.
     - **Empirical calibration**: Profile candidate metrics across `omnicoach`, downstream Rust/Python repositories, and external corpora (`cpython`, `ripgrep`) before selecting rule boundaries, configuration options, and default thresholds.
 - **`repeated-literal` follow-ups** (Python, Rust):
-  - *False positives on literals that are right to repeat (Investigated → Design)*:
-    - **Status:** investigated on 20 consumer repositories ([01_understand.md](docs/dev/repeated_literal_calibration/01_understand.md)) and prototyped ([02_prototype_benchmark.md](docs/dev/repeated_literal_calibration/02_prototype_benchmark.md)).
-      - **Repositories not using omnicoach:** about 90% of finding groups are false positives, mostly vocabulary keys, data tables, and coincidental or formula numbers.
-      - **Repositories developed under the hook:** agents extracted 161 constants whose names only restate their values, leaving mixed named and inline styles.
-    - **Leading direction:**
-      - Exempt identifier-like strings (`[_\-a-zA-Z0-9]+`, SonarSource S1192): false-positive groups 482 → 68, genuine 49 → 42; on the untuned holdout, constants re-flagged 92 → 9.
-      - Keep grouping numbers by value. Slot-based grouping was rejected on a numeric holdout: it lost 43 of the 185 repeated constants the rule catches (23%) to avoid 17 false merges.
-      - Replace the suggestion text. It currently says to reuse an existing constant, which was wrong in every observed collision; the replacement names the fix per case (one meaning gets one name, a repeated expression gets a helper, coincidences stay apart). A blind 8-agent pilot hit the rubric ceiling under both texts, with fewer suppressions under the new one.
-    - **Next:** design (`03_design.md`). Known limitation to document: number noise on small and round values.
-    - **Accepted trade-off:** identifier-like values that a name would clarify are no longer reported: application-owned identifiers repeated in one file (`"TOTAL"`, `"primary-db"`; pass case `known_gap_application_owned_identifiers`), inline copies of a value that a constant already holds (pass case `known_gap_inline_copy_of_identifier_like_constant`), opaque values such as dates (pass case `known_gap_opaque_identifier_like_values`), and unpunctuated phrases in scripts written without spaces (pass case `known_gap_phrase_in_script_without_spaces`). See [02_prototype_benchmark.md](docs/dev/repeated_literal_calibration/02_prototype_benchmark.md) §5.
+  - *Literals that are right to repeat (Shipped; follow-ups open)*:
+    - **Shipped:** strings made only of identifier characters (`XID_Continue`) and `-` no longer count, numbers keep their policy, and the suggestion names the fix per case (one value gets one constant or the constant that already has that meaning, a repeated expression gets a helper, coincidences get separate constants). Evidence, benchmark and design: [01_understand.md](docs/dev/repeated_literal_calibration/01_understand.md), [02_prototype_benchmark.md](docs/dev/repeated_literal_calibration/02_prototype_benchmark.md), [03_design.md](docs/dev/repeated_literal_calibration/03_design.md).
+      - Measured on 20 consumer repositories: false-positive groups 482 → 68 with 42 of 49 genuine groups kept; on an untuned holdout that inlines extracted constants back, constants re-flagged 92 → 9.
+    - **Accepted trade-off:** identifier-like values that a name would clarify are no longer reported ([02_prototype_benchmark.md](docs/dev/repeated_literal_calibration/02_prototype_benchmark.md) §5):
+      - application-owned identifiers repeated in one file (`"TOTAL"`, `"primary-db"`; pass case `known_gap_application_owned_identifiers`);
+      - inline copies of a value that a constant already holds (pass case `known_gap_inline_copy_of_identifier_like_constant`). Reporting them was measured: it brings back only collisions with unrelated constants;
+      - opaque values such as dates, UUIDs and hashes (pass case `known_gap_opaque_identifier_like_values`);
+      - unpunctuated phrases in scripts written without spaces, such as Chinese, Japanese or Thai (pass case `known_gap_phrase_in_script_without_spaces`). On a sample of public code they are rare in libraries and common in its two applications ([02_prototype_benchmark.md](docs/dev/repeated_literal_calibration/02_prototype_benchmark.md) §9).
+    - **Open:**
+      - *Number noise on small and round values*: equal `3`, `4`, `12` or `1000` with unrelated meanings are still reported as one value. Slot-based grouping was rejected on a numeric holdout: it lost 43 of the 185 repeated constants the rule catches (23%) to avoid 17 false merges. A value-distinctiveness prior needs a fresh holdout before tuning.
+      - *Effect of the suggestion text*: a blind 8-agent pilot hit the rubric ceiling under both the old and the new text. A harder fixture (undocumented coincidences, vocabulary-like strings with punctuation) would measure it.
+      - *Attributes written inside `macro_rules!` bodies* (Rust): the collector skips attributes but cannot see them inside a macro body, so `#[serde(skip_serializing_if = "Option::is_none")]` repeated by a macro is flagged. One known adopter suppression.
   - *Cross-file literal and constant reuse (Investigate)*: The rule is file-scoped, so agents define the same vocabulary as separate file-local constants with drifting names.
     - Examples: adfontes `"title"` is `FIELD_TITLE` in two files and `TAG_TITLE` in two others; cohabity defines `CMD_STATUS` three times.
     - Investigate a project-level rule on `code_lint::project` that flags equal-valued constants playing the same role, defined in several modules of one component, and points to one owning module or typed vocabulary.
@@ -228,7 +230,8 @@ Candidates and known-gap follow-ups to prioritize, not commitments. Evaluated ca
   - *Values inside exempt macros* (Rust): the whole exempt macro (`assert_eq!`, `format!`, …) is skipped, so `assert_eq!(x, "expected value")` repeated in production code is not counted (pass case `known_gap_values_inside_exempt_macros`). Counting only value arguments needs per-macro knowledge of which arguments are format strings.
   - *Negative numbers as separate tokens* (Rust): inside a macro `token_tree` the sign is a bare `-` token, so the number is skipped rather than counted as `N` (pass case `known_gap_negative_numbers_in_macros`).
   - *Unpacked and chained constants* (Python): `A, B = 1, 2` and `A = B = 1` are not recognized as constant definitions; their values count as inline uses.
-  - *Typed template placeholders*: constants such as `CALLEE = "callee"` exist only to name a template placeholder once. A typed placeholder (enum or typed key) would remove them.
+  - *Non-UTF-8 byte strings merged*: `LiteralValue::Bytes` decodes byte literals with `String::from_utf8_lossy` ([ast/python/literals.rs](src/code_lint/ast/python/literals.rs), [ast/rust/literals.rs](src/code_lint/ast/rust/literals.rs)), so distinct values holding invalid UTF-8 (`b"\xffab cd"` and `b"\xfeab cd"`) map those bytes to `U+FFFD` and compare equal. Store raw bytes (`Vec<u8>`) so equality preserves them.
+  - *Constants that only restate their value in this repository*: constants such as `CALLEE = "callee"` (template placeholder names) were extracted to satisfy the rule before identifier-like strings stopped counting. They can be inlined, or replaced by a typed placeholder (enum or typed key).
   - *Multi-diagnostic `rule_test!` cases*: see "Rule test harness".
 - **Import alias conventions** (`import x as y`, `use x as y`):
   - *Context*: Naming rules (`single-letter-name`, `abbreviated-name`, `type-suffixed-name`, `primitive-duration`) skip all imports, including aliased imports.
@@ -335,6 +338,9 @@ Candidates and known-gap follow-ups to prioritize, not commitments. Evaluated ca
 
 ## 4. Reporting, CLI & Distribution
 
+- **`unicode-ident` version cap in `Cargo.toml`**:
+  - *Current*: [Cargo.toml](Cargo.toml) caps `unicode-ident = ">=1.0.24, <1.0.25"` (Unicode 17) while `ra-ap-rustc_lexer` 0.166's dependency `unicode-properties` has reached 0.1.5 (Unicode 18). Builds with `--locked` succeed against `Cargo.lock`, but `cargo install` without `--locked` fails `ra-ap-rustc_lexer`'s compile-time Unicode version check.
+  - *Target*: lift the `<1.0.25` upper bound and update `Cargo.lock` once verified against crates.io.
 - **Python source encodings (PEP 263)**:
   - *Current*: a Python file whose encoding declaration names a non-UTF-8 encoding (`# -*- coding: latin-1 -*-`) is reported as unreadable, as several CPython test files are.
   - *Target*: decode such files as declared, or report them as skipped rather than unreadable.
