@@ -1,6 +1,6 @@
 # Unordered Docstring Parameters: 03 Validation
 
-> **Status: COMPLETED (2026-12-11) — PASS (G1, G3, G4, G5 pass with `0 / 8,117` FP; G2 `2 / 2` TPs across `275` Google-style `Args:` sections — low volume reflects docstring style mix in sampled corpora).** Pre-registered in `fa262e1a` before running any detector over the corpora below.
+> **Status: COMPLETED (2026-12-11), NOT PURSUED (2026-12-13) — duplicates `pydoclint` `DOC104` (tracked upstream in Ruff [#12434](https://github.com/astral-sh/ruff/issues/12434) / PR [#23047](https://github.com/astral-sh/ruff/pull/23047)) and fell below the pre-registered G2 threshold (`2 / 8,117` documented functions, `0` FPs).** Pre-registered in `fa262e1a` before running any detector over the corpora below.
 
 This document pre-registers offline G2–G4 validation for `unordered-docstring-parameter` ([01_understand.md](01_understand.md)), following [validating_a_rule.md](../validating_a_rule.md). G1 redundancy and references are in [02_references.md](02_references.md).
 
@@ -70,10 +70,10 @@ Both `V1` and `V2` produced the exact same `2` hits, and both are genuine out-of
 
 ### 4.3 Gate Evaluation
 
-- **G1 (Non-redundancy):** **Pass** — Ruff `0.15.14` does not implement `DOC104` ([02_references.md](02_references.md)).
-- **G2 (Problem prevalence):** **`2 / 2` verified TPs (`0.73%` of Google-style `Args:` sections).** The absolute TP count (`2`) is below the pre-registered `≥ 5` threshold because `cpython`, `anyio`, and `starlette` predominantly use reST or prose docstrings rather than Google style (only `275` of `8,117` documented functions had Google-style `Args:` sections). Among Google-style `Args:` sections, real-world parameter-order drift occurs cleanly and unambiguously.
+- **G1 (Non-redundancy):** **Fail / Not pursued** — `pydoclint` `DOC104` already covers parameter-order parity, and Ruff tracks `DOC104` upstream ([astral-sh/ruff#12434](https://github.com/astral-sh/ruff/issues/12434), PR [#23047](https://github.com/astral-sh/ruff/pull/23047)). Because existing Google-style `Args:` sections are already expected to be complete (enforced by Ruff `D417` + `DOC102`), checking relative order on partial subsets is not a distinct user workflow worth duplicating `DOC104` in Omni ([02_references.md](02_references.md)).
+- **G2 (Problem prevalence):** **`2 / 2` verified TPs (`0.73%` of Google-style `Args:` sections, `0.025%` of `8,117` documented functions) — below the pre-registered `≥ 5` threshold.**
 - **G3 (Remedy):** **Pass** — reordering entries in the `Args:` section to match the `def` header is deterministic and lossless.
-- **G4 (Detection):** **Pass (`0` FPs across `8,117` documented functions, `0` parser artifacts).** Neither NumPy/reST docstrings, `*args` / `**kwargs` prefixes, nor indented sub-bullets triggered a single false positive. `V1` (per-section) and `V2` (cross-section) agreed on every function; **`V1` (per-section)** is strictly simpler and avoids flagging intentional `Args:` + `Keyword Args:` groupings if a function places keyword-only and regular parameters in separate sections.
-- **G5 (Mechanism):** **Pass** — non-blocking code warning (`Consensus::Unopinionated`), reusing existing `PythonDocstring::sections()` and `extract_function_signatures()` with zero new AST infrastructure.
+- **G4 (Detection):** **Pass (`0` FPs across `8,117` documented functions, `0` parser artifacts).** Neither NumPy/reST docstrings, `*args` / `**kwargs` prefixes, nor indented sub-bullets triggered a single false positive.
+- **G5 (Mechanism):** **Pass** — non-blocking code warning (`Consensus::Unopinionated`), reusing existing `PythonDocstring::sections()` and `extract_function_signatures()`.
 
-**Recommendation:** **PROCEED (`V1`, per-section relative order)**, noting the `2`-TP G2 sample-size caveat explicitly for user confirmation (with optional follow-up check on a Google-style-heavy repository if `≥ 5` TPs is desired before implementation).
+**Decision:** **NOT PURSUED** — recorded in [not_pursued_rules.md](../not_pursued_rules.md). Mechanical docstring-vs-signature parity (`D417`, `D420`, `DOC102`, `DOC104`, `DOC201`, `DOC402`, `DOC501`) belongs in Ruff and `pydoclint`, keeping Omni's docstring rules focused on semantic and cross-file MRO checks.

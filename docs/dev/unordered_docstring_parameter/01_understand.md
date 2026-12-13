@@ -1,6 +1,6 @@
 # Unordered Docstring Parameters: 01 Understand
 
-> **Status: VALIDATED (G1, G3–G5 pass with `0 / 8,117` FP; G2 `2 / 2` TPs across `275` Google-style `Args:` sections — see [03_validation.md](03_validation.md)).** G1 redundancy and primary sources are in [02_references.md](02_references.md).
+> **Status: NOT PURSUED (2026-12-13) — duplicates `pydoclint` `DOC104` (tracked upstream in Ruff [#12434](https://github.com/astral-sh/ruff/issues/12434), PR [#23047](https://github.com/astral-sh/ruff/pull/23047)) and fell below the G2 prevalence threshold (`2 / 8,117` documented functions).** See [02_references.md](02_references.md), [03_validation.md](03_validation.md), and [not_pursued_rules.md](../not_pursued_rules.md).
 
 ## 1. Problem
 
