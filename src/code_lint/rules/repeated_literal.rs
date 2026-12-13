@@ -20,8 +20,8 @@ const MIN_OCCURRENCES: CountOption = CountOption {
 
 const TEMPLATE: ViolationTemplate = violation_template! {
     summary: "Literal `{expression}` appears {count} times in this file.",
-    rationale: "A value copied inline has no name, and changing it means finding every copy: missing one silently desynchronizes the file.",
-    suggestion: "Extract `{expression}` into one named constant (or reuse the existing one) and reference it at every site.",
+    rationale: "Copies of one value drift apart when it changes: updating some and missing one silently desynchronizes the file.",
+    suggestion: "Extract `{expression}` into one constant named after its meaning, or reference the constant that already has that meaning; when the expression around it repeats too, extract that expression into a helper. Extract copies that are equal by coincidence into separate constants, each named after its meaning, and never reuse a constant that means something else.",
 };
 
 /// The rule's declaration.
@@ -59,16 +59,20 @@ pub const RULE: CodeRule<CountOption> = CodeRule {
                 copy. Missing one leaves the file silently inconsistent, and a search cannot tell
                 the copies of this value from an unrelated literal that happens to be equal.
 
-                Extract the value into one named constant and reference it at every site, or reuse
-                the constant that already holds it. In a Python `case` pattern, match an `Enum`
-                member or class constant by dotted name (`case Mode.READ:`): a bare name captures
-                any value instead of comparing. Vocabulary words such as keys, tags and flags are
-                not reported; when a typo in one of them would go unnoticed, declare a typed schema
-                (a `TypedDict`, a dataclass, a serde struct) or an `Enum`."#},
+                Extract the value into one named constant and reference it at every site, or
+                reference the constant that already holds it when it means the same thing. When the
+                expression around the literal repeats too, extract that expression into a helper.
+                In a Python `case` pattern, match an `Enum` member or class constant by dotted name
+                (`case Mode.READ:`): a bare name captures any value instead of comparing.
+                Vocabulary words such as keys, tags and flags are not reported; when a typo in one
+                of them would go unnoticed, declare a typed schema (a `TypedDict`, a dataclass, a
+                serde struct) or an `Enum`."#},
             when_to_allow: Some(indoc::indoc! {r"
-                Coincidentally equal literals that represent independent domain concepts; define a
-                separate named constant for each concept (`DEFAULT_PORT` and `BACKUP_PORT`) rather
-                than sharing one constant or suppressing the rule."}),
+                Literals that are equal by coincidence and mean different things. Keep them apart:
+                give each its own constant named after its meaning (`DEFAULT_PORT` and
+                `BACKUP_PORT`), or keep a copy inline with a suppression that states the
+                coincidence. Never share one constant between them or reuse a constant that means
+                something else."}),
             known_problems: Some(indoc::indoc! {r#"
                 - A negative number written as a bare `-` token inside a Rust macro, such as
                   `vec![-42]`, is skipped.
