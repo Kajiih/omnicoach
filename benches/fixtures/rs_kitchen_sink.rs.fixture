@@ -173,8 +173,8 @@ pub fn format_connection_tuple(
     let protocol_scheme = &primary_record.3;
 
     // omni:ignore[repeated-literal] -- benchmark suppression directive path
-    let status_label = "ready-for-dispatch";
-    let fallback_label = "ready-for-dispatch";
+    let status_label = "ready for dispatch";
+    let fallback_label = "ready for dispatch";
 
     format!(
         "{protocol_scheme}://{host_name}:{port_number}/{region_name} ({status_label}/{fallback_label})"

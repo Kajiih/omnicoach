@@ -155,31 +155,41 @@ pub(super) fn is_fake_class_name(name: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(|character: char| character.is_ascii_lowercase()))
 }
 
-/// True for literal values not worth naming.
+/// True for literal values that a name cannot make clearer.
 ///
-/// These are strings shorter than 2 characters or without an alphanumeric character (a `\` and
-/// the character after it count as one non-alphanumeric character); integers -1, 0, 1, 2; floats
-/// -1.0, 0.0, 1.0, 2.0.
+/// These are:
+/// - strings and byte strings without an alphanumeric character (a `\` and the character after
+///   it count as one non-alphanumeric character);
+/// - strings and byte strings made only of identifier characters and `-`, which name themselves
+///   (keys, tags and flags such as `batch_size` or `--dry-run`);
+/// - integers -1, 0, 1, 2 and floats -1.0, 0.0, 1.0, 2.0.
 #[must_use]
-pub fn is_trivial_literal(value: &LiteralValue) -> bool {
+pub fn is_self_explanatory_literal(value: &LiteralValue) -> bool {
     match value {
         LiteralValue::Str(content) | LiteralValue::Bytes(content) => {
-            let mut units = 0_usize;
             let mut has_alphanumeric = false;
             let mut characters = content.chars();
             while let Some(character) = characters.next() {
-                units += 1;
                 if character == '\\' {
                     characters.next();
                 } else if character.is_alphanumeric() {
                     has_alphanumeric = true;
                 }
             }
-            units < 2 || !has_alphanumeric
+            !has_alphanumeric || is_identifier_like(content)
         }
         LiteralValue::Int(value) => (-1..=2).contains(value),
         LiteralValue::Float(bits) => [-1.0, 0.0, 1.0, 2.0].contains(&f64::from_bits(*bits)),
     }
+}
+
+/// Returns true if every character of `content` is `-` or has the Unicode `XID_Continue`
+/// property, from which Python and Rust build identifiers: mainly letters, the combining marks
+/// that spell them, digits and `_`.
+fn is_identifier_like(content: &str) -> bool {
+    content
+        .chars()
+        .all(|character| character == '-' || unicode_ident::is_xid_continue(character))
 }
 
 /// The read-only `collections.abc` counterparts of `collection_types`, deduplicated in order and
@@ -378,8 +388,20 @@ mod tests {
     #[case::delimiter(LiteralValue::Str(", ".to_string()), true)]
     #[case::escaped_newline(LiteralValue::Str("\\n".to_string()), true)]
     #[case::escaped_crlf(LiteralValue::Bytes("\\r\\n".to_string()), true)]
-    #[case::short_word(LiteralValue::Str("jj".to_string()), false)]
+    #[case::short_word(LiteralValue::Str("jj".to_string()), true)]
     #[case::word_with_escape(LiteralValue::Str("a\\n".to_string()), false)]
+    #[case::snake_case_key(LiteralValue::Str("batch_size".to_string()), true)]
+    #[case::hyphenated_flag(LiteralValue::Str("--dry-run".to_string()), true)]
+    #[case::non_ascii_word(LiteralValue::Str("größe".to_string()), true)]
+    #[case::word_with_combining_marks(LiteralValue::Str("ศูนย์".to_string()), true)]
+    #[case::decomposed_accent(LiteralValue::Str("cafe\u{301}".to_string()), true)]
+    #[case::superscript_digits(LiteralValue::Str("²¹".to_string()), false)]
+    #[case::digit_string(LiteralValue::Str("500".to_string()), true)]
+    #[case::byte_word(LiteralValue::Bytes("GET".to_string()), true)]
+    #[case::words_with_space(LiteralValue::Str("a b".to_string()), false)]
+    #[case::dotted_name(LiteralValue::Str("a.b".to_string()), false)]
+    #[case::path(LiteralValue::Str("a/b".to_string()), false)]
+    #[case::prefix_with_colon(LiteralValue::Str("title: ".to_string()), false)]
     #[case::small_integer(LiteralValue::Int(-1), true)]
     #[case::integer_two(LiteralValue::Int(2), true)]
     #[case::integer_minus_two(LiteralValue::Int(-2), false)]
@@ -388,7 +410,7 @@ mod tests {
     #[case::float_two(LiteralValue::Float(2.0_f64.to_bits()), true)]
     #[case::half_float(LiteralValue::Float(0.5_f64.to_bits()), false)]
     #[case::raw_regex_class(LiteralValue::Str("\\\\s+".to_string()), false)]
-    fn test_is_trivial_literal(#[case] value: LiteralValue, #[case] expected: bool) {
-        assert_eq!(is_trivial_literal(&value), expected);
+    fn test_is_self_explanatory_literal(#[case] value: LiteralValue, #[case] expected: bool) {
+        assert_eq!(is_self_explanatory_literal(&value), expected);
     }
 }

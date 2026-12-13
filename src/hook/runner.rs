@@ -678,12 +678,12 @@ mod tests {
                 return x
 
             def check_status(status: str) -> bool:
-                return status == "settled"
+                return status == "payment settled"
         "#};
         std::fs::write(&file_path, initial_code).unwrap();
 
         let edit_code = indoc::indoc! {r#"
-            STATUS_SETTLED = "settled"
+            STATUS_SETTLED = "payment settled"
 
             def is_settled(status: str) -> bool:
                 return status == STATUS_SETTLED
@@ -702,7 +702,7 @@ mod tests {
 
         assert_eq!(outcome.warnings.len(), 1);
         assert_eq!(outcome.warnings[0].rule_name, "repeated-literal");
-        assert!(outcome.warnings[0].message.contains("\"settled\""));
+        assert!(outcome.warnings[0].message.contains("\"payment settled\""));
         assert!(
             !outcome
                 .warnings
@@ -760,21 +760,21 @@ mod tests {
         let file_path = temp_dir.path().join("billing.py");
         let initial_code = indoc::indoc! {r#"
             def old_first(status: str) -> bool:
-                return status == "settled"
+                return status == "payment settled"
 
             def old_second(status: str) -> bool:
-                return status == "settled"
+                return status == "payment settled"
 
             def check_status(status: str) -> bool:
-                return status == "settled"
+                return status == "payment settled"
         "#};
         std::fs::write(&file_path, initial_code).unwrap();
 
         let replacement_code = indoc::indoc! {r#"
-            STATUS_SETTLED = "settled"
+            STATUS_SETTLED = "payment settled"
 
             def check_status(status: str) -> bool:
-                return status == "settled"
+                return status == "payment settled"
         "#};
         let event = PreToolUseEvent {
             workspace_paths: vec![temp_dir.path().to_path_buf()],

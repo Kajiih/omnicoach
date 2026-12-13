@@ -6,7 +6,7 @@ use crate::code_lint::ast::{
     LiteralValue, ParsedFile, collect_comment_nodes, collect_literal_occurrences,
 };
 use crate::code_lint::contract::{CodeRule, ProjectCodeRule};
-use crate::code_lint::policy::is_trivial_literal;
+use crate::code_lint::policy::is_self_explanatory_literal;
 use crate::code_lint::project::{
     CONFIG_FILE_NAME, MemoryFileSource, ProjectConfig, ProjectContext, ProjectIndex, ProjectLayout,
 };
@@ -496,8 +496,9 @@ pub fn assert_rule_pass_input<R: TestableCodeRule>(
 pub enum RepeatCheck {
     /// The second copy is the code unchanged.
     SameCode,
-    /// The second copy's non-trivial literals get new values, so each copy forms its own
-    /// groups in rules that group equal literals across the file (`repeated-literal`).
+    /// The second copy's literals that are not self-explanatory get new values, so each copy
+    /// forms its own groups in rules that group equal literals across the file
+    /// (`repeated-literal`).
     DistinctLiterals,
 }
 
@@ -1267,10 +1268,10 @@ fn assert_repeated_spans(
     );
 }
 
-/// Returns `code` with every non-trivial literal rewritten in place, with the same byte length,
-/// to a value absent from `code`; `Err` when equal literals would no longer be equal, distinct
-/// ones no longer distinct, or a rewrite no longer parses (binary and octal digits, equal values
-/// spelled differently such as `0xFF` and `255`).
+/// Returns `code` with every literal that is not self-explanatory rewritten in place, with the
+/// same byte length, to a value absent from `code`; `Err` when equal literals would no longer be
+/// equal, distinct ones no longer distinct, or a rewrite no longer parses (binary and octal
+/// digits, equal values spelled differently such as `0xFF` and `255`).
 ///
 /// A string toggles the case of its first unescaped ASCII letter, or changes its first digit;
 /// a number changes its first digit after the sign and base prefix (see [`changed_digit`]).
@@ -1280,7 +1281,7 @@ fn with_distinct_literals(code: &str, lang: Language) -> Result<String, String> 
     let mut rewritten = code.to_owned();
     for occurrence in original_occurrences
         .iter()
-        .filter(|occurrence| !is_trivial_literal(&occurrence.value))
+        .filter(|occurrence| !is_self_explanatory_literal(&occurrence.value))
     {
         let text = occurrence.node.text();
         let offset = character_to_change(&text, &occurrence.value)
@@ -1312,7 +1313,7 @@ fn with_distinct_literals(code: &str, lang: Language) -> Result<String, String> 
         return Err("a rewritten literal no longer parses as a literal".to_owned());
     }
     for (index, (old, new)) in old_values.iter().zip(&new_values).enumerate() {
-        if !is_trivial_literal(old) && old_values.contains(&new) {
+        if !is_self_explanatory_literal(old) && old_values.contains(&new) {
             return Err(format!("the new value {new:?} already appears in the case"));
         }
         for (other_old, other_new) in old_values.iter().zip(&new_values).skip(index + 1) {
@@ -1365,8 +1366,8 @@ fn character_to_change(text: &str, value: &LiteralValue) -> Option<usize> {
     }
 }
 
-/// Returns a different digit: a decimal digit moves into `3..=9` so the number stays
-/// non-trivial (`0`/`1`/`2` and `9` become `3`, others increment), and a hex letter swaps
+/// Returns a different digit: a decimal digit moves into `3..=9` so the number never becomes
+/// self-explanatory (`0`/`1`/`2` and `9` become `3`, others increment), and a hex letter swaps
 /// within its pair (`a`/`b`, `c`/`d`, `e`/`f`).
 fn changed_digit(digit: char) -> char {
     match digit {
@@ -1500,7 +1501,8 @@ fn dummy_filename(lang: Language) -> &'static str {
 /// - Without `=> r#"..."#`, the whole snippet must be the flagged node. With it, the finding
 ///   must span exactly that inner slice (because `rule_test!` compares the flagged slice text
 ///   rather than its byte offset, a case asserting *which* of two occurrences is flagged must
-///   spell the two occurrences differently, such as `'fast'` vs. `"fast"` or `404u16` vs. `404`).
+///   spell the two occurrences differently, such as `'fast mode'` vs. `"fast mode"` or `404u16`
+///   vs. `404`).
 ///   Leading indentation of lines `2..N` is normalized,
 ///   so the slice can be written as a clean `indoc!` string.
 /// - The code is also run repeated twice in one file and must report both occurrences, so
@@ -2051,14 +2053,14 @@ mod tests {
     #[rstest::rstest]
     #[case::python_strings_and_numbers(
         Language::Python,
-        "f('ab', \"ab\", 1_000, -42, 0x1F, 9, 0.5, 2)",
-        "f('Ab', \"Ab\", 3_000, -52, 0x3F, 3, 3.5, 2)"
+        "f('a b', \"a b\", 1_000, -42, 0x1F, 9, 0.5, 2)",
+        "f('A b', \"A b\", 3_000, -52, 0x3F, 3, 3.5, 2)"
     )]
     #[case::python_hex_letter(Language::Python, "f(0xff)", "f(0xef)")]
     #[case::rust_suffix_and_escape(
         Language::Rust,
-        "fn f() { g(30u64, 30, \"\\nab\", b\"by\"); }",
-        "fn f() { g(40u64, 40, \"\\nAb\", b\"By\"); }"
+        "fn f() { g(30u64, 30, \"\\nab\", b\"b y\"); }",
+        "fn f() { g(40u64, 40, \"\\nAb\", b\"B y\"); }"
     )]
     fn test_with_distinct_literals_rewrites_in_place(
         #[case] lang: Language,
@@ -2069,9 +2071,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::new_value_already_present("f('ab', 'Ab')", "already appears")]
+    #[case::new_value_already_present("f('a.b', 'A.b')", "already appears")]
     #[case::equal_values_split("f(31, 0x1F)", "no longer compare")]
-    #[case::nothing_to_change("f('日本')", "no ASCII letter or digit")]
+    #[case::nothing_to_change("f('日本 語')", "no ASCII letter or digit")]
     #[case::binary_digit("f(0b11)", "no longer parses")]
     fn test_with_distinct_literals_rejects_ambiguous_cases(
         #[case] code: &str,

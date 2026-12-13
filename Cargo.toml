@@ -100,10 +100,9 @@ strum = { version = "0.28", features = ["derive"] }
 tagonomy = { path = "crates/tagonomy", version = "0.0.1" }
 thiserror = "2.0"
 toml = { version = "1.1", features = ["preserve_order"] }
-# Transitive cap, not imported: ra-ap-rustc_lexer 0.166 asserts at compile time that
-# unicode-ident and unicode-properties share a Unicode version, and unicode-ident >=1.0.25
-# is ahead of unicode-properties 0.1.4. Without it, `cargo install` without `--locked` fails.
-# Remove once ra_ap_syntax or unicode-properties catches up.
+# Imported by `code_lint::policy` for the `XID_Continue` property. The `<1.0.25` upper bound
+# keeps `unicode-ident` at Unicode 17 to match `Cargo.lock`'s `unicode-properties` 0.1.4;
+# lifting it requires updating `Cargo.lock`.
 unicode-ident = ">=1.0.24, <1.0.25"
 
 [dev-dependencies]

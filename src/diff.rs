@@ -157,7 +157,7 @@ fn get_git_diff(repo_root: &Path, rev: &str) -> Result<String, DiffError> {
     cmd.current_dir(repo_root).args([
         "-c",
         "core.quotepath=false",
-        "diff", // omni:ignore [repeated-literal] -- Git's subcommand, unrelated to Jujutsu's
+        "diff",
         "--src-prefix=a/",
         "--dst-prefix=b/",
         rev,
