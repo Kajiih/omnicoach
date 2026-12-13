@@ -1,0 +1,21 @@
+# Collection-Parameter Coaching UX: 02 References
+
+## 1. Python Type System and `collections.abc` Hierarchy
+
+- [Python `collections.abc` — Abstract Base Classes for Containers](https://docs.python.org/3/library/collections.abc.html) — Defines the read-only capability hierarchy (`Iterable` → `Collection` → `Sequence` / `Set` / `Mapping`) and exact method sets on `MutableSequence`, `MutableMapping`, and `MutableSet` (confirming `list.sort`, `deque.appendleft`/`popleft`, and `set.update` are concrete-only methods absent from the mutable ABCs).
+- [PEP 585: Type Hinting Generics In Standard Collections](https://peps.python.org/pep-0585/) — Establishes built-in generics (`list[T]`) and `collections.abc` parameter annotations (`Iterable[T]`, `Collection[T]`, `Sequence[T]`) as the standard modern Python syntax, deprecating `typing.List` / `typing.Sequence`.
+- [Python Typing Issue #256 (`python/typing#256`)](https://github.com/python/typing/issues/256) — Canonical discussion of `str` subclassing `Sequence[str]` in `typeshed` and Python's runtime data model (`isinstance("abc", Sequence) == True`), explaining why `Sequence[str]`, `Collection[str]`, and `Iterable[str]` all accept bare `str` in `mypy` and `pyright`.
+- [`hauntsaninja/useful_types` (`SequenceNotStr`)](https://github.com/hauntsaninja/useful_types) — Primary-source structural `Protocol` pattern (`SequenceNotStr[T]`) rejecting bare `str` statically in `mypy` and `pyright` without locking parameters to concrete `list[str]` or `tuple[str, ...]` (explicitly designed to be vendored when needed).
+
+## 2. Diagnostic Design, Specification Gaming, and Agent Evaluation
+
+- [Do Developers Read Compiler Error Messages? (Barik et al., ICSE 2017)](https://barik.net/publications/2017/icse17/) and [How Should Compilers Explain Problems to Developers? (Barik et al., ESEC/FSE 2018)](https://dl.acm.org/doi/10.1145/3236024.3236040) — Shows developers treat diagnostic text as a primary reasoning input and require Toulmin *rebuttals* (when a rule or suggestion does not apply) to avoid misapplied edits.
+- [Specification Gaming: The Flip Side of AI Ingenuity (Krakovna et al., DeepMind)](https://deepmind.google/discover/blog/specification-gaming-the-flip-side-of-ai-ingenuity/) — Motivates sealed behavioral + structural AST oracles over raw `exit 0` linter pass checks so bogus suppressions, broken mutations, and generator-exhaustion bugs are caught deterministically.
+- [The Preregistration Revolution (Nosek et al., PNAS 2018)](https://doi.org/10.1073/pnas.1708274114) and [Trustworthy Online Controlled Experiments (Kohavi, Tang & Xu, Cambridge 2020)](https://experimentguide.com/) — Motivates pre-registering hypotheses, primary metrics, guardrail metrics, and promotion thresholds before collecting trial outcomes.
+- [Adding Error Bars to Evals (Miller, 2024)](https://arxiv.org/abs/2411.00640) — Paired within-task comparisons across repeated agent rollouts to reduce variance and report confidence intervals on inter-arm deltas.
+
+## 3. Internal Prior Art and Architecture
+
+- [02_references_and_corpus_split.md](../agent_coaching/02_references_and_corpus_split.md), [03_double_blind_prototype_benchmark.md](../agent_coaching/03_double_blind_prototype_benchmark.md), and [04_ruledoc_and_taxonomy_benchmark.md](../agent_coaching/04_ruledoc_and_taxonomy_benchmark.md) — Established the double-blind isolation protocol, surfaced the `88%` two-hop widening cascade on `concrete-collection-parameter`, and validated `RuleDoc::when_to_allow`.
+- [rule_dependencies/01_understand.md](../rule_dependencies/01_understand.md) (§2.1, §3.1 F1, §3.3) — Formalizes the `Chain` relation across `concrete-collection-parameter` → `mutable-collection-parameter` → `specific-collection-parameter` and distinguishes introduced chains from revealed chains.
+- [ADR 012: Module Placement by Abstraction](../decisions/012_module_placement_by_abstraction.md) — Places pure AST usage facts (`ParameterUsage`, `UseRole::Mutated` vs. `UseRole::Escape`, `ParameterCollectionCapability`) in `CodeLintAst` ([parameter_usage.rs](../../../src/code_lint/ast/python/parameter_usage.rs), reusing `effects::MUTATING_METHODS` in [effects.rs](../../../src/code_lint/ast/python/effects.rs)), shared replacement formatting policy in `CodeLintPolicy`, and rule-specific presentation in `CodeLintRules`.
