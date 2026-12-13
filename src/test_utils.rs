@@ -121,6 +121,27 @@ pub enum PassCaseInput<'a> {
     Project(&'a [(&'a str, &'a str)]),
 }
 
+/// Expected properties of the single diagnostic emitted by a [`rule_test!`] or
+/// [`command_rule_test!`] `fail` case.
+#[derive(Debug, Clone, Copy)]
+pub struct FailExpectation<'a> {
+    /// Expected flagged source slice (defaults to the trimmed snippet or command when `None`).
+    pub span: Option<&'a str>,
+    /// Required non-empty substring of `diagnostic.message.summary`, if specified.
+    pub summary: Option<&'a str>,
+    /// Required non-empty substring of `diagnostic.message.suggestion`, if specified.
+    pub suggestion: Option<&'a str>,
+}
+
+impl FailExpectation<'_> {
+    /// Empty expectation that checks only the default trimmed source span.
+    pub const EMPTY: Self = Self {
+        span: None,
+        summary: None,
+        suggestion: None,
+    };
+}
+
 /// Input specification for a `fail` entry in [`rule_test!`].
 #[derive(Debug, Clone, Copy)]
 pub enum FailCaseInput<'a> {
@@ -128,8 +149,8 @@ pub enum FailCaseInput<'a> {
     Single {
         /// Source text of the snippet.
         code: &'a str,
-        /// Optional sub-slice spanned by the diagnostic (`None` means full trimmed `code`).
-        expected_snippet: Option<&'a str>,
+        /// Expected flagged span and optional summary/suggestion substrings.
+        expectation: FailExpectation<'a>,
     },
     /// A multi-file virtual project expected to produce one diagnostic on `target_path` and zero
     /// diagnostics on every sibling file.
@@ -138,8 +159,8 @@ pub enum FailCaseInput<'a> {
         files: &'a [(&'a str, &'a str)],
         /// Relative path of the file expected to report the diagnostic.
         target_path: &'a str,
-        /// Optional sub-slice of `target_path` spanned by the diagnostic.
-        expected_snippet: Option<&'a str>,
+        /// Expected flagged span on `target_path` and optional summary/suggestion substrings.
+        expectation: FailExpectation<'a>,
     },
 }
 
@@ -344,26 +365,6 @@ impl JjClient for FakeJjClient {
     }
 }
 
-/// Expected properties of the single diagnostic emitted by a [`command_rule_test!`] `fail` case.
-#[derive(Debug, Clone, Copy)]
-pub struct CommandFailExpectation<'a> {
-    /// Expected flagged source slice (defaults to `command_line.trim()` when `None`).
-    pub span: Option<&'a str>,
-    /// Required non-empty substring of `diagnostic.message.summary`, if specified.
-    pub summary: Option<&'a str>,
-    /// Required non-empty substring of `diagnostic.message.suggestion`, if specified.
-    pub suggestion: Option<&'a str>,
-}
-
-impl CommandFailExpectation<'_> {
-    /// Empty expectation that checks only the default trimmed command span.
-    pub const EMPTY: Self = Self {
-        span: None,
-        summary: None,
-        suggestion: None,
-    };
-}
-
 /// Executes `rule` on `command_line` in `context`, asserting that `command_line` is valid shell
 /// syntax.
 ///
@@ -523,7 +524,10 @@ pub fn assert_rule_fail<R: TestableCodeRule>(
         case_name,
         FailCaseInput::Single {
             code,
-            expected_snippet,
+            expectation: FailExpectation {
+                span: expected_snippet,
+                ..FailExpectation::EMPTY
+            },
         },
         repeat,
         overrides,
@@ -531,12 +535,13 @@ pub fn assert_rule_fail<R: TestableCodeRule>(
 }
 
 /// Asserts that a single-file or multi-file `fail` test case produces exactly one matching
-/// diagnostic on the target file (and zero diagnostics on sibling files), plus both occurrences
-/// when the target file's contents are repeated twice.
+/// diagnostic on the target file (and zero diagnostics on sibling files) whose span and message
+/// fields satisfy the case's [`FailExpectation`], plus both occurrences when the target file's
+/// contents are repeated twice.
 ///
 /// # Panics
-/// Panics if diagnostic count, `rule_name`, target file, normalized AST span slice, comment
-/// hygiene, or repeated-occurrence spans do not match.
+/// Panics if diagnostic count, `rule_name`, target file, normalized AST span slice,
+/// summary/suggestion substrings, comment hygiene, or repeated-occurrence spans do not match.
 #[track_caller]
 pub fn assert_rule_fail_input<R: TestableCodeRule>(
     rule: &R,
@@ -548,28 +553,28 @@ pub fn assert_rule_fail_input<R: TestableCodeRule>(
 ) {
     let declared = rule.declared_rule();
     let rule_name = declared.name.0;
+    let expectation = match input {
+        FailCaseInput::Single { expectation, .. } | FailCaseInput::Project { expectation, .. } => {
+            expectation
+        }
+    };
+    validate_fail_expectation(
+        &format!("rule_test! [{rule_name}] ({lang:?}) FAIL case '{case_name}'"),
+        expectation,
+    );
     match input {
-        FailCaseInput::Single {
-            code,
-            expected_snippet,
-        } => {
+        FailCaseInput::Single { code, expectation } => {
             let filename = dummy_filename(lang);
             let diags = run_code_rule(rule, code, filename, overrides);
-            let span = verify_single_diagnostic(
-                rule_name,
-                lang,
-                case_name,
-                code,
-                expected_snippet,
-                &diags,
-            );
+            let span =
+                verify_single_diagnostic(rule_name, lang, case_name, code, expectation, &diags);
             assert_no_comment_in_explanation_position(rule_name, lang, case_name, code, span.start);
             assert_every_occurrence_reported(rule, lang, case_name, code, span, repeat, overrides);
         }
         FailCaseInput::Project {
             files,
             target_path,
-            expected_snippet,
+            expectation,
         } => {
             assert_project_fail_input(
                 rule,
@@ -577,7 +582,7 @@ pub fn assert_rule_fail_input<R: TestableCodeRule>(
                 case_name,
                 files,
                 target_path,
-                expected_snippet,
+                expectation,
                 repeat,
                 overrides,
             );
@@ -634,7 +639,10 @@ pub fn assert_documented_examples<R: TestableCodeRule>(
                     FailCaseInput::Project {
                         files: &flagged_files,
                         target_path: example.path,
-                        expected_snippet: Some(example.flagged_span),
+                        expectation: FailExpectation {
+                            span: Some(example.flagged_span),
+                            ..FailExpectation::EMPTY
+                        },
                     },
                     repeat,
                     overrides,
@@ -745,12 +753,13 @@ pub fn assert_command_rule_fail(
     rule: &CommandRule,
     case_name: &str,
     command_line: &str,
-    expectation: CommandFailExpectation<'_>,
+    expectation: FailExpectation<'_>,
     context: &CommandContext,
     client: &dyn JjClient,
 ) {
     let rule_name = rule.declaration.name.0;
-    validate_command_fail_expectation(rule_name, case_name, expectation);
+    let case_label = format!("command_rule_test! [{rule_name}] FAIL case '{case_name}'");
+    validate_fail_expectation(&case_label, expectation);
     let diagnostics = run_command_rule(rule, command_line, context, client);
     let expected_slice = expectation.span.unwrap_or(command_line).trim();
 
@@ -788,7 +797,7 @@ pub fn assert_command_rule_fail(
             (Tip: if the flagged command is a sub-span of the test line, add `=> "..."` to specify the inner slice.)"#},
         rule_name, case_name, expected_slice, actual_slice,
     );
-    assert_command_message_matches(rule_name, case_name, diagnostic, expectation);
+    assert_message_matches(&case_label, diagnostic, expectation);
 
     let repeated = format!("{command_line}\n{command_line}");
     let second_offset = command_line.len() + 1;
@@ -828,9 +837,9 @@ pub fn assert_command_documented_examples(
             rule,
             DOCUMENTED_EXAMPLE_CASE,
             example.flagged,
-            CommandFailExpectation {
+            FailExpectation {
                 span: Some(example.flagged_span),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             context,
             client,
@@ -860,67 +869,6 @@ pub fn assert_command_documented_examples(
 }
 
 #[track_caller]
-fn validate_command_fail_expectation(
-    rule_name: &str,
-    case_name: &str,
-    expectation: CommandFailExpectation<'_>,
-) {
-    if let Some(expected_summary) = expectation.summary {
-        assert!(
-            !expected_summary.trim().is_empty(),
-            "command_rule_test! [{rule_name}] FAIL case '{case_name}': expected summary substring must not be empty",
-        );
-    }
-    if let Some(expected_suggestion) = expectation.suggestion {
-        assert!(
-            !expected_suggestion.trim().is_empty(),
-            "command_rule_test! [{rule_name}] FAIL case '{case_name}': expected suggestion substring must not be empty",
-        );
-    }
-}
-
-#[track_caller]
-fn assert_command_message_matches(
-    rule_name: &str,
-    case_name: &str,
-    diagnostic: &Diagnostic,
-    expectation: CommandFailExpectation<'_>,
-) {
-    if let Some(raw_summary) = expectation.summary {
-        let expected_summary = raw_summary.trim_end_matches(['\r', '\n']);
-        assert!(
-            diagnostic.message.summary.contains(expected_summary),
-            indoc::indoc! {"
-                command_rule_test! [{}] FAIL case '{}' summary substring mismatch:
-                Expected summary to contain:
-                {}
-                Actual summary:
-                {}"},
-            rule_name,
-            case_name,
-            expected_summary,
-            diagnostic.message.summary,
-        );
-    }
-    if let Some(raw_suggestion) = expectation.suggestion {
-        let expected_suggestion = raw_suggestion.trim_end_matches(['\r', '\n']);
-        assert!(
-            diagnostic.message.suggestion.contains(expected_suggestion),
-            indoc::indoc! {"
-                command_rule_test! [{}] FAIL case '{}' suggestion substring mismatch:
-                Expected suggestion to contain:
-                {}
-                Actual suggestion:
-                {}"},
-            rule_name,
-            case_name,
-            expected_suggestion,
-            diagnostic.message.suggestion,
-        );
-    }
-}
-
-#[track_caller]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal harness helper forwarding test context"
@@ -931,7 +879,7 @@ fn assert_project_fail_input<R: TestableCodeRule>(
     case_name: &str,
     files: &[(&str, &str)],
     target_path: &str,
-    expected_snippet: Option<&str>,
+    expectation: FailExpectation<'_>,
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
@@ -999,14 +947,8 @@ fn assert_project_fail_input<R: TestableCodeRule>(
         );
     }
     let diags = target_diags.expect("target_path verified present");
-    let span = verify_single_diagnostic(
-        rule_name,
-        lang,
-        case_name,
-        target_code,
-        expected_snippet,
-        &diags,
-    );
+    let span =
+        verify_single_diagnostic(rule_name, lang, case_name, target_code, expectation, &diags);
     assert_no_comment_in_explanation_position(rule_name, lang, case_name, target_code, span.start);
     assert_every_occurrence_reported_in_project(
         rule,
@@ -1072,10 +1014,10 @@ fn verify_single_diagnostic(
     lang: Language,
     case_name: &str,
     code: &str,
-    expected_snippet: Option<&str>,
+    expectation: FailExpectation<'_>,
     diags: &[Diagnostic],
 ) -> std::ops::Range<usize> {
-    let expected_slice = expected_snippet.unwrap_or(code).trim();
+    let expected_slice = expectation.span.unwrap_or(code).trim();
     let [diagnostic] = diags else {
         panic!(
             indoc::indoc! {"
@@ -1112,6 +1054,8 @@ fn verify_single_diagnostic(
             (Tip: if the flagged AST node is a sub-expression of the test code, add `=> r#"..."#` to specify the inner slice.)"##},
         rule_name, lang, case_name, expected_slice, actual_slice,
     );
+    let case_label = format!("rule_test! [{rule_name}] ({lang:?}) FAIL case '{case_name}'");
+    assert_message_matches(&case_label, diagnostic, expectation);
 
     diagnostic.location.span.start..diagnostic.location.span.end
 }
@@ -1456,12 +1400,97 @@ fn normalize_span_indentation(code: &str, span_start: usize, raw_slice: &str) ->
     normalized
 }
 
+#[track_caller]
+fn validate_fail_expectation(case_label: &str, expectation: FailExpectation<'_>) {
+    if let Some(expected_summary) = expectation.summary {
+        assert!(
+            !expected_summary.trim().is_empty(),
+            "{case_label}: expected summary substring must not be empty",
+        );
+    }
+    if let Some(expected_suggestion) = expectation.suggestion {
+        assert!(
+            !expected_suggestion.trim().is_empty(),
+            "{case_label}: expected suggestion substring must not be empty",
+        );
+    }
+}
+
+#[track_caller]
+fn assert_message_matches(
+    case_label: &str,
+    diagnostic: &Diagnostic,
+    expectation: FailExpectation<'_>,
+) {
+    if let Some(raw_summary) = expectation.summary {
+        let expected_summary = raw_summary.trim_end_matches(['\r', '\n']);
+        assert!(
+            diagnostic.message.summary.contains(expected_summary),
+            indoc::indoc! {"
+                {} summary substring mismatch:
+                Expected summary to contain:
+                {}
+                Actual summary:
+                {}"},
+            case_label,
+            expected_summary,
+            diagnostic.message.summary,
+        );
+    }
+    if let Some(raw_suggestion) = expectation.suggestion {
+        let expected_suggestion = raw_suggestion.trim_end_matches(['\r', '\n']);
+        assert!(
+            diagnostic.message.suggestion.contains(expected_suggestion),
+            indoc::indoc! {"
+                {} suggestion substring mismatch:
+                Expected suggestion to contain:
+                {}
+                Actual suggestion:
+                {}"},
+            case_label,
+            expected_suggestion,
+            diagnostic.message.suggestion,
+        );
+    }
+}
+
 fn dummy_filename(lang: Language) -> &'static str {
     match lang {
         Language::Python => "test.py",
         Language::Rust => "test.rs",
     }
 }
+
+/// Shared [`FailExpectation`] constructor for [`rule_test!`] and [`command_rule_test!`].
+///
+/// Uses an exact 3-field struct-literal arm before the general `..EMPTY` arm so supplying all
+/// three fields avoids `clippy::needless_update` while duplicate fields remain a compile error
+/// (`E0062`).
+macro_rules! fail_expectation {
+    () => {
+        $crate::test_utils::FailExpectation::EMPTY
+    };
+    ($snippet:literal) => {
+        $crate::test_utils::FailExpectation {
+            span: Some(indoc::indoc! { $snippet }),
+            ..$crate::test_utils::FailExpectation::EMPTY
+        }
+    };
+    ({ $f1:ident : $v1:literal, $f2:ident : $v2:literal, $f3:ident : $v3:literal $(,)? }) => {
+        $crate::test_utils::FailExpectation {
+            $f1: Some(indoc::indoc! { $v1 }),
+            $f2: Some(indoc::indoc! { $v2 }),
+            $f3: Some(indoc::indoc! { $v3 }),
+        }
+    };
+    ({ $( $field:ident : $val:literal ),+ $(,)? }) => {
+        $crate::test_utils::FailExpectation {
+            $( $field: Some(indoc::indoc! { $val }), )+
+            ..$crate::test_utils::FailExpectation::EMPTY
+        }
+    };
+}
+pub(crate) use fail_expectation;
 
 /// Declarative macro generating the complete `#[cfg(test)] mod tests` suite for a [`CodeRule`]
 /// or [`ProjectCodeRule`].
@@ -1498,11 +1527,13 @@ fn dummy_filename(lang: Language) -> &'static str {
 ///   that would need them are nested flagged constructs (a `def` inside a nested `def` in
 ///   `nested-function`) and rules reporting every occurrence inside one node. Per-scope
 ///   aggregation fits when each case sits in its own scope (`repeated-index-access`).
-/// - Without `=> r#"..."#`, the whole snippet must be the flagged node. With it, the finding
+/// - Without `=> ...`, the whole snippet must be the flagged node. With `=> r#"..."#`, the finding
 ///   must span exactly that inner slice (because `rule_test!` compares the flagged slice text
 ///   rather than its byte offset, a case asserting *which* of two occurrences is flagged must
 ///   spell the two occurrences differently, such as `'fast mode'` vs. `"fast mode"` or `404u16`
-///   vs. `404`).
+///   vs. `404`). With `=> { span: "...", summary: "...", suggestion: "..." }` (or `("path", { ... })`
+///   for multi-file project cases), `span` defaults to the trimmed snippet when omitted, and
+///   `summary` / `suggestion` assert non-empty substring containment on the emitted diagnostic.
 ///   Leading indentation of lines `2..N` is normalized,
 ///   so the slice can be written as a clean `indoc!` string.
 /// - The code is also run repeated twice in one file and must report both occurrences, so
@@ -1552,17 +1583,17 @@ macro_rules! rule_test {
     (@pass_input $code:literal) => {
         $crate::test_utils::PassCaseInput::Single(indoc::indoc! { $code })
     };
-    (@fail_input { $( $rel_path:literal => $file_code:literal ),+ $(,)? }, ( $target_path:literal, $snippet:literal $(,)? )) => {
+    (@fail_input { $( $rel_path:literal => $file_code:literal ),+ $(,)? }, ( $target_path:literal, $expectation:tt $(,)? )) => {
         $crate::test_utils::FailCaseInput::Project {
             files: &[ $( ($rel_path, indoc::indoc! { $file_code }) ),+ ],
             target_path: $target_path,
-            expected_snippet: Some(indoc::indoc! { $snippet }),
+            expectation: $crate::test_utils::fail_expectation!($expectation),
         }
     };
-    (@fail_input $code:literal $( , $snippet:literal )?) => {
+    (@fail_input $code:literal $( , $expectation:tt )?) => {
         $crate::test_utils::FailCaseInput::Single {
             code: indoc::indoc! { $code },
-            expected_snippet: None $( .or(Some(indoc::indoc! { $snippet })) )?,
+            expectation: $crate::test_utils::fail_expectation!($( $expectation )?),
         }
     };
     ($rule:expr, repeat: $repeat:ident, { $($body:tt)* }) => {
@@ -1701,21 +1732,6 @@ pub(crate) use rule_test;
 ///   (optional, defaults to the trimmed command line) and non-empty substring containment on
 ///   `diagnostic.message.summary` / `diagnostic.message.suggestion`.
 macro_rules! command_rule_test {
-    (@fail_expectation) => {
-        $crate::test_utils::CommandFailExpectation::EMPTY
-    };
-    (@fail_expectation $snippet:literal) => {
-        $crate::test_utils::CommandFailExpectation {
-            span: Some(indoc::indoc! { $snippet }),
-            ..$crate::test_utils::CommandFailExpectation::EMPTY
-        }
-    };
-    (@fail_expectation { $( $field:ident : $val:literal ),+ $(,)? }) => {
-        $crate::test_utils::CommandFailExpectation {
-            $( $field: Some(indoc::indoc! { $val }), )+
-            ..$crate::test_utils::CommandFailExpectation::EMPTY
-        }
-    };
     (
         @parse $rule:ident,
         jj: (),
@@ -1838,13 +1854,13 @@ macro_rules! command_rule_test {
                 #[case::$fail_name(
                     stringify!($fail_name),
                     indoc::indoc! { $fail_cmd },
-                    $crate::test_utils::command_rule_test!(@fail_expectation $( $fail_expect )?),
+                    $crate::test_utils::fail_expectation!($( $fail_expect )?),
                 )]
             )+
             fn fail(
                 #[case] case_name: &str,
                 #[case] command_line: &str,
-                #[case] expectation: $crate::test_utils::CommandFailExpectation<'_>,
+                #[case] expectation: $crate::test_utils::FailExpectation<'_>,
             ) {
                 let client = fake_jj_client();
                 let context = command_context();
@@ -1877,7 +1893,14 @@ mod tests {
     use crate::code_lint::contract::RuleTarget;
     use crate::diagnostic::{RuleName, ViolationTemplate, violation_template};
     use crate::rule_declaration::{
-        Classification, CommandExample, Consensus, ImpactedQuality, ProjectExample, RuleDoc, Topic,
+        Classification, CommandExample, Consensus, Example, ImpactedQuality, ProjectExample,
+        RuleDoc, Topic,
+    };
+
+    const CODE_TEST_TEMPLATE: ViolationTemplate = violation_template! {
+        summary: "Identifier `{name}` is disallowed.",
+        rationale: "Test rationale for code rule harness.",
+        suggestion: "Rename `{name}` to a clean identifier.",
     };
 
     const PROJECT_TEST_TEMPLATE: ViolationTemplate = violation_template! {
@@ -1980,6 +2003,76 @@ mod tests {
             .collect()
     }
 
+    fn check_dummy_code_rule(
+        rule: &CodeRule,
+        path: &Path,
+        file: &ParsedFile,
+        (): (),
+    ) -> Vec<Diagnostic> {
+        let needle = "forbidden";
+        file.source_text()
+            .match_indices(needle)
+            .map(|(start, _)| {
+                let span = crate::diagnostic::SourceSpan::new(start, start + needle.len());
+                rule.declaration.render_diagnostic_for_lang(
+                    file.lang(),
+                    &[("name", needle)],
+                    file.to_source_location(path, span),
+                )
+            })
+            .collect()
+    }
+
+    const DUMMY_CODE_RULE: CodeRule = CodeRule {
+        declaration: Declaration {
+            name: RuleName("dummy-code-rule"),
+            template: &CODE_TEST_TEMPLATE,
+            languages: &[Language::Python],
+            options: RuleOptions::code_rule(()),
+            classification: Classification {
+                topics: &[Topic::STATIC_TYPING],
+                consensus: Consensus::Opinionated,
+                impacted_quality: ImpactedQuality::Maintainability,
+            },
+            doc: RuleDoc {
+                summary: "Flags forbidden identifiers.",
+                what_it_does: "Flags forbidden identifiers.",
+                why_is_this_bad: "Forbidden identifiers are for harness tests.",
+                when_to_allow: None,
+                known_problems: None,
+                references: &[],
+                examples: &[Example {
+                    language: Language::Python,
+                    flagged: "forbidden = 1",
+                    flagged_span: "forbidden",
+                    fixed: "allowed = 1",
+                }],
+            },
+        },
+        target: RuleTarget::All,
+        check: check_dummy_code_rule,
+    };
+
+    crate::test_utils::rule_test!(
+        single_rule_harness: DUMMY_CODE_RULE,
+        {
+            Python => {
+                pass: [
+                    allowed_identifier => "allowed = 1",
+                ],
+                fail: [
+                    forbidden_full_snippet => "forbidden",
+                    forbidden_span_only => "forbidden = 1" => "forbidden",
+                    forbidden_with_all_three_fields => "forbidden = 1" => {
+                        span: "forbidden",
+                        summary: "Identifier `forbidden` is disallowed.",
+                        suggestion: "Rename `forbidden` to a clean identifier.",
+                    },
+                ],
+            },
+        }
+    );
+
     const DUMMY_PROJECT_RULE: ProjectCodeRule = ProjectCodeRule {
         declaration: Declaration {
             name: RuleName("dummy-project-rule"),
@@ -2045,6 +2138,19 @@ mod tests {
                                 pass
                         ",
                     } => ("pkg/service.py", "Base"),
+                    shadows_imported_class_with_message_expectation => {
+                        "pkg/base.py" => "class Base: pass",
+                        "pkg/service.py" => "
+                            from pkg.base import Base
+
+                            class Base:
+                                pass
+                        ",
+                    } => ("pkg/service.py", {
+                        span: "Base",
+                        summary: "Class `Base` shadows imported class `Base`.",
+                        suggestion: "Rename `Base`.",
+                    }),
                 ],
             },
         }
@@ -2146,9 +2252,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "summary_mismatch",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 summary: Some("nonexistent summary text"),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2164,9 +2270,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "suggestion_mismatch",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 suggestion: Some("wrong suggestion text"),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2182,9 +2288,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "span_mismatch",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 span: Some("dummy"),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2200,9 +2306,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "empty_summary",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 summary: Some(""),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2218,9 +2324,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "whitespace_summary",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 summary: Some("  \n "),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2236,9 +2342,9 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "empty_suggestion",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 suggestion: Some(""),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
@@ -2253,13 +2359,150 @@ mod tests {
             &DUMMY_COMMAND_RULE,
             "multiline_closing_newline",
             "dummy arg",
-            CommandFailExpectation {
+            FailExpectation {
                 summary: Some("Dummy `dummy` flagged.\n"),
                 suggestion: Some("Replace `dummy` with a clean alternative.\n"),
-                ..CommandFailExpectation::EMPTY
+                ..FailExpectation::EMPTY
             },
             &context,
             &client,
+        );
+    }
+
+    #[test]
+    fn test_fail_expectation_macro_supports_partial_and_all_three_fields() {
+        let context = CommandContext::new(".");
+        let client = FakeJjClient::from_entries(&[]);
+        assert_command_rule_fail(
+            &DUMMY_COMMAND_RULE,
+            "partial_fields",
+            "dummy arg",
+            crate::test_utils::fail_expectation!({
+                span: "dummy arg",
+                suggestion: "Replace `dummy`",
+            }),
+            &context,
+            &client,
+        );
+        assert_command_rule_fail(
+            &DUMMY_COMMAND_RULE,
+            "all_three_fields",
+            "dummy arg",
+            crate::test_utils::fail_expectation!({
+                span: "dummy arg",
+                summary: "Dummy `dummy` flagged.",
+                suggestion: "Replace `dummy`",
+            }),
+            &context,
+            &client,
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "rule_test! [dummy-project-rule] (Python) FAIL case 'project_summary_mismatch' summary substring mismatch"
+    )]
+    fn test_assert_rule_fail_input_project_panics_on_summary_mismatch() {
+        let service_code = indoc::indoc! {r"
+            from pkg.base import Base
+
+            class Base:
+                pass
+        "};
+        assert_rule_fail_input(
+            &DUMMY_PROJECT_RULE,
+            Language::Python,
+            "project_summary_mismatch",
+            FailCaseInput::Project {
+                files: &[
+                    ("pkg/base.py", "class Base: pass"),
+                    ("pkg/service.py", service_code),
+                ],
+                target_path: "pkg/service.py",
+                expectation: FailExpectation {
+                    span: Some("Base"),
+                    summary: Some("nonexistent summary text"),
+                    ..FailExpectation::EMPTY
+                },
+            },
+            RepeatCheck::SameCode,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "rule_test! [dummy-code-rule] (Python) FAIL case 'single_suggestion_mismatch' suggestion substring mismatch"
+    )]
+    fn test_assert_rule_fail_input_single_panics_on_suggestion_mismatch() {
+        assert_rule_fail_input(
+            &DUMMY_CODE_RULE,
+            Language::Python,
+            "single_suggestion_mismatch",
+            FailCaseInput::Single {
+                code: "forbidden = 1\n",
+                expectation: FailExpectation {
+                    span: Some("forbidden"),
+                    suggestion: Some("wrong suggestion text"),
+                    ..FailExpectation::EMPTY
+                },
+            },
+            RepeatCheck::SameCode,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "rule_test! [dummy-code-rule] (Python) FAIL case 'single_empty_suggestion': expected suggestion substring must not be empty"
+    )]
+    fn test_assert_rule_fail_input_single_rejects_empty_suggestion() {
+        assert_rule_fail_input(
+            &DUMMY_CODE_RULE,
+            Language::Python,
+            "single_empty_suggestion",
+            FailCaseInput::Single {
+                code: "forbidden = 1\n",
+                expectation: FailExpectation {
+                    span: Some("forbidden"),
+                    suggestion: Some("  "),
+                    ..FailExpectation::EMPTY
+                },
+            },
+            RepeatCheck::SameCode,
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "rule_test! [dummy-project-rule] (Python) FAIL case 'project_empty_summary': expected summary substring must not be empty"
+    )]
+    fn test_assert_rule_fail_input_project_rejects_empty_summary() {
+        let service_code = indoc::indoc! {r"
+            from pkg.base import Base
+
+            class Base:
+                pass
+        "};
+        assert_rule_fail_input(
+            &DUMMY_PROJECT_RULE,
+            Language::Python,
+            "project_empty_summary",
+            FailCaseInput::Project {
+                files: &[
+                    ("pkg/base.py", "class Base: pass"),
+                    ("pkg/service.py", service_code),
+                ],
+                target_path: "pkg/service.py",
+                expectation: FailExpectation {
+                    span: Some("Base"),
+                    summary: Some(""),
+                    ..FailExpectation::EMPTY
+                },
+            },
+            RepeatCheck::SameCode,
+            None,
         );
     }
 
