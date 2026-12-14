@@ -79,6 +79,8 @@ After the rule has seen real use (about two weeks, or enough hits to estimate th
 - **Effective false positives**: hits that were suppressed, escalated, worked around (rephrasing a command to dodge the rule), or whose remedy failed.
 - **Retries**: repeated hits of the same rule within one conversation.
 
+For code rules enforced at write time (hooks or CI), near-zero live findings in dogfooded repositories can reflect survivorship bias rather than low friction: mechanical workarounds (such as tautological constants or boilerplate wrappers) are already baked into source. Audit dogfooded repositories for these compliance artifacts alongside live hits and transcript suppressions.
+
 Demote the rule (to opt-in, or from `Deny` to a non-blocking channel once one exists) or remove it when a kill criterion pre-registered in its validation report is met, and record the outcome in the rule's `known_problems` or in [not_pursued_rules.md](not_pursued_rules.md).
 
 ## 6. Artifacts

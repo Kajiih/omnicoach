@@ -38,3 +38,7 @@ When a task needs the structure of code you have not read yet (where a symbol li
 - **Component and module map of a directory:** run `omnicoach graph <dir>`; directories and multi-file targets default to module depth (pass `--depth public` or `--depth full` explicitly for more detail on a small subtree).
 - **Locate a symbol or module across the repo (when the defining file is unknown):** run `omnicoach graph find <pattern>`.
 - **Cross-module callers (with call-site lines), callees, and signature contracts:** run `omnicoach graph slice <symbol>...` (pass multiple symbols in one call to batch within the shared inline budget; add `--hops 2` for 2-hop cross-module or large-file call chains, and `--path <dir>` to restrict the search).
+
+## Public Repository Hygiene
+
+This repository is public while several dogfooded consumer repositories are private. Never commit private repository names, paths, verbatim code, or raw corpus dumps in source, tests, `docs/dev/`, or commit descriptions; keep private calibration data outside the repo and report only aggregates or synthetic/anonymized examples.
