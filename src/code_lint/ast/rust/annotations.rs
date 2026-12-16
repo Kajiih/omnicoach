@@ -438,8 +438,7 @@ fn build_path_type_shape(path_type: &ast::PathType, file: &ParsedFile) -> Option
     let written = normalize_type_path_text(&file.source[base_start..base_end])?;
     let arguments = segment
         .generic_arg_list()
-        .map(|generics| generic_type_args(&generics))
-        .unwrap_or_default()
+        .map_or_default(|generics| generic_type_args(&generics))
         .into_iter()
         .map(|argument| build_rust_type_shape(&argument, file))
         .collect();
