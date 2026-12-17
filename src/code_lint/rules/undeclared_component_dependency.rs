@@ -2,13 +2,10 @@
 //! component does not declare as a dependency.
 
 use crate::code_lint::ast::ParsedFile;
-use crate::code_lint::contract::{ProjectCodeRule, RuleTarget};
+use crate::code_lint::contract::ArchitectureRule;
 use crate::code_lint::project::ProjectContext;
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
-use crate::rule_declaration::{
-    Classification, Consensus, Declaration, ImpactedQuality, ProjectExample, RuleDoc, RuleOptions,
-    Topic,
-};
+use crate::rule_declaration::{DeclaredCheck, ProjectExample, RuleDoc};
 use std::path::Path;
 
 const TEMPLATE: ViolationTemplate = violation_template! {
@@ -21,17 +18,11 @@ const TEMPLATE: ViolationTemplate = violation_template! {
 };
 
 /// The rule's declaration.
-pub const RULE: ProjectCodeRule = ProjectCodeRule {
-    declaration: Declaration {
+pub const RULE: ArchitectureRule = ArchitectureRule {
+    declaration: DeclaredCheck {
         name: RuleName("undeclared-component-dependency"),
         template: &TEMPLATE,
         languages: &[Language::Python, Language::Rust],
-        options: RuleOptions::code_rule(()),
-        classification: Classification {
-            topics: &[Topic::ARCHITECTURE],
-            consensus: Consensus::Unopinionated,
-            impacted_quality: ImpactedQuality::Maintainability,
-        },
         doc: RuleDoc {
             summary: "Flags imports and path references targeting an architecture component that the enclosing component does not depend on.",
             what_it_does: indoc::indoc! {r"
@@ -111,16 +102,14 @@ pub const RULE: ProjectCodeRule = ProjectCodeRule {
             ],
         },
     },
-    target: RuleTarget::SourceOnly,
     check: check_file,
 };
 
 fn check_file(
-    rule: &ProjectCodeRule,
+    rule: &ArchitectureRule,
     path: &Path,
     file: &ParsedFile,
     project: &ProjectContext<'_>,
-    (): (),
 ) -> Vec<Diagnostic> {
     let Some(findings) = project.file_architecture_findings(file, path) else {
         return Vec::new();

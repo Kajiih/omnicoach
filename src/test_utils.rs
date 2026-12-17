@@ -5,7 +5,7 @@ omnicoach_arch::architecture_component!(TestUtils);
 use crate::code_lint::ast::{
     LiteralValue, ParsedFile, collect_comment_nodes, collect_literal_occurrences,
 };
-use crate::code_lint::contract::{CodeRule, ProjectCodeRule};
+use crate::code_lint::contract::{ArchitectureRule, CodeRule, ProjectCodeRule};
 use crate::code_lint::policy::is_self_explanatory_literal;
 use crate::code_lint::project::{
     CONFIG_FILE_NAME, MemoryFileSource, ProjectConfig, ProjectContext, ProjectIndex, ProjectLayout,
@@ -14,17 +14,22 @@ use crate::command_lint::contract::{CommandContext, CommandEnv, CommandRule, San
 use crate::command_lint::vcs::JjClient;
 use crate::diagnostic::{Diagnostic, Language};
 use crate::rule_declaration::{
-    Declaration, DeclaredExamples, DeclaredRule, EnforcementMode, LanguageDefaults,
-    OptionsDeclaration, RuleOptions, RuleOverrides,
+    Declaration, DeclaredCheck, DeclaredExamples, DeclaredOptions, EnforcementMode,
+    LanguageDefaults, OptionsDeclaration, RuleOptions, RuleOverrides,
 };
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
-/// Uniform test-execution adapter implemented by both [`CodeRule`] and [`ProjectCodeRule`].
+/// Uniform test-execution adapter implemented by [`CodeRule`], [`ProjectCodeRule`], and
+/// [`ArchitectureRule`].
 pub trait TestableCodeRule {
-    /// Type-erased rule metadata (`name`, `languages`, `options`, `doc`).
-    fn declared_rule(&self) -> DeclaredRule;
+    /// Selection- and option-free check metadata (`name`, `template`, `languages`, `doc`).
+    fn declared_check(&self) -> DeclaredCheck;
+
+    /// Type-erased rule options, or `None` for non-configurable checks such as
+    /// [`ArchitectureRule`].
+    fn declared_options(&self) -> Option<DeclaredOptions>;
 
     /// True when the rule inspects multi-file [`ProjectContext`].
     fn is_project_rule(&self) -> bool;
@@ -40,8 +45,12 @@ pub trait TestableCodeRule {
 }
 
 impl<Options: OptionsDeclaration> TestableCodeRule for CodeRule<Options> {
-    fn declared_rule(&self) -> DeclaredRule {
-        self.declaration.declared()
+    fn declared_check(&self) -> DeclaredCheck {
+        self.declaration.declared().as_check()
+    }
+
+    fn declared_options(&self) -> Option<DeclaredOptions> {
+        Some(self.declaration.options.declared())
     }
 
     fn is_project_rule(&self) -> bool {
@@ -78,8 +87,12 @@ where
     Options: OptionsDeclaration,
     Examples: Copy + Into<DeclaredExamples>,
 {
-    fn declared_rule(&self) -> DeclaredRule {
-        self.declaration.declared()
+    fn declared_check(&self) -> DeclaredCheck {
+        self.declaration.declared().as_check()
+    }
+
+    fn declared_options(&self) -> Option<DeclaredOptions> {
+        Some(self.declaration.options.declared())
     }
 
     fn is_project_rule(&self) -> bool {
@@ -109,6 +122,36 @@ where
             ..*self
         };
         banned.check_file(path, parsed, project, overrides)
+    }
+}
+
+impl TestableCodeRule for ArchitectureRule {
+    fn declared_check(&self) -> DeclaredCheck {
+        self.declaration.declared()
+    }
+
+    fn declared_options(&self) -> Option<DeclaredOptions> {
+        None
+    }
+
+    fn is_project_rule(&self) -> bool {
+        true
+    }
+
+    fn run_in_ban_mode(
+        &self,
+        path: &Path,
+        parsed: &ParsedFile,
+        project: Option<&ProjectContext<'_>>,
+        overrides: Option<&RuleOverrides>,
+    ) -> Vec<Diagnostic> {
+        assert!(
+            overrides.is_none(),
+            "ArchitectureRule `{}` does not accept per-rule overrides",
+            self.name()
+        );
+        let project = project.expect("ArchitectureRule test execution requires a ProjectContext");
+        self.check_file(path, parsed, project)
     }
 }
 
@@ -177,7 +220,7 @@ pub fn run_code_rule<R: TestableCodeRule>(
     filename: &str,
     overrides: Option<&RuleOverrides>,
 ) -> Vec<Diagnostic> {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let relative_path = Path::new(filename);
     let lang = Language::from_path(relative_path).unwrap_or_else(|| {
         panic!("run_code_rule: unsupported extension in test file '{filename}'")
@@ -215,7 +258,10 @@ pub fn banned_list_overrides<R: TestableCodeRule>(
     if entries.is_empty() {
         return None;
     }
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
+    let options = rule
+        .declared_options()
+        .unwrap_or_else(|| panic!("rule `{}` declares no options", declared.name));
     let items: Vec<toml::Value> = entries
         .iter()
         .map(|entry| toml::Value::String((*entry).to_owned()))
@@ -225,7 +271,7 @@ pub fn banned_list_overrides<R: TestableCodeRule>(
     Some(
         RuleOverrides::parse(
             declared.name.0,
-            &declared.options,
+            &options,
             declared.languages,
             &toml::Value::Table(table),
         )
@@ -422,7 +468,7 @@ pub fn assert_rule_pass_input<R: TestableCodeRule>(
     input: PassCaseInput<'_>,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
     match input {
         PassCaseInput::Single(code) => {
@@ -501,6 +547,10 @@ pub enum RepeatCheck {
     /// forms its own groups in rules that group equal literals across the file
     /// (`repeated-literal`).
     DistinctLiterals,
+    /// Skip repeating the file when duplicating its content produces an invalid project
+    /// declaration (such as repeating a `define_architecture!` block in `src/architecture.rs`).
+    /// Rules using this variant must include a dedicated multi-occurrence unit test instead.
+    Skip,
 }
 
 /// Asserts that a single-file `fail` test case produces exactly one matching diagnostic.
@@ -551,7 +601,7 @@ pub fn assert_rule_fail_input<R: TestableCodeRule>(
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
     let expectation = match input {
         FailCaseInput::Single { expectation, .. } | FailCaseInput::Project { expectation, .. } => {
@@ -606,7 +656,7 @@ pub fn assert_documented_examples<R: TestableCodeRule>(
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     match declared.doc.examples {
         DeclaredExamples::Code(examples) => {
             for example in examples {
@@ -674,7 +724,7 @@ pub fn assert_documented_examples<R: TestableCodeRule>(
 /// Panics if a supported language is missing or an unsupported language is included.
 #[track_caller]
 pub fn assert_language_completeness<R: TestableCodeRule>(rule: &R, tested_languages: &[Language]) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
     let supported = declared.languages;
 
@@ -883,7 +933,7 @@ fn assert_project_fail_input<R: TestableCodeRule>(
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
     assert!(
         rule.is_project_rule(),
@@ -1072,9 +1122,11 @@ fn assert_every_occurrence_reported<R: TestableCodeRule>(
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
-    let second_copy = build_second_copy(rule_name, lang, case_name, code, repeat);
+    let Some(second_copy) = build_second_copy(rule_name, lang, case_name, code, repeat) else {
+        return;
+    };
     let repeated = format!("{code}\n{second_copy}");
     let offset = code.len() + 1;
     let diags = run_code_rule(rule, &repeated, dummy_filename(lang), overrides);
@@ -1098,9 +1150,12 @@ fn assert_every_occurrence_reported_in_project<R: TestableCodeRule>(
     repeat: RepeatCheck,
     overrides: Option<&RuleOverrides>,
 ) {
-    let declared = rule.declared_rule();
+    let declared = rule.declared_check();
     let rule_name = declared.name.0;
-    let second_copy = build_second_copy(rule_name, lang, case_name, target_code, repeat);
+    let Some(second_copy) = build_second_copy(rule_name, lang, case_name, target_code, repeat)
+    else {
+        return;
+    };
     let repeated = format!("{target_code}\n{second_copy}");
     let offset = target_code.len() + 1;
 
@@ -1163,11 +1218,11 @@ fn build_second_copy(
     case_name: &str,
     code: &str,
     repeat: RepeatCheck,
-) -> String {
+) -> Option<String> {
     match repeat {
-        RepeatCheck::SameCode => code.to_owned(),
-        RepeatCheck::DistinctLiterals => {
-            with_distinct_literals(code, lang).unwrap_or_else(|reason| {
+        RepeatCheck::SameCode => Some(code.to_owned()),
+        RepeatCheck::DistinctLiterals => Some(with_distinct_literals(code, lang).unwrap_or_else(
+            |reason| {
                 panic!(
                     indoc::indoc! {"
                         rule_test! [{}] ({:?}) FAIL case '{}': cannot give the second copy distinct literals ({}); rename a literal in this case.
@@ -1175,8 +1230,9 @@ fn build_second_copy(
                         {}"},
                     rule_name, lang, case_name, reason, code
                 )
-            })
-        }
+            },
+        )),
+        RepeatCheck::Skip => None,
     }
 }
 

@@ -443,7 +443,7 @@ mod tests {
 
         assert_eq!(code_rule.language_or_input_labels(), ["python", "rust"]);
         assert_eq!(command_rule.language_or_input_labels(), ["command"]);
-        assert!(group_values(Topic::GROUP).contains("abbreviated-names, architecture"));
+        assert!(group_values(Topic::GROUP).contains("module-exports"));
         assert!(
             code_rule.facet_chains().iter().any(
                 |&(facet, ref chains)| facet == "File scope" && chains == &[vec!["tests-only"]]

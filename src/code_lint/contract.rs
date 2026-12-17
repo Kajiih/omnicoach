@@ -10,8 +10,8 @@ use crate::code_lint::semantic::{
 };
 use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
 use crate::rule_declaration::{
-    Declaration, DeclaredExamples, DeclaredRule, EnforcementMode, OptionsDeclaration,
-    ProjectExample, RuleOverrides,
+    Declaration, DeclaredCheck, DeclaredExamples, DeclaredRule, EnforcementMode,
+    OptionsDeclaration, ProjectExample, RuleOverrides,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -222,6 +222,56 @@ impl<Options: OptionsDeclaration, Examples> ProjectCodeRule<Options, Examples> {
     /// Renders this rule's violation template at `span` in `file` using the file's language.
     #[must_use]
     pub fn diagnostic_at_span(
+        &self,
+        path: &Path,
+        file: &ParsedFile,
+        span: SourceSpan,
+        params: &[(&str, &str)],
+    ) -> Diagnostic {
+        self.declaration.render_diagnostic_for_lang(
+            file.lang(),
+            params,
+            file.to_source_location(path, span),
+        )
+    }
+}
+
+/// A non-selectable, production-only architectural contract check enforced by `omnicoach arch`.
+#[derive(Clone, Copy)]
+pub struct ArchitectureRule {
+    /// Name, template, languages, and doc (no options, classification, or file target).
+    pub declaration: DeclaredCheck<&'static [ProjectExample]>,
+    /// Finds the check's violations in `file` within `project`.
+    pub(crate) check: fn(&Self, &Path, &ParsedFile, &ProjectContext<'_>) -> Vec<Diagnostic>,
+}
+
+impl ArchitectureRule {
+    /// The check's name.
+    #[must_use]
+    pub const fn name(&self) -> RuleName {
+        self.declaration.name
+    }
+
+    /// Whether the check analyzes `language`.
+    #[must_use]
+    pub fn supports_language(&self, language: Language) -> bool {
+        self.declaration.languages.contains(&language)
+    }
+
+    /// Finds the check's violations in `file` within `project`.
+    #[must_use]
+    pub fn check_file(
+        &self,
+        path: &Path,
+        file: &ParsedFile,
+        project: &ProjectContext<'_>,
+    ) -> Vec<Diagnostic> {
+        (self.check)(self, path, file, project)
+    }
+
+    /// Renders this check's violation template at `span` in `file` using the file's language.
+    #[must_use]
+    pub(super) fn diagnostic_at_span(
         &self,
         path: &Path,
         file: &ParsedFile,

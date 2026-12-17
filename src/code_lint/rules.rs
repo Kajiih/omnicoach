@@ -1,7 +1,7 @@
 //! The code rule registry.
 omnicoach_arch::architecture_component!(CodeLintRules);
 
-use crate::code_lint::contract::AnyCodeRule;
+use crate::code_lint::contract::{AnyCodeRule, ArchitectureRule};
 
 pub mod abbreviated_name;
 pub mod adhoc_type_annotation;
@@ -27,6 +27,7 @@ pub mod identical_positional_types;
 pub mod inline_public_attribute_annotation;
 pub mod invalid_architecture_component;
 pub mod logic_in_tests;
+pub mod missing_architecture_root;
 pub mod mock_call_assertion;
 pub mod mock_in_tests;
 pub mod multi_phase_test;
@@ -149,12 +150,17 @@ pub const CODE_RULES: &[&dyn AnyCodeRule] = &[
     &adhoc_type_annotation::RULE,
     &non_boolean_predicate::RULE,
     &uninherited_protocol::RULE,
-    &undeclared_component_dependency::RULE,
-    &sibling_module_dependency::RULE,
-    &cross_component_relative_path::RULE,
-    &unowned_external_dependency::RULE,
-    &private_component_import::RULE,
     &reexported_public_item::RULE,
-    &unmapped_architecture_module::RULE,
-    &invalid_architecture_component::RULE,
+];
+
+/// Every non-selectable architectural contract check enforced by `omnicoach arch`.
+pub const ARCHITECTURE_RULES: &[ArchitectureRule] = &[
+    undeclared_component_dependency::RULE,
+    sibling_module_dependency::RULE,
+    cross_component_relative_path::RULE,
+    unowned_external_dependency::RULE,
+    private_component_import::RULE,
+    unmapped_architecture_module::RULE,
+    invalid_architecture_component::RULE,
+    missing_architecture_root::RULE,
 ];

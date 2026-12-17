@@ -26,7 +26,7 @@ pub const RULE: ProjectCodeRule = ProjectCodeRule {
         languages: &[Language::Rust],
         options: RuleOptions::code_rule(()),
         classification: Classification {
-            topics: &[Topic::ARCHITECTURE],
+            topics: &[Topic::MODULE_EXPORTS],
             consensus: Consensus::Opinionated,
             impacted_quality: ImpactedQuality::Maintainability,
         },

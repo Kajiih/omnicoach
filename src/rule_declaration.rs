@@ -49,6 +49,50 @@ pub fn closest_match(
         .map(|(_, known)| known)
 }
 
+/// What any check states about itself, independent of rule selection or options.
+#[derive(Debug, Clone, Copy)]
+pub struct DeclaredCheck<Examples = DeclaredExamples> {
+    /// The check's name, e.g. `RuleName("missing-architecture-root")`.
+    pub name: RuleName,
+    /// The single message template of the check's findings.
+    pub template: &'static ViolationTemplate,
+    /// The languages the check analyzes; empty for command rules.
+    pub languages: &'static [Language],
+    /// The check's user-facing doc.
+    pub doc: RuleDoc<Examples>,
+}
+
+impl<Examples> DeclaredCheck<Examples> {
+    /// The declaration with its examples type-erased.
+    #[must_use]
+    pub fn declared(&self) -> DeclaredCheck
+    where
+        Examples: Copy + Into<DeclaredExamples>,
+    {
+        DeclaredCheck {
+            name: self.name,
+            template: self.template,
+            languages: self.languages,
+            doc: self.doc.declared(),
+        }
+    }
+
+    /// A finding at `location`, with the template's text for `language` filled with `params`.
+    #[must_use]
+    pub fn render_diagnostic_for_lang(
+        &self,
+        language: Language,
+        params: &[(&str, &str)],
+        location: SourceLocation,
+    ) -> Diagnostic {
+        Diagnostic::new(
+            self.name,
+            self.template.render_for_lang(language, params),
+            location,
+        )
+    }
+}
+
 /// What a rule states about itself: name, message template, languages, options,
 /// classification and doc. A rule cannot be registered without all six.
 ///
@@ -129,6 +173,19 @@ pub struct DeclaredRule {
     pub classification: Classification,
     /// The rule's user-facing doc.
     pub doc: RuleDoc<DeclaredExamples>,
+}
+
+impl DeclaredRule {
+    /// Projects this selectable rule onto its selection- and option-free [`DeclaredCheck`].
+    #[must_use]
+    pub const fn as_check(&self) -> DeclaredCheck {
+        DeclaredCheck {
+            name: self.name,
+            template: self.template,
+            languages: self.languages,
+            doc: self.doc,
+        }
+    }
 }
 
 #[cfg(test)]

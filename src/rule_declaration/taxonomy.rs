@@ -355,14 +355,14 @@ impl Topic {
     )
     .aliases(&["documentation"]);
 
-    pub(crate) const ARCHITECTURE: Self = Self::root(
-        "architecture",
+    pub(crate) const MODULE_EXPORTS: Self = Self::root(
+        "module-exports",
         TopicDoc {
-            description: "Component ownership, module boundaries and allowed dependencies.",
-            scope_note: "Declared architecture components, allowed module and external-package \
-                         dependencies, sibling module isolation, and component public surfaces. Not \
-                         intra-file declaration ordering (see `declaration-order`) or class \
-                         inheritance (`static-typing`).",
+            description: "Re-exports and public surface exposure of individual modules.",
+            scope_note: "Visible `use` re-exports and macro export placement within a single \
+                         module so items keep one canonical import path. Not intra-file \
+                         declaration ordering (see `declaration-order`) or cross-component \
+                         dependency contracts enforced by `omnicoach arch`.",
         },
     );
 
