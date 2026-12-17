@@ -1,6 +1,6 @@
 //! Code lint runner: language detection, per-file rule orchestration, and parallel target linting.
 
-architecture_component!(CodeLintRunner);
+omnicoach_arch::architecture_component!(CodeLintRunner);
 
 use crate::code_lint::ast::{self, ParsedFile};
 use crate::code_lint::contract::{AnyCodeRule, RuleTarget};

@@ -1,6 +1,6 @@
 //! Command safety linter rules.
 
-architecture_component!(CommandLintRules);
+omnicoach_arch::architecture_component!(CommandLintRules);
 
 use crate::command_lint::contract::CommandRule;
 

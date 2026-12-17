@@ -1,6 +1,6 @@
 //! Jujutsu CLI parsing, revset boundedness analysis, and repository state queries.
 
-architecture_component!(CommandLintVcs);
+omnicoach_arch::architecture_component!(CommandLintVcs);
 
 mod cli;
 mod client;

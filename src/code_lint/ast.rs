@@ -4,7 +4,7 @@
 //! [`ParsedFile`] and an opaque [`AstNode`], and provides language-dispatched and language-specific
 //! syntax extractors. No module outside `crate::code_lint::ast` imports parser crates directly.
 
-architecture_component!(CodeLintAst);
+omnicoach_arch::architecture_component!(CodeLintAst);
 
 /// Dispatches `$func(args...)` to `ast::python` or `ast::rust` by `$lang`.
 macro_rules! dispatch_lang {

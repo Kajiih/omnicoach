@@ -1,7 +1,7 @@
 //! Code rule contract: [`CodeRule`], its type-erased [`AnyCodeRule`] view, [`RuleTarget`], and
 //! the diagnostic helpers its check functions share.
 
-architecture_component!(CodeLintContract);
+omnicoach_arch::architecture_component!(CodeLintContract);
 
 use crate::code_lint::ast::{AstNode, ParsedFile};
 use crate::code_lint::project::ProjectContext;

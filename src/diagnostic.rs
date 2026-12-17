@@ -1,6 +1,6 @@
 //! Diagnostic representation, serialization, and reporting.
 
-architecture_component!(Diagnostic);
+omnicoach_arch::architecture_component!(Diagnostic);
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};

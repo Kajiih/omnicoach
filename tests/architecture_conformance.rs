@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use omnicoach::architecture::ArchitectureComponent;
 use omnicoach::code_lint::ast::rust::{
     collect_inline_test_ranges, collect_rust_consumer_identifiers, collect_test_only_external_mods,
-    collect_unrestricted_pub_declarations, summarize_rust_file,
+    collect_unrestricted_pub_declarations, summarize_rust_file, summarize_rust_module_header,
 };
 use omnicoach::code_lint::ast::{ParsedFile, collect_bindings};
 use omnicoach::code_lint::project::{
@@ -22,7 +22,6 @@ use omnicoach::code_lint::rules::CODE_RULES;
 use omnicoach::code_lint::runner::{LintOptions, run_code_lint};
 use omnicoach::config::Config;
 use omnicoach::diagnostic::{Language, RuleName};
-use strum::VariantArray;
 
 fn repo_root_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -115,12 +114,12 @@ fn test_production_architecture_rules_on_src() {
     );
 }
 
-/// Verifies that every variant in [`ArchitectureComponent::VARIANTS`] is declared by at least one
+/// Verifies that every variant in [`ArchitectureComponent::all`] is declared by at least one
 /// root module in `src/`.
 #[test]
 fn test_all_architecture_components_have_root_modules_in_src() {
     let (_, spec) = repo_architecture_spec();
-    let uncovered_variants: Vec<ArchitectureComponent> = ArchitectureComponent::VARIANTS
+    let uncovered_variants: Vec<ArchitectureComponent> = ArchitectureComponent::all()
         .iter()
         .copied()
         .filter(|variant| {
@@ -131,6 +130,33 @@ fn test_all_architecture_components_have_root_modules_in_src() {
         })
         .collect();
     assert_eq!(uncovered_variants, Vec::<ArchitectureComponent>::new());
+}
+
+/// Verifies that `src/architecture.rs` parses cleanly through `omnicoach-arch` (via both
+/// `summarize_rust_module_header` and `summarize_rust_file`) and matches
+/// [`ArchitectureComponent::all`] in order.
+#[test]
+fn test_repo_architecture_file_matches_compiled_enum() {
+    let source = DiskFileSource
+        .read_to_string(&source_root_directory().join("architecture.rs"))
+        .expect("read src/architecture.rs");
+    let parsed = ParsedFile::rust(&source);
+    let header = summarize_rust_module_header(&parsed);
+    let full = summarize_rust_file(&parsed);
+    let parsed_names: Vec<&str> = header
+        .defined_architecture
+        .iter()
+        .map(|component| component.name.as_str())
+        .collect();
+    let compiled_names: Vec<&str> = ArchitectureComponent::all()
+        .iter()
+        .map(|component| component.as_str())
+        .collect();
+
+    assert_eq!(header.architecture_parse_error, None);
+    assert_eq!(full.architecture_parse_error, None);
+    assert_eq!(header.defined_architecture, full.defined_architecture);
+    assert_eq!(parsed_names, compiled_names);
 }
 
 /// Verifies that every component name is the `PascalCase` of its root module path (or shared

@@ -1,6 +1,6 @@
 //! Host-independent lexical path normalization and rooted-path classification utilities.
 
-architecture_component!(Paths);
+omnicoach_arch::architecture_component!(Paths);
 
 use std::path::{Component, Path, PathBuf};
 

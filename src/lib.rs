@@ -6,19 +6,6 @@
 #[macro_use]
 extern crate pretty_assertions;
 
-/// Declares the [`crate::architecture::ArchitectureComponent`] that the enclosing source file belongs to.
-///
-/// Validated at compile time by `rustc` (rejecting unknown variants and duplicate declarations
-/// within the same module) and inspected by `tests/architecture_conformance.rs` to enforce the DAG.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! architecture_component {
-    ($component:ident) => {
-        const _ARCHITECTURE_COMPONENT: $crate::architecture::ArchitectureComponent =
-            $crate::architecture::ArchitectureComponent::$component;
-    };
-}
-
 pub mod architecture;
 pub mod cli;
 pub mod code_lint;

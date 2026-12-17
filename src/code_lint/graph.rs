@@ -3,7 +3,7 @@
 //! Under active investigation and design (`docs/dev/abstraction_graph/`); the graph model,
 //! grouping, and output formats may change at any time.
 
-architecture_component!(CodeLintGraph);
+omnicoach_arch::architecture_component!(CodeLintGraph);
 
 mod builder;
 mod index;

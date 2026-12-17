@@ -1,6 +1,6 @@
 //! Differential VCS diff parsing and filtering utilities.
 
-architecture_component!(Diff);
+omnicoach_arch::architecture_component!(Diff);
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

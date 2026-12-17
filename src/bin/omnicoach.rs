@@ -1,6 +1,6 @@
 //! Static analysis and command workflow coach binary.
 
-omnicoach::architecture_component!(Bin);
+omnicoach_arch::architecture_component!(omnicoach::Bin);
 
 use std::process::ExitCode;
 

@@ -1,6 +1,6 @@
 //! Agent lifecycle hook support: agent-neutral tool-call evaluation, plus one adapter per agent.
 
-architecture_component!(Hook);
+omnicoach_arch::architecture_component!(Hook);
 
 mod antigravity;
 mod approval;

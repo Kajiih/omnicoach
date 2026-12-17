@@ -1,6 +1,6 @@
 //! Orchestration runner for command lint evaluation.
 
-architecture_component!(CommandLintRunner);
+omnicoach_arch::architecture_component!(CommandLintRunner);
 
 use crate::command_lint::command::ParsedCommand;
 use crate::command_lint::contract::{CommandContext, CommandEnv};

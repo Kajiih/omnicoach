@@ -1,6 +1,6 @@
 //! Semantic analysis engines built on top of the syntax adapters.
 
-architecture_component!(CodeLintSemantic);
+omnicoach_arch::architecture_component!(CodeLintSemantic);
 
 mod bindings;
 mod calls;

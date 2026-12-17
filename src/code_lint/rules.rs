@@ -1,5 +1,5 @@
 //! The code rule registry.
-architecture_component!(CodeLintRules);
+omnicoach_arch::architecture_component!(CodeLintRules);
 
 use crate::code_lint::contract::AnyCodeRule;
 

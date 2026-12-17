@@ -1,6 +1,6 @@
 //! Rule catalog: renders the rule list and rule documentation as plain Markdown.
 
-architecture_component!(RuleCatalog);
+omnicoach_arch::architecture_component!(RuleCatalog);
 
 use strum::IntoEnumIterator as _;
 

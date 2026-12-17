@@ -1,6 +1,6 @@
 //! Intercepted shell command parsing and generic CLI argument classification.
 
-architecture_component!(CommandLintCommand);
+omnicoach_arch::architecture_component!(CommandLintCommand);
 
 mod cli_args;
 mod model;

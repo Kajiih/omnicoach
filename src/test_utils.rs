@@ -1,6 +1,6 @@
 //! Test utilities and helpers for snapshot testing.
 
-architecture_component!(TestUtils);
+omnicoach_arch::architecture_component!(TestUtils);
 
 use crate::code_lint::ast::{
     LiteralValue, ParsedFile, collect_comment_nodes, collect_literal_occurrences,

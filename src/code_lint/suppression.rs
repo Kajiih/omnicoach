@@ -1,6 +1,6 @@
 //! Inline and file-level suppression comment hygiene.
 
-architecture_component!(CodeLintSuppression);
+omnicoach_arch::architecture_component!(CodeLintSuppression);
 
 use crate::code_lint::ast::{self, ParsedFile};
 use crate::code_lint::semantic::{

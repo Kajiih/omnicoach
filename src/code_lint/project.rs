@@ -1,6 +1,6 @@
 //! Multi-file project layout, symbol indexing, fact extraction, and architectural conformance.
 
-architecture_component!(CodeLintProject);
+omnicoach_arch::architecture_component!(CodeLintProject);
 
 mod context;
 mod foundation;

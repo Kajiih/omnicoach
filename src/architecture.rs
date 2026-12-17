@@ -1,7 +1,7 @@
 //! Architectural component catalog and Directed Acyclic Graph (DAG) specification.
 //!
 //! Defines [`ArchitectureComponent`] and compile-time topological acyclicity assertions for
-//! [`crate::architecture_component!`] declarations and intra-component `modules` DAGs across
+//! [`omnicoach_arch::architecture_component!`] declarations and intra-component `modules` DAGs across
 //! the codebase.
 //!
 //! The `define_architecture!` block at the end of this file is the single list of components
@@ -22,102 +22,9 @@
 //!   `code_lint::ast`, `code_lint::project`, and `command_lint::command` use component-owned
 //!   external crates (`owns_external`).
 
-architecture_component!(Architecture);
+omnicoach_arch::architecture_component!(Architecture);
 
-use strum::{AsRefStr, Display, EnumString, VariantArray};
-
-macro_rules! define_submodules {
-    ($(
-        $sub:ident => [ $( $sub_dep:ident ),* $(,)? ] $( (modules: { $($nested:tt)* }) )?
-    ),* $(,)?) => {
-        const _: () = {
-            struct _SubmoduleOrder {
-                $( $sub: usize, )*
-            }
-            let mut _index = 0usize;
-            let _order = _SubmoduleOrder {
-                $(
-                    $sub: {
-                        let current = _index;
-                        _index += 1;
-                        current
-                    },
-                )*
-            };
-            let _ = ( $( _order.$sub, )* );
-            $(
-                $(
-                    assert!(
-                        _order.$sub_dep < _order.$sub,
-                        concat!(
-                            "submodule `",
-                            stringify!($sub),
-                            "` cannot depend on sibling `",
-                            stringify!($sub_dep),
-                            "`: dependencies must be declared before their dependents in `modules: {{ ... }}` to guarantee acyclicity",
-                        ),
-                    );
-                )*
-                define_submodules!($( $($nested)* )?);
-            )*
-        };
-    };
-}
-
-/// Defines `pub enum ArchitectureComponent` and compile-time `const` assertions requiring every
-/// component and submodule dependency to be declared before its dependent (making the graph
-/// acyclic by construction).
-macro_rules! define_architecture {
-    ($(
-        $(#[$meta:meta])*
-        $node:ident => [ $( $dep:ident ),* $(,)? ]
-            $( (owns_external: [ $( $ext:literal ),* $(,)? ]) )?
-            $( (modules: { $($mods:tt)* }) )?
-    ),* $(,)?) => {
-        /// Architectural components representing bounded functional units across the codebase.
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            Display,
-            EnumString,
-            AsRefStr,
-            VariantArray,
-        )]
-        pub enum ArchitectureComponent {
-            $(
-                $(#[$meta])*
-                $node,
-            )*
-        }
-
-        const _: () = {
-            $(
-                let _ = ( $( $( $ext, )* )? );
-                $(
-                    assert!(
-                        (ArchitectureComponent::$dep as usize) < (ArchitectureComponent::$node as usize),
-                        concat!(
-                            "ArchitectureComponent::",
-                            stringify!($node),
-                            " cannot depend on ArchitectureComponent::",
-                            stringify!($dep),
-                            ": dependencies must be declared before their dependents in define_architecture! to guarantee acyclicity",
-                        ),
-                    );
-                )*
-                define_submodules!($( $($mods)* )?);
-            )*
-        };
-    };
-}
-
-define_architecture! {
+omnicoach_arch::define_architecture! {
     // --- Shared Foundations ---
     /// The component catalog and its dependency graph (`architecture`).
     Architecture        => [],

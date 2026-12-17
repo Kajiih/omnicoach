@@ -1,7 +1,7 @@
 //! Rule-selection, per-rule override, and user-global hook approval configuration resolved from
 //! `.omnicoach.toml` or `~/.config/omnicoach/config.toml`.
 
-architecture_component!(Config);
+omnicoach_arch::architecture_component!(Config);
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

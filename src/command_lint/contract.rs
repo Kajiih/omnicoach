@@ -1,6 +1,6 @@
 //! The command rule contract ([`CommandRule`]) and execution context ([`CommandContext`], [`CommandEnv`]).
 
-architecture_component!(CommandLintContract);
+omnicoach_arch::architecture_component!(CommandLintContract);
 
 use std::path::{Path, PathBuf};
 

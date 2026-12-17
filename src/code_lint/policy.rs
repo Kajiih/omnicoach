@@ -16,7 +16,7 @@
 //!    skip stubs, `@abstractmethod`, and `Protocol` methods whose bodies do not govern all
 //!    implementations), the grouping is policy and the pieces underneath are facts.
 
-architecture_component!(CodeLintPolicy);
+omnicoach_arch::architecture_component!(CodeLintPolicy);
 
 use crate::code_lint::ast::LiteralValue;
 use crate::code_lint::ast::python::{

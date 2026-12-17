@@ -5,7 +5,7 @@
 //! one next to their check function. [`DeclaredRule`] is the same data with the options
 //! listed rather than typed, so rules with different option types can be listed together.
 
-architecture_component!(RuleDeclaration);
+omnicoach_arch::architecture_component!(RuleDeclaration);
 
 mod documentation;
 mod options;

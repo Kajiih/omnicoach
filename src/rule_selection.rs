@@ -7,7 +7,7 @@
 //! absent. `per-file-ignores` is a later, subtract-only stage. This is the only module that
 //! parses selector strings.
 
-architecture_component!(RuleSelection);
+omnicoach_arch::architecture_component!(RuleSelection);
 
 mod taxonomy;
 
