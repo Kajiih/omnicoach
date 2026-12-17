@@ -11,7 +11,7 @@ Until 1.0, bump the minor version (`0.2.0` → `0.3.0`) when the release adds ru
 Start from an empty working copy on top of the last commit to release, with every commit to ship already on `main`.
 
 1. Verify: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo publish --workspace --dry-run --locked` pass.
-2. Bump `version` under `[workspace.package]` in root `Cargo.toml` (shared by `omnicoach` and `crates/omnicoach-py`). When `crates/tagonomy` also changed in the release, bump its independent `version` in `crates/tagonomy/Cargo.toml` and the `tagonomy` dependency requirement in root `Cargo.toml`, then refresh the workspace entries in `Cargo.lock`:
+2. Bump `version` under `[workspace.package]` in root `Cargo.toml` (shared by `omnicoach` and `crates/omnicoach-py`). When an independently versioned crate under `crates/` (`crates/tagonomy` or `crates/omnicoach-arch`) also changed in the release, bump its independent `version` in its `Cargo.toml` and its matching dependency requirement in root `Cargo.toml`, then refresh the workspace entries in `Cargo.lock`:
 
    ```sh
    cargo update --workspace --offline
@@ -34,7 +34,7 @@ Start from an empty working copy on top of the last commit to release, with ever
    git push origin vX.Y.Z
    ```
 
-5. Check that `main@origin` and `vX.Y.Z` point to the same commit: `jj log -r 'main@origin | vX.Y.Z'`. Pushing `vX.Y.Z` triggers [release.yml](../../.github/workflows/release.yml), which publishes the wheels and sdist to PyPI, standalone binaries and `omnicoach_playground.wasm` to GitHub Releases, and missing workspace crate versions (`tagonomy`, `omnicoach`) to crates.io via [publish_crates.py](../../scripts/publish_crates.py), then dispatches [pages.yml](../../.github/workflows/pages.yml).
+5. Check that `main@origin` and `vX.Y.Z` point to the same commit: `jj log -r 'main@origin | vX.Y.Z'`. Pushing `vX.Y.Z` triggers [release.yml](../../.github/workflows/release.yml), which publishes the wheels and sdist to PyPI, standalone binaries and `omnicoach_playground.wasm` to GitHub Releases, and missing workspace crate versions (`tagonomy`, `omnicoach-arch`, `omnicoach`) to crates.io via [publish_crates.py](../../scripts/publish_crates.py), then dispatches [pages.yml](../../.github/workflows/pages.yml).
 
 ## Initial crates.io Setup for a New Workspace Crate
 

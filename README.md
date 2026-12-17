@@ -176,7 +176,42 @@ depends-on = ["Domain"]              # must reference components declared earlie
 isolate-children = true              # forbids lateral imports between peer submodules
 ```
 
-Rust crates can alternatively declare their component DAG in code with `define_architecture!` in `src/architecture.rs` and `architecture_component!(...)` on each component root module (`omnicoach --list-rules --tag architecture`).
+Rust crates can alternatively declare their component DAG directly in code using the zero-dependency [`omnicoach-arch`](https://github.com/Kajiih/omnicoach/tree/main/crates/omnicoach-arch) crate (`#![no_std]` by default):
+
+```rust
+// src/architecture.rs
+omnicoach_arch::architecture_component!(Architecture);
+
+omnicoach_arch::define_architecture! {
+    /// Component catalog and dependency graph.
+    Architecture => [],
+    /// Core domain logic; only component allowed to import `thiserror`.
+    Domain => [] (owns_external: ["thiserror"]) (modules: {
+        error => [],
+        model => [error],
+    }),
+    /// Application wiring.
+    Cli => [Domain],
+    /// Binary entrypoint (`src/bin/*`).
+    Bin => [Cli],
+}
+```
+
+```rust
+// src/lib.rs (`pub(crate)` suffices when no `src/bin/*` or `tests/*` target references it)
+#[doc(hidden)]
+pub mod architecture;
+pub mod cli;
+pub mod domain;
+
+// src/domain.rs (or single-binary `src/main.rs`)
+omnicoach_arch::architecture_component!(Domain);
+
+// src/bin/my_pkg.rs (or `src/main.rs` when paired with `src/lib.rs`)
+omnicoach_arch::architecture_component!(my_pkg::Bin);
+```
+
+`omnicoach-arch` checks declaration order (`E0080`), duplicate markers (`E0428`), and unknown variant names (`E0599`) at compile time via `rustc`; `omnicoach code` (or `omnicoach hook`) enforces imports, sibling isolation, re-exports, and `owns_external` (`omnicoach --list-rules --tag architecture`). Set `select = ["architecture"]` in `.omnicoach.toml` to run only the 8 architecture rules, or keep `[architecture]` in `.omnicoach.toml` when you need `transitive-dependencies = false`, non-isolated multi-root components, `public-exports`, `require-component-coverage = false`, custom `source-roots`, selective `isolate-children`, or zero crate dependencies.
 
 ---
 

@@ -22,6 +22,8 @@ This 1D layering suffered from multiple architectural deficiencies:
 3. **Overly Permissive Test Utilities**: Placing `test_utils` in an intermediate layer permitted production rules to import test harness code in production logic.
 4. **Maintenance Friction**: Modifying or introducing an abstraction required manual calculations of allowed dependencies and ad-hoc exception lists.
 
+The `define_architecture!` and `architecture_component!` macros and their opt-in fail-closed parser extracted from this design live in [crates/omnicoach-arch](../../../crates/omnicoach-arch/src/lib.rs) ([ADR 018](018_omnicoach_arch_crate.md)).
+
 ---
 
 ## 2. Decision: The Reflexion Architectural DAG

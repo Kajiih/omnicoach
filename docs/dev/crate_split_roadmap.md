@@ -9,6 +9,7 @@ Related design documents:
 - [ADR 011: Colocated Top-Down Abstraction Ordering](decisions/011_colocated_abstraction_ordering.md)
 - [ADR 012: Module Placement by Abstraction](decisions/012_module_placement_by_abstraction.md)
 - [ADR 013: Standalone tagonomy Crate](decisions/013_tagonomy_crate.md)
+- [ADR 018: Standalone omnicoach-arch Crate](decisions/018_omnicoach_arch_crate.md)
 - [Abstraction Graph 03 Design](abstraction_graph/03_design.md) and [05 Decisions](abstraction_graph/05_decisions.md)
 
 ---
@@ -23,7 +24,7 @@ Related design documents:
 
 ## 2. Pre-Split Architectural Seams (In-Place Cleanups)
 
-One remaining seam inside `src/` couples foundational layers to higher-level `omnicoach` concepts and should be resolved before or during crate extraction (project-topology configuration has already been decoupled into `CodeLintProject`; see §2.2):
+Two remaining seams inside `src/` couple foundational layers to higher-level `omnicoach` concepts and should be resolved before or during further crate extraction (project-topology configuration has already moved into `CodeLintProject`; see §2.2, noting `ArchitectureConfig` and `ContextConfig` still share `foundation/config.rs`):
 
 ### 2.1. Split Source Span Primitives out of `diagnostic` ([ADR 012](decisions/012_module_placement_by_abstraction.md) P1)
 
@@ -41,23 +42,16 @@ One remaining seam inside `src/` couples foundational layers to higher-level `om
 
 ## 3. Candidate Crates
 
-### 3.1. Declarative Architecture & Reflexion Conformance (`omni-arch` / `arch-dag`)
+### 3.1. Declarative Architecture & Reflexion Conformance (`omnicoach-arch` extracted; checker deferred)
 
-- **Purpose**: Let any Rust project declare its component DAG in code (`define_architecture!`) and annotate module roots (`architecture_component!`) with compile-time acyclicity guarantees and single-call CST conformance verification in `cargo test`.
-- **Contents**:
-  - **Core (`[dependencies]`, lightweight / no parser)**:
-    - `define_architecture!` macro, `architecture_component!` macro, and `ComponentDefinition` (from [src/architecture.rs](../../src/architecture.rs) and [src/lib.rs](../../src/lib.rs)).
-    - Compile-time topological order assertion (`E0080` on forward/cyclic edges) and `strum` metadata derives.
-  - **Conformance Runner (`[dev-dependencies]` or feature `check`)**:
-    - Single-pass Rust CST summary (`RustFileSummary`, `ExternalModDeclaration`, `VisibleUseDeclaration`, `RustPathReference`) and project module/path resolver.
-    - Conformance checks from [src/code_lint/project/foundation/architecture.rs](../../src/code_lint/project/foundation/architecture.rs), [src/code_lint/project/rust/architecture.rs](../../src/code_lint/project/rust/architecture.rs), and [tests/architecture_conformance.rs](../../tests/architecture_conformance.rs):
-      1. Every source file belongs to a declared component subtree or is a CST-verified pure namespace router (`mod`-only).
-      2. Component names match `PascalCase` of their root module path.
-      3. Transitive DAG reachability across all `use` trees, inline paths, turbofish args, and macro `token_tree` paths.
-      4. Universal intra-component sibling subtree isolation.
-      5. Single public path per item (private-child facade `mod child; pub use self::child::Item;` allowed; duplicate public paths and non-root `#[macro_export]` rejected).
-      6. Relative paths (`super::` / `self::`) stay within their enclosing component root subtree.
-      7. Configurable external-crate encapsulation rules (`owns_external` for restricting parser or I/O crates to designated adapter components).
+- **Status**: **Declaration & parser extracted** in [crates/omnicoach-arch](../../crates/omnicoach-arch/src/lib.rs) (`0.0.1`, [ADR 018](decisions/018_omnicoach_arch_crate.md); design in [01_understand.md](architecture_extraction/01_understand.md), [02_references.md](architecture_extraction/02_references.md), and [03_design.md](architecture_extraction/03_design.md)). The validated `ArchitectureSpec` model and conformance runner remain inside `omnicoach` for now.
+- **Extracted in `omnicoach-arch`**:
+  - **Default (`default = []`, `#![no_std]`, 0 transitive deps)**: `define_architecture!`, `architecture_component!` (supporting both `Domain` and `pkg::Bin` for `src/bin/*`, eliminating `#[macro_export]` in `src/lib.rs`), and `#[doc(hidden)] __define_submodules!`. Emits compile-time topological order assertions (`E0080`) and `ArchitectureComponent` (`all()`, `as_str()`, `AsRef<str>`, `Display`, standard derives) without `strum`.
+  - **Opt-in `parse` feature (enabled by `omnicoach`)**: `syn` (`3.0`, `parsing` only) + `thiserror` fail-closed parser (`DefinedComponent`, `DefinedSubmodule`, `ComponentRef`, `ParseError`, `parse_define_architecture`, `parse_component_arg`). Rejects unknown, duplicate, and out-of-order clauses so an older CLI cannot silently drop newer macro syntax.
+- **Staged path for the remaining conformance engine (deferred)**:
+  - Long-term, callers should be able to check architecture without all `omnicoach` lint rules (today `select = ["architecture"]` isolates the 8 rules inside `omnicoach`).
+  - Before extracting further: close catalog-to-file completeness (`Kajiih/CrabForge#12`), split `SourceSpan` / `Language` out of `diagnostic` (§2.1), and separate `ArchitectureConfig` from `ContextConfig`.
+  - Extract `ArchitectureSpec` only when a second consumer besides `omnicoach` needs it, and extract the conformance runner as a **separate crate** (`omnicoach-arch-check`—never a `check` feature on `omnicoach-arch`, because `cargo test` unifies `[dev-dependencies]` features across every test run and triggers `cargo build` ↔ `cargo test` rebuilds, while `--all-features`, workspace peers, or Resolver 1 pull it into normal builds) once at least two consumers require standalone `cargo test` enforcement without `omnicoach` CLI and the unstable `ra_ap_syntax` `0.0.x` versus `syn` trade-off is settled.
 
 ### 3.2. Multi-Level Abstraction Graph (`omni-graph`, per [03_design.md](abstraction_graph/03_design.md))
 
@@ -83,7 +77,7 @@ One remaining seam inside `src/` couples foundational layers to higher-level `om
 - **`code_lint::ast` ([src/code_lint/ast.rs](../../src/code_lint/ast.rs))**:
   - After the [ADR 012](decisions/012_module_placement_by_abstraction.md) refactoring, `code_lint::ast` is a pure language-fact layer over `ruff_python_parser` and `ra_ap_syntax`.
   - However, because new code lint rules frequently add or refine fact extractors (`bindings`, `calls`, `returns`, `test_analysis`, `docstrings`, `annotations`), extracting all of `code_lint::ast` into a separate crate too early would force `pub` visibility on `pub(in crate::code_lint)` items and turn single-rule additions into cross-crate edits.
-  - **Strategy**: Keep linter-specific AST extractors in `omnicoach` (or an internal workspace crate if parser compile times ever warrant isolation), and only extract the structural/module-graph subset if required by `omni-arch` / `omni-graph`.
+  - **Strategy**: Keep linter-specific AST extractors in `omnicoach` (or an internal workspace crate if parser compile times ever warrant isolation), and only extract the structural/module-graph subset if required by `omnicoach-arch-check` / `omni-graph`.
 - **`command_lint::command` ([src/command_lint/command.rs](../../src/command_lint/command.rs))**:
   - Self-contained shell AST (`brush-parser`) + byte-offset span tracker (`ParsedCommand`, `InterceptedCommand`, `ShellScope`, `CommandRedirect`, `EnvAssignment`) + declarative CLI flag/positional parser (`CliSpec`, `StrictCliSpec`, `ParsedCli`).
   - Once `SourceSpan` is split from `diagnostic` (alongside its lightweight `Paths` dependency), `command_lint::command` has zero other `omnicoach` dependencies and can be extracted whenever another command-guard or agent-hook project needs it.
