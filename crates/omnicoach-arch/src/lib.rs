@@ -4,10 +4,9 @@
 //!
 //! `omnicoach-arch` checks **declaration order** (rejecting forward or cyclic dependencies with
 //! `E0080`), **duplicate module markers** (`E0428`), and **unknown component names** (`E0599`) at
-//! compile time via `rustc`. Actual import-boundary, sibling-isolation, re-export, and
-//! `owns_external` enforcement runs via `omnicoach code` or `omnicoach hook`. To run only the
-//! architecture rules without the remaining `omnicoach` code rules, set
-//! `select = ["architecture"]` in `.omnicoach.toml`.
+//! compile time via `rustc`. Actual import-boundary, sibling-isolation, missing-root, and
+//! `owns_external` enforcement runs via `omnicoach arch` (and non-blocking `omnicoach hook`
+//! coaching during edits).
 //!
 //! # Crate features
 //!

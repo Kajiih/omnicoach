@@ -939,10 +939,14 @@ mod tests {
         let file = ParsedFile::rust(source);
         let summary = summarize_rust_module_header(&file);
 
+        let body_start = source.find('{').expect("opening brace") + 1;
+        let name_start = source.find("CodeLintProject").expect("component name") - body_start;
+
         assert_eq!(
             summary.defined_architecture,
             vec![DefinedComponent {
                 name: "CodeLintProject".to_string(),
+                name_span: name_start..name_start + "CodeLintProject".len(),
                 depends_on: vec!["CodeLintAst".to_string()],
                 owns_external: vec!["ignore".to_string()],
                 submodules: vec![

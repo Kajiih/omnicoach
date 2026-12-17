@@ -112,17 +112,29 @@ fn macro_and_parser_accept_the_same_full_clause_grammar() {
         App => [Adapter],
     };
 
+    let parsed = parse_define_architecture(source).expect("stringify! body must parse");
+    let spans: Vec<core::ops::Range<usize>> = parsed
+        .iter()
+        .map(|component| {
+            assert_eq!(&source[component.name_span.clone()], component.name);
+            component.name_span.clone()
+        })
+        .collect();
+    assert!(spans.windows(2).all(|pair| pair[0].end < pair[1].start));
+
     assert_eq!(
-        parse_define_architecture(source),
-        Ok(vec![
+        parsed,
+        vec![
             DefinedComponent {
                 name: "Core".to_owned(),
+                name_span: spans[0].clone(),
                 depends_on: Vec::new(),
                 owns_external: Vec::new(),
                 submodules: Vec::new(),
             },
             DefinedComponent {
                 name: "Adapter".to_owned(),
+                name_span: spans[1].clone(),
                 depends_on: vec!["Core".to_owned()],
                 owns_external: vec!["thiserror".to_owned()],
                 submodules: vec![
@@ -144,16 +156,18 @@ fn macro_and_parser_accept_the_same_full_clause_grammar() {
             },
             DefinedComponent {
                 name: "EmptyClauses".to_owned(),
+                name_span: spans[2].clone(),
                 depends_on: vec!["Core".to_owned()],
                 owns_external: Vec::new(),
                 submodules: Vec::new(),
             },
             DefinedComponent {
                 name: "App".to_owned(),
+                name_span: spans[3].clone(),
                 depends_on: vec!["Adapter".to_owned()],
                 owns_external: Vec::new(),
                 submodules: Vec::new(),
             },
-        ])
+        ]
     );
 }

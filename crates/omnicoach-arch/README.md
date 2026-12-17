@@ -2,12 +2,12 @@
 
 Declarative Rust component DAG macros (and an opt-in parser for the same DSL) paired with [`omnicoach`](https://github.com/Kajiih/omnicoach).
 
-> **What this crate enforces vs. `omnicoach`:** `omnicoach-arch` checks **declaration order** (rejecting forward or cyclic edges with `E0080`), **duplicate module markers** (`E0428`), and **unknown component variant names** (`E0599`) at compile time via `rustc`. Actual import-boundary, sibling-isolation, re-export, and `owns_external` enforcement runs via `omnicoach code` (or `omnicoach hook`). To run only the 8 architecture rules without the remaining code rules, set `select = ["architecture"]` in `.omnicoach.toml`.
+> **What this crate enforces vs. `omnicoach`:** `omnicoach-arch` checks **declaration order** (rejecting forward or cyclic edges with `E0080`), **duplicate module markers** (`E0428`), and **unknown component variant names** (`E0599`) at compile time via `rustc`. Actual import-boundary, sibling-isolation, missing-root, and `owns_external` enforcement runs via `omnicoach arch` (and non-blocking `omnicoach hook` coaching during edits).
 
 ## Features
 
 - **Default (`default = []`, `#![no_std]`, 0 dependencies):** exports `define_architecture!` and `architecture_component!`. Safe for runtime `[dependencies]` on native, `musl`, and `wasm32-unknown-unknown` targets.
-- **`parse` (opt-in):** exports `parse_define_architecture`, `parse_component_arg`, `DefinedComponent`, `DefinedSubmodule`, `ComponentRef`, and `ParseError` backed by `syn` (`parsing` only) and `thiserror`. Intended for tooling such as `omnicoach` itself; macro-only consumers do not need it.
+- **`parse` (opt-in):** exports `parse_define_architecture`, `parse_component_arg`, `DefinedComponent`, `DefinedSubmodule`, `ComponentRef`, and `ParseError` backed by `syn` (`parsing` only), `proc-macro2` (`span-locations`), and `thiserror`. Intended for tooling such as `omnicoach` itself; macro-only consumers do not need it.
 
 ## Usage
 
