@@ -1,7 +1,7 @@
 //! Navigating the Rust syntax tree (`ra_ap_syntax`): finding and casting nodes by span,
 //! inspecting `TokenTree` elements, and querying enclosing trait-implementation associated items.
 
-use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
+use crate::code_lint::ast::tree::{AstNode, ParsedFile};
 use crate::diagnostic::SourceSpan;
 use ra_ap_syntax::ast;
 use ra_ap_syntax::{AstNode as _, SyntaxElement, SyntaxKind, SyntaxNode};
@@ -45,23 +45,6 @@ pub(super) fn is_trait_impl_assoc_item(node: &SyntaxNode) -> bool {
         .and_then(|assoc_items| assoc_items.parent())
         .and_then(ast::Impl::cast)
         .is_some_and(|impl_item| impl_item.trait_().is_some())
-}
-
-/// Extracts the argument nodes inside a Rust `macro_invocation`'s `token_tree`.
-#[must_use]
-pub(super) fn extract_macro_arguments<'a>(macro_node: &AstNode<'a>) -> Vec<AstNode<'a>> {
-    let Some(macro_call) = cast_at_span::<ast::MacroCall>(macro_node) else {
-        return Vec::new();
-    };
-    let Some(token_tree) = macro_call.token_tree() else {
-        return Vec::new();
-    };
-    meaningful_token_tree_elements(&token_tree)
-        .into_iter()
-        .map(|element| {
-            AstNode::from_span(macro_node.file, span_from_rowan_range(element.text_range()))
-        })
-        .collect()
 }
 
 /// Extracts the non-delimiter, non-trivia direct child elements of `token_tree`.

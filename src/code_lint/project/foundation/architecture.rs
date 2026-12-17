@@ -22,6 +22,10 @@ pub enum ArchitectureError {
     /// Invalid `[architecture]` configuration or synthesized component DAG.
     #[error(transparent)]
     InvalidConfig(#[from] ArchitectureConfigError),
+    /// Invalid `define_architecture!` macro declaration (unknown, duplicate, or out-of-order
+    /// clause, or malformed syntax).
+    #[error("invalid `define_architecture!` declaration: {0}")]
+    InvalidMacroDeclaration(omnicoach_arch::ParseError),
     /// Invalid TOML syntax or unknown keys in `.omnicoach.toml`.
     #[error(transparent)]
     InvalidProjectToml(#[from] toml::de::Error),

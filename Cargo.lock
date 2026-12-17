@@ -1003,6 +1003,7 @@ dependencies = [
  "indoc",
  "insta",
  "line-index",
+ "omnicoach-arch",
  "path-clean",
  "predicates",
  "pretty_assertions",

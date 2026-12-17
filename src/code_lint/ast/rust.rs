@@ -30,8 +30,8 @@ pub(super) use self::declaration_order::{
     collect_declaration_scopes, collect_intra_file_ref_sites,
 };
 pub use self::file_summary::{
-    DefinedComponentEntry, ExternalModDeclaration, RustFileSummary, RustPathReference,
-    VisibleUseDeclaration, summarize_rust_file, summarize_rust_module_header,
+    ExternalModDeclaration, RustFileSummary, RustPathReference, VisibleUseDeclaration,
+    summarize_rust_file, summarize_rust_module_header,
 };
 pub(super) use self::imports::collect_import_map;
 pub(super) use self::literals::collect_literal_occurrences;

@@ -7,7 +7,7 @@ use super::paths::{
     resolve_inherited_component_with_root, resolve_rust_reference_path, rust_subpath_under_root,
 };
 use crate::code_lint::ast::ParsedFile;
-use crate::code_lint::ast::rust::{DefinedComponentEntry, RustFileSummary, summarize_rust_file};
+use crate::code_lint::ast::rust::{RustFileSummary, summarize_rust_file};
 use crate::code_lint::project::foundation::{
     ArchitectureComponentConfig, ArchitectureConfig, ArchitectureSpec, ArchitectureSubmoduleConfig,
     ComponentSpec, CrossComponentReference, CrossComponentRelativePathFinding,
@@ -16,6 +16,7 @@ use crate::code_lint::project::foundation::{
     UnmappedArchitectureModuleFinding, deduplicate_findings,
 };
 use crate::diagnostic::SourceSpan;
+use omnicoach_arch::{DefinedComponent, DefinedSubmodule};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -189,7 +190,7 @@ pub(super) fn evaluate_stray_rust_component_markers(
 pub(super) fn architecture_config_from_rust_headers(
     rust_headers: &BTreeMap<String, Arc<RustFileSummary>>,
 ) -> ArchitectureConfig {
-    let defined_entries: &[DefinedComponentEntry] = rust_headers
+    let defined_entries: &[DefinedComponent] = rust_headers
         .get(RUST_ARCHITECTURE_MODULE)
         .map_or(&[], |summary| summary.defined_architecture.as_slice());
     let defined_names: HashSet<&str> = defined_entries
@@ -248,7 +249,7 @@ pub(super) fn architecture_config_from_rust_headers(
 }
 
 fn submodule_configs_from_defined(
-    entries: &[DefinedComponentEntry],
+    entries: &[DefinedSubmodule],
 ) -> Vec<ArchitectureSubmoduleConfig> {
     entries
         .iter()

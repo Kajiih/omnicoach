@@ -6,11 +6,13 @@ use super::names::{
     macro_call_terminal_name,
 };
 use super::test_analysis::has_outer_test_attribute;
-use super::tree::extract_macro_arguments;
 use super::trivia::is_rust_comment_kind;
 use crate::code_lint::ast::imports::{ResolvedName, resolve_name};
-use crate::code_lint::ast::tree::{AstNode, ParsedFile, span_from_rowan_range};
+use crate::code_lint::ast::tree::{ParsedFile, span_from_rowan_range};
 use crate::diagnostic::SourceSpan;
+use omnicoach_arch::{
+    DefinedComponent, ParseError, parse_component_arg, parse_define_architecture,
+};
 use ra_ap_syntax::ast::{
     self, HasAttrs as _, HasGenericArgs as _, HasModuleItem as _, HasName as _, HasVisibility as _,
 };
@@ -18,8 +20,6 @@ use ra_ap_syntax::{AstNode as _, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTo
 use std::collections::HashSet;
 
 const ARCHITECTURE_COMPONENT_MACRO: &str = "architecture_component";
-const MODULES_CLAUSE: &str = "modules";
-const OWNS_EXTERNAL_CLAUSE: &str = "owns_external";
 const SELF_PREFIX: &str = "self::";
 
 /// Visibility and name of a top-level external `mod <name>;` declaration in a Rust file.
@@ -67,19 +67,6 @@ pub struct VisibleUseDeclaration {
     pub reexports: Vec<(String, String)>,
 }
 
-/// Component or recursive submodule entry extracted from a `define_architecture! { ... }` macro invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefinedComponentEntry {
-    /// Component variant or submodule identifier (e.g. `"CodeLintAst"`, `"foundation"`).
-    pub name: String,
-    /// Directly permitted dependency component or sibling submodule names (`=> [Diagnostic]`).
-    pub depends_on: Vec<String>,
-    /// External crates encapsulated by this component (`(owns_external: ["ra_ap_syntax"])`).
-    pub owns_external: Vec<String>,
-    /// Optional intra-component submodule DAG (`(modules: { ... })`).
-    pub submodules: Vec<Self>,
-}
-
 /// Structural and dependency summary of the production code in a Rust source file,
 /// extracted in a single CST pass while skipping `#[cfg(test)]` and `#[test]` subtrees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,7 +76,9 @@ pub struct RustFileSummary {
     /// Byte spans of `architecture_component!(...)` invocations that do not sit at the top level of the file.
     pub nested_architecture_components: HashSet<SourceSpan>,
     /// Component entries extracted from `define_architecture! { ... }` macro invocations in production code.
-    pub defined_architecture: Vec<DefinedComponentEntry>,
+    pub defined_architecture: Vec<DefinedComponent>,
+    /// First parse error encountered while parsing a `define_architecture!` invocation in this file.
+    pub architecture_parse_error: Option<ParseError>,
     /// Top-level external `mod <name>;` declarations (`mod foo;`, `pub mod foo;`).
     pub external_mods: Vec<ExternalModDeclaration>,
     /// Names of top-level private inline modules (`mod foo { ... }`).
@@ -230,22 +219,23 @@ fn summarize_rust_node(
             {
                 summary.nested_architecture_components.insert(span);
             }
-        }
-        if let Some(token_tree) = macro_call.token_tree() {
-            if terminal_name == DEFINE_ARCHITECTURE_MACRO {
-                collect_defined_architecture(
-                    token_tree.syntax(),
-                    &mut summary.defined_architecture,
-                );
-            } else if token_tree.syntax().text().contains_char(':') {
-                let statement_text = item_line_and_text(file, node).text;
-                collect_token_tree_paths(
-                    &token_tree,
-                    file,
-                    &statement_text,
-                    &mut summary.referenced_paths,
-                );
-            }
+        } else if terminal_name == DEFINE_ARCHITECTURE_MACRO
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::SOURCE_FILE)
+        {
+            // Recorded unconditionally in `summarize_top_level_items`; skip token-tree paths so
+            // DSL tokens are not treated as code imports.
+        } else if let Some(token_tree) = macro_call.token_tree()
+            && token_tree.syntax().text().contains_char(':')
+        {
+            let statement_text = item_line_and_text(file, node).text;
+            collect_token_tree_paths(
+                &token_tree,
+                file,
+                &statement_text,
+                &mut summary.referenced_paths,
+            );
         }
     }
 
@@ -342,14 +332,7 @@ fn summarize_top_level_items(
                         );
                     }
                 } else if terminal_name == DEFINE_ARCHITECTURE_MACRO {
-                    if include_header_macros_and_uses
-                        && let Some(token_tree) = macro_call.token_tree()
-                    {
-                        collect_defined_architecture(
-                            token_tree.syntax(),
-                            &mut summary.defined_architecture,
-                        );
-                    }
+                    record_defined_architecture(macro_call, file, summary);
                 } else {
                     summary
                         .non_namespace_items
@@ -391,13 +374,49 @@ fn record_architecture_component(
     architecture_components: &mut Vec<(SourceSpan, String)>,
 ) -> SourceSpan {
     let macro_span = span_from_rowan_range(macro_call.syntax().text_range());
-    let macro_ast_node = AstNode::from_span(file, macro_span);
-    let component_argument: String = extract_macro_arguments(&macro_ast_node)
-        .into_iter()
-        .map(|argument| argument.text().trim().to_owned())
-        .collect();
+    let component_argument = macro_call
+        .token_tree()
+        .map_or_else(String::new, |token_tree| {
+            let inner = token_tree_inner_text(&token_tree, file);
+            parse_component_arg(inner).map_or_else(
+                |_| inner.trim().to_owned(),
+                |component_ref| component_ref.component().to_owned(),
+            )
+        });
     architecture_components.push((macro_span, component_argument));
     macro_span
+}
+
+fn record_defined_architecture(
+    macro_call: &ast::MacroCall,
+    file: &ParsedFile,
+    summary: &mut RustFileSummary,
+) {
+    let result = macro_call.token_tree().map_or_else(
+        || Err(ParseError::Syntax("missing macro body".to_owned())),
+        |token_tree| parse_define_architecture(token_tree_inner_text(&token_tree, file)),
+    );
+    match result {
+        Ok(components) => summary.defined_architecture.extend(components),
+        Err(error) => {
+            summary.architecture_parse_error.get_or_insert(error);
+        }
+    }
+}
+
+fn token_tree_inner_text<'a>(token_tree: &ast::TokenTree, file: &'a ParsedFile) -> &'a str {
+    let raw = file.span_text(span_from_rowan_range(token_tree.syntax().text_range()));
+    raw.strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .or_else(|| {
+            raw.strip_prefix('(')
+                .and_then(|rest| rest.strip_suffix(')'))
+        })
+        .or_else(|| {
+            raw.strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+        })
+        .unwrap_or(raw)
 }
 
 fn summarize_use_item(
@@ -613,79 +632,6 @@ fn item_line_and_text(file: &ParsedFile, node: &SyntaxNode) -> ItemDeclaration {
     let span = SourceSpan::new(start_offset, end_offset);
     let text = file.span_text(span).trim().to_string();
     ItemDeclaration { line, span, text }
-}
-
-fn collect_defined_architecture(node: &SyntaxNode, out: &mut Vec<DefinedComponentEntry>) {
-    let mut last_ident: Option<String> = None;
-    for element in node.children_with_tokens() {
-        match element {
-            SyntaxElement::Token(token) => match token.kind() {
-                SyntaxKind::IDENT => last_ident = Some(token.text().to_string()),
-                SyntaxKind::POUND => last_ident = None,
-                _ => {}
-            },
-            SyntaxElement::Node(child) if child.kind() == SyntaxKind::TOKEN_TREE => {
-                let first_kind = child.first_token().map(|tok| tok.kind());
-                if first_kind == Some(SyntaxKind::L_BRACK)
-                    && let Some(name) = last_ident.take()
-                {
-                    out.push(DefinedComponentEntry {
-                        name,
-                        depends_on: extract_ident_list(&child),
-                        owns_external: Vec::new(),
-                        submodules: Vec::new(),
-                    });
-                } else if first_kind == Some(SyntaxKind::L_PAREN)
-                    && let Some(last_entry) = out.last_mut()
-                {
-                    match first_ident_in_node(&child).as_deref() {
-                        Some(OWNS_EXTERNAL_CLAUSE) => {
-                            last_entry.owns_external = extract_string_literals_in_subtree(&child);
-                        }
-                        Some(MODULES_CLAUSE) => {
-                            if let Some(curly) =
-                                child_token_tree_with_delimiter(&child, SyntaxKind::L_CURLY)
-                            {
-                                collect_defined_architecture(&curly, &mut last_entry.submodules);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            SyntaxElement::Node(_) => {}
-        }
-    }
-}
-
-fn extract_ident_list(node: &SyntaxNode) -> Vec<String> {
-    node.children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .filter(|tok| tok.kind() == SyntaxKind::IDENT)
-        .map(|tok| tok.text().to_string())
-        .collect()
-}
-
-fn first_ident_in_node(node: &SyntaxNode) -> Option<String> {
-    node.children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .find(|tok| tok.kind() == SyntaxKind::IDENT)
-        .map(|tok| tok.text().to_string())
-}
-
-fn child_token_tree_with_delimiter(node: &SyntaxNode, delimiter: SyntaxKind) -> Option<SyntaxNode> {
-    node.children().find(|child| {
-        child.kind() == SyntaxKind::TOKEN_TREE
-            && child.first_token().map(|tok| tok.kind()) == Some(delimiter)
-    })
-}
-
-fn extract_string_literals_in_subtree(node: &SyntaxNode) -> Vec<String> {
-    node.descendants_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .filter(|tok| tok.kind() == SyntaxKind::STRING)
-        .map(|tok| tok.text().trim_matches('"').to_string())
-        .collect()
 }
 
 fn collect_token_tree_paths(
@@ -995,38 +941,120 @@ mod tests {
 
         assert_eq!(
             summary.defined_architecture,
-            vec![DefinedComponentEntry {
+            vec![DefinedComponent {
                 name: "CodeLintProject".to_string(),
                 depends_on: vec!["CodeLintAst".to_string()],
                 owns_external: vec!["ignore".to_string()],
                 submodules: vec![
-                    DefinedComponentEntry {
+                    omnicoach_arch::DefinedSubmodule {
                         name: "foundation".to_string(),
                         depends_on: Vec::new(),
-                        owns_external: Vec::new(),
                         submodules: vec![
-                            DefinedComponentEntry {
+                            omnicoach_arch::DefinedSubmodule {
                                 name: "source".to_string(),
                                 depends_on: Vec::new(),
-                                owns_external: Vec::new(),
                                 submodules: Vec::new(),
                             },
-                            DefinedComponentEntry {
+                            omnicoach_arch::DefinedSubmodule {
                                 name: "config".to_string(),
                                 depends_on: vec!["source".to_string()],
-                                owns_external: Vec::new(),
                                 submodules: Vec::new(),
                             },
                         ],
                     },
-                    DefinedComponentEntry {
+                    omnicoach_arch::DefinedSubmodule {
                         name: "context".to_string(),
                         depends_on: vec!["foundation".to_string()],
-                        owns_external: Vec::new(),
                         submodules: Vec::new(),
                     },
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn test_summarize_rust_file_handles_qualified_component_macro_without_recording_arg_path() {
+        let source = "omnicoach_arch::architecture_component!(demo_pkg::Bin);\npub fn run() {}\n";
+        let file = ParsedFile::rust(source);
+        let summary = summarize_rust_file(&file);
+        let components: Vec<&str> = summary
+            .architecture_components
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let raw_paths: Vec<&str> = summary
+            .referenced_paths
+            .iter()
+            .map(|reference| reference.raw_path.as_str())
+            .collect();
+
+        assert_eq!(components, vec!["Bin"]);
+        assert_eq!(raw_paths, vec!["omnicoach_arch::architecture_component"]);
+    }
+
+    #[test]
+    fn test_summarize_rust_file_preserves_malformed_component_argument() {
+        let source = "omnicoach_arch::architecture_component!(a::b::C);\n";
+        let file = ParsedFile::rust(source);
+        let summary = summarize_rust_file(&file);
+        let components: Vec<&str> = summary
+            .architecture_components
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+
+        assert_eq!(components, vec!["a::b::C"]);
+    }
+
+    #[test]
+    fn test_summarize_rust_file_and_header_record_unknown_define_architecture_clause() {
+        let source = indoc::indoc! {r#"
+            omnicoach_arch::define_architecture! {
+                Domain => [] (exports: ["Order"]),
+            }
+        "#};
+        let file = ParsedFile::rust(source);
+        let full = summarize_rust_file(&file);
+        let header = summarize_rust_module_header(&file);
+        let expected = Some(ParseError::UnknownClause {
+            target: "Domain".to_owned(),
+            clause: "exports".to_owned(),
+        });
+
+        assert_eq!(full.architecture_parse_error, expected);
+        assert_eq!(header.architecture_parse_error, expected);
+    }
+
+    #[test]
+    fn test_summarize_rust_file_ignores_nested_define_architecture() {
+        let source = indoc::indoc! {r#"
+            omnicoach_arch::define_architecture! {
+                Domain => [],
+            }
+
+            pub fn helper() {
+                other::define_architecture! {
+                    Nested => [] (exports: ["Order"]),
+                }
+            }
+        "#};
+        let file = ParsedFile::rust(source);
+        let full = summarize_rust_file(&file);
+        let header = summarize_rust_module_header(&file);
+
+        assert_eq!(full.architecture_parse_error, None);
+        assert_eq!(header.architecture_parse_error, None);
+        assert_eq!(full.defined_architecture, header.defined_architecture);
+    }
+
+    #[test]
+    fn test_summarize_rust_module_header_records_missing_define_architecture_body() {
+        let file = ParsedFile::rust("omnicoach_arch::define_architecture!;\n");
+        let header = summarize_rust_module_header(&file);
+
+        assert!(matches!(
+            header.architecture_parse_error,
+            Some(ParseError::Syntax(_))
+        ));
     }
 }

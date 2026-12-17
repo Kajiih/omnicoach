@@ -10,7 +10,7 @@ use super::paths::{LIB_CRATE_ROOT, resolve_rust_reference_path};
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::ast::rust::{RustFileSummary, summarize_rust_module_header};
 use crate::code_lint::project::foundation::{
-    ArchitectureConfig, ArchitectureSpec, FileArchitectureFindings, FileSource,
+    ArchitectureConfig, ArchitectureError, ArchitectureSpec, FileArchitectureFindings, FileSource,
     ResolvedModuleTarget, SplitModulePath, split_module_and_segments,
 };
 use rayon::prelude::*;
@@ -83,16 +83,20 @@ impl<'s> RustIndex<'s> {
     /// Synthesizes an [`ArchitectureConfig`] when the crate declares `define_architecture!` in its
     /// `architecture` module (`src/architecture.rs` or `src/architecture/mod.rs`), returning `None`
     /// without scanning `src/` when no macro declaration exists.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchitectureError::InvalidMacroDeclaration`] when `define_architecture!` contains
+    /// an unknown, duplicate, or out-of-order clause or malformed syntax.
     pub(in crate::code_lint::project) fn macro_architecture_config(
         &self,
-    ) -> Option<ArchitectureConfig> {
-        if !self.declares_architecture() {
-            return None;
+    ) -> Result<Option<ArchitectureConfig>, ArchitectureError> {
+        if !self.declares_architecture()? {
+            return Ok(None);
         }
-        Some(architecture_config_from_rust_headers(
+        Ok(Some(architecture_config_from_rust_headers(
             self.macro_headers_map(),
-        ))
+        )))
     }
 
     /// Returns true if a Rust file `source_text` may produce architectural findings even when no
@@ -262,26 +266,24 @@ impl<'s> RustIndex<'s> {
     /// (`src/architecture.rs` or `src/architecture/mod.rs`), the only module where it is
     /// recognized, so crates without one pay at most a single module probe instead of a crate-wide
     /// header scan.
-    fn declares_architecture(&self) -> bool {
+    fn declares_architecture(&self) -> Result<bool, ArchitectureError> {
         let slot = self.slot(RUST_ARCHITECTURE_MODULE);
         if let Some(cached) = slot.get() {
-            return cached
-                .as_ref()
-                .is_some_and(|summary| !summary.defined_architecture.is_empty());
+            return header_declares_architecture(cached.as_deref());
         }
-        self.layout
+        let Some(text) = self
+            .layout
             .module_file(RUST_ARCHITECTURE_MODULE, self.source)
             .and_then(|path| self.source.read_to_string(&path).ok())
             .filter(|text| text.contains(DEFINE_ARCHITECTURE_CALL_PREFIX))
-            .is_some_and(|text| {
-                let summary = slot.get_or_init(|| {
-                    let parsed = ParsedFile::rust(&text);
-                    Some(Arc::new(summarize_rust_module_header(&parsed)))
-                });
-                summary
-                    .as_ref()
-                    .is_some_and(|header| !header.defined_architecture.is_empty())
-            })
+        else {
+            return Ok(false);
+        };
+        let summary = slot.get_or_init(|| {
+            let parsed = ParsedFile::rust(&text);
+            Some(Arc::new(summarize_rust_module_header(&parsed)))
+        });
+        header_declares_architecture(summary.as_deref())
     }
 
     fn parse_macro_candidate_header(&self, path: &Path) -> Option<ModuleHeaderEntry> {
@@ -355,6 +357,18 @@ impl<'s> RustIndex<'s> {
 struct ModuleHeaderEntry {
     module: String,
     summary: Arc<RustFileSummary>,
+}
+
+fn header_declares_architecture(
+    header: Option<&RustFileSummary>,
+) -> Result<bool, ArchitectureError> {
+    let Some(summary) = header else {
+        return Ok(false);
+    };
+    if let Some(error) = &summary.architecture_parse_error {
+        return Err(ArchitectureError::InvalidMacroDeclaration(error.clone()));
+    }
+    Ok(!summary.defined_architecture.is_empty())
 }
 
 /// Cheap lexical prefilter for Rust files that may declare architecture macros: `true` whenever

@@ -212,17 +212,23 @@ impl<'s> ProjectIndex<'s> {
     /// # Errors
     ///
     /// Returns [`ArchitectureError`] if both `.omnicoach.toml` `[[architecture.components]]` and
-    /// Rust `define_architecture!` exist, or if DAG validation fails.
+    /// Rust `define_architecture!` exist, if `define_architecture!` fails to parse, or if DAG
+    /// validation fails.
     pub(super) fn try_architecture_spec(
         &self,
     ) -> Result<Option<&ArchitectureSpec>, ArchitectureError> {
         if let Some(resolved) = self.resolved_architecture.get() {
             return resolved.as_ref().map(Option::as_ref).map_err(Clone::clone);
         }
-        let resolved = resolve_workspace_architecture_spec(
-            self.project_config.architecture.as_ref(),
-            self.rust.macro_architecture_config().as_ref(),
-        );
+        let resolved = self
+            .rust
+            .macro_architecture_config()
+            .and_then(|macro_config| {
+                resolve_workspace_architecture_spec(
+                    self.project_config.architecture.as_ref(),
+                    macro_config.as_ref(),
+                )
+            });
         self.resolved_architecture
             .get_or_init(|| resolved)
             .as_ref()
@@ -826,5 +832,94 @@ mod tests {
 
         assert_eq!(clean_findings.undeclared_component_dependencies.len(), 0);
         assert_eq!(fresh_findings.undeclared_component_dependencies.len(), 1);
+    }
+
+    #[test]
+    fn try_architecture_spec_resolves_qualified_macros_and_bin_crate_qualifier() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+                ("src/lib.rs", "pub mod architecture;\npub mod core;\n"),
+                (
+                    "src/architecture.rs",
+                    indoc::indoc! {r"
+                        omnicoach_arch::architecture_component!(Architecture);
+                        omnicoach_arch::define_architecture! {
+                            Architecture => [],
+                            Core => [],
+                            Bin => [Core],
+                        }
+                    "},
+                ),
+                (
+                    "src/core.rs",
+                    "omnicoach_arch::architecture_component!(Core);\n",
+                ),
+                (
+                    "src/bin/demo.rs",
+                    "omnicoach_arch::architecture_component!(demo::Bin);\nfn main() {}\n",
+                ),
+            ],
+        );
+        let index = ProjectIndex::new(ProjectLayout::discover(root, &source, &[]), &source);
+
+        let spec = index
+            .try_architecture_spec()
+            .expect("qualified macros should resolve")
+            .expect("spec should exist");
+        let roots: Vec<(&str, Vec<&str>)> = spec
+            .components
+            .iter()
+            .map(|component| {
+                (
+                    component.name.as_str(),
+                    component.roots.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            roots,
+            vec![
+                ("Architecture", vec!["architecture"]),
+                ("Core", vec!["core"]),
+                ("Bin", vec!["bin::demo"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn try_architecture_spec_fails_closed_on_unknown_macro_clause() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+                ("src/lib.rs", "pub mod architecture;\n"),
+                (
+                    "src/architecture.rs",
+                    indoc::indoc! {r#"
+                        omnicoach_arch::define_architecture! {
+                            Core => [] (exports: ["Order"]),
+                        }
+                    "#},
+                ),
+            ],
+        );
+        let index = ProjectIndex::new(ProjectLayout::discover(root, &source, &[]), &source);
+        let expected =
+            ArchitectureError::InvalidMacroDeclaration(omnicoach_arch::ParseError::UnknownClause {
+                target: "Core".to_owned(),
+                clause: "exports".to_owned(),
+            });
+
+        let error = index
+            .try_architecture_spec()
+            .expect_err("unknown macro clause must fail closed");
+
+        assert_eq!(error, expected);
+        assert_eq!(index.architecture_error(), Some(&expected));
     }
 }

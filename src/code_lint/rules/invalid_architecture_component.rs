@@ -188,6 +188,39 @@ crate::test_utils::rule_test!(
                         architecture_component!(Domain);
                     ",
                 },
+                valid_qualified_component_macro => {
+                    "src/lib.rs" => "
+                        pub mod architecture;
+                        pub mod domain;
+                    ",
+                    "src/architecture.rs" => "
+                        omnicoach_arch::architecture_component!(Architecture);
+                        omnicoach_arch::define_architecture! {
+                            Architecture => [],
+                            Domain => [],
+                        }
+                    ",
+                    "src/domain.rs" => "
+                        omnicoach_arch::architecture_component!(Domain);
+                    ",
+                },
+                valid_crate_qualified_bin_component_macro => {
+                    "Cargo.toml" => "[package]\nname = \"demo\"\n",
+                    "src/lib.rs" => "
+                        pub mod architecture;
+                    ",
+                    "src/architecture.rs" => "
+                        omnicoach_arch::architecture_component!(Architecture);
+                        omnicoach_arch::define_architecture! {
+                            Architecture => [],
+                            Bin => [],
+                        }
+                    ",
+                    "src/bin/demo.rs" => "
+                        omnicoach_arch::architecture_component!(demo::Bin);
+                        fn main() {}
+                    ",
+                },
                 test_gated_component_macro_ignored => {
                     "src/lib.rs" => "
                         pub fn run() {}
@@ -260,6 +293,18 @@ crate::test_utils::rule_test!(
                     ",
                     "src/domain/inner.rs" => "architecture_component!(Inner);",
                 } => ("src/domain/inner.rs", "architecture_component!(Inner);"),
+                malformed_three_segment_component_path => {
+                    "src/lib.rs" => "
+                        pub mod architecture;
+                        pub mod domain;
+                    ",
+                    "src/architecture.rs" => "
+                        omnicoach_arch::define_architecture! {
+                            Domain => [],
+                        }
+                    ",
+                    "src/domain.rs" => "omnicoach_arch::architecture_component!(a::b::Domain);",
+                } => ("src/domain.rs", "omnicoach_arch::architecture_component!(a::b::Domain);"),
                 component_macro_inside_inline_module => {
                     "src/lib.rs" => "
                         mod architecture;

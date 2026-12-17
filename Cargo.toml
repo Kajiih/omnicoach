@@ -92,6 +92,9 @@ globset = "0.4"
 ignore = "0.4"
 indoc = "2.0.7"
 line-index = "0.1.2"
+omnicoach-arch = { path = "crates/omnicoach-arch", version = "0.0.1", features = [
+    "parse"
+] }
 path-clean = "1.0"
 ra_ap_syntax = "0.0.357"
 rayon = "1.12"
