@@ -12,13 +12,14 @@ pub(in crate::code_lint::project) use self::architecture::{
 pub(in crate::code_lint) use self::architecture::{
     CrossComponentRelativePathFinding, FileArchitectureFindings,
     InvalidArchitectureComponentFinding, InvalidArchitectureComponentKind,
-    ReexportedPublicItemFinding, SiblingModuleDependencyFinding,
+    MissingArchitectureRootFinding, SiblingModuleDependencyFinding,
     UndeclaredComponentDependencyFinding, UnmappedArchitectureModuleFinding,
 };
 pub(in crate::code_lint::project) use self::config::{
-    ArchitectureComponentConfig, ArchitectureSubmoduleConfig, ProjectTomlError, WorkspaceAnchor,
+    ArchitectureComponentConfig, ArchitectureSubmoduleConfig, WorkspaceAnchor,
     normalize_relative_path,
 };
+pub use self::config::{ProjectConfigScope, ProjectTomlError};
 pub(in crate::code_lint) use self::facts::{
     ComponentFact, CrossModuleRefFact, ModuleFact, ProjectFacts, ProjectSourceFile,
 };

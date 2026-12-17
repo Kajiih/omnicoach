@@ -7,6 +7,7 @@ use super::config::{
 };
 use crate::diagnostic::SourceSpan;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 /// Synthetic module identifier representing a root module directly inside a configured source root.
 pub(in crate::code_lint::project) const ROOT_MODULE_TAG: &str = "<root>";
@@ -29,6 +30,14 @@ pub enum ArchitectureError {
     /// Invalid TOML syntax or unknown keys in `.omnicoach.toml`.
     #[error(transparent)]
     InvalidProjectToml(#[from] toml::de::Error),
+    /// Failed to read an architecture declaration file from disk or the file source.
+    #[error("failed to read `{}`: {message}", path.display())]
+    Io {
+        /// Path to the unreadable declaration file.
+        path: PathBuf,
+        /// Underlying I/O error message.
+        message: String,
+    },
 }
 
 impl From<ProjectTomlError> for ArchitectureError {
@@ -38,6 +47,7 @@ impl From<ProjectTomlError> for ArchitectureError {
             ProjectTomlError::Architecture(architecture_error) => {
                 Self::InvalidConfig(architecture_error)
             }
+            ProjectTomlError::Io { path, message } => Self::Io { path, message },
         }
     }
 }
@@ -426,8 +436,6 @@ pub(in crate::code_lint) struct UnmappedArchitectureModuleFinding {
 /// Reason an `architecture_component!(...)` macro call in source code has no effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::code_lint) enum InvalidArchitectureComponentKind {
-    /// No `define_architecture!` declaration exists in the crate's `architecture` module.
-    MissingDefineArchitecture,
     /// `.omnicoach.toml` declares `[[architecture.components]]`, so component macros are inactive.
     TomlArchitectureActive,
     /// `architecture_component!` appears inside an inner item instead of at the module root.
@@ -461,15 +469,14 @@ pub(in crate::code_lint) struct InvalidArchitectureComponentFinding {
     pub kind: InvalidArchitectureComponentKind,
 }
 
-/// Violation finding for `reexported-public-item`.
+/// Violation finding for `missing-architecture-root` (a component declared in
+/// `define_architecture!` that has no `architecture_component!(...)` root module).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::code_lint) struct ReexportedPublicItemFinding {
-    /// AST byte span of the offending `pub use` or `pub(...) use` item.
+pub(in crate::code_lint) struct MissingArchitectureRootFinding {
+    /// File-relative byte span of the declared component identifier inside `define_architecture!`.
     pub span: SourceSpan,
-    /// Source text of the re-export item.
-    pub expression: String,
-    /// Enclosing module path.
-    pub module: String,
+    /// Component identifier declared in `define_architecture!`.
+    pub component: String,
 }
 
 /// All architectural conformance findings evaluated for a single source file.
@@ -489,8 +496,8 @@ pub(in crate::code_lint) struct FileArchitectureFindings {
     pub unmapped_architecture_modules: Vec<UnmappedArchitectureModuleFinding>,
     /// Findings for `invalid-architecture-component` (Rust macro declarations).
     pub invalid_architecture_components: Vec<InvalidArchitectureComponentFinding>,
-    /// Findings for `reexported-public-item` (Rust `pub use` / `#[macro_export]`).
-    pub reexported_public_items: Vec<ReexportedPublicItemFinding>,
+    /// Findings for `missing-architecture-root` (Rust `define_architecture!` entries without roots).
+    pub missing_architecture_roots: Vec<MissingArchitectureRootFinding>,
 }
 
 /// Validates `config` and constructs a language-agnostic [`ArchitectureSpec`] with precomputed
@@ -563,7 +570,7 @@ pub(in crate::code_lint::project) fn deduplicate_findings(findings: &mut FileArc
     sort_and_dedup(&mut findings.private_component_imports, |f| f.span);
     sort_and_dedup(&mut findings.unmapped_architecture_modules, |f| f.span);
     sort_and_dedup(&mut findings.invalid_architecture_components, |f| f.span);
-    sort_and_dedup(&mut findings.reexported_public_items, |f| f.span);
+    sort_and_dedup(&mut findings.missing_architecture_roots, |f| f.span);
 }
 
 #[derive(Debug, Clone)]

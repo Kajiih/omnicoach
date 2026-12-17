@@ -2,6 +2,7 @@
 //! outside the crate root.
 
 use crate::code_lint::ast::ParsedFile;
+use crate::code_lint::ast::rust::summarize_rust_file;
 use crate::code_lint::contract::{ProjectCodeRule, RuleTarget};
 use crate::code_lint::project::ProjectContext;
 use crate::diagnostic::{Diagnostic, Language, RuleName, ViolationTemplate, violation_template};
@@ -79,24 +80,45 @@ fn check_file(
     project: &ProjectContext<'_>,
     (): (),
 ) -> Vec<Diagnostic> {
-    let Some(findings) = project.file_architecture_findings(file, path) else {
+    let source = file.source_text();
+    if !source.contains("use") && !source.contains("macro_export") {
+        return Vec::new();
+    }
+    let Some(module) = project.rust(path) else {
         return Vec::new();
     };
-    findings
-        .reexported_public_items
+    if module.is_crate_root() {
+        return Vec::new();
+    }
+    let summary = summarize_rust_file(file);
+    let mut diagnostics: Vec<Diagnostic> = summary
+        .visible_uses
         .iter()
-        .map(|finding| {
+        .filter(|reexport| !summary.is_private_child_facade_reexport(reexport))
+        .map(|reexport| {
             rule.diagnostic_at_span(
                 path,
                 file,
-                finding.span,
+                reexport.span,
                 &[
-                    ("expression", &finding.expression),
-                    ("module", &finding.module),
+                    ("expression", &reexport.declaration_text),
+                    ("module", module.module_path()),
                 ],
             )
         })
-        .collect()
+        .collect();
+    for span in summary.macro_exports {
+        diagnostics.push(rule.diagnostic_at_span(
+            path,
+            file,
+            span,
+            &[
+                ("expression", "#[macro_export]"),
+                ("module", module.module_path()),
+            ],
+        ));
+    }
+    diagnostics
 }
 
 #[cfg(test)]

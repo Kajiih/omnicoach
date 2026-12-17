@@ -4,6 +4,7 @@ use super::index::ProjectIndex;
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::project::foundation::{ArchitectureSpec, FileArchitectureFindings};
 use crate::code_lint::project::python::PythonModuleContext;
+use crate::code_lint::project::rust::RustModuleContext;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,6 +28,13 @@ impl<'a> ProjectContext<'a> {
     #[must_use]
     pub(crate) fn python(&self, path: &Path) -> PythonModuleContext<'a> {
         PythonModuleContext::new(&self.index.python, self.index.project_config(), path)
+    }
+
+    /// Returns read-only Rust module facts for `path`, or `None` outside the crate's Rust source
+    /// root.
+    #[must_use]
+    pub(in crate::code_lint) fn rust(&self, path: &Path) -> Option<RustModuleContext> {
+        RustModuleContext::from_layout(&self.index.layout().rust, path)
     }
 
     /// Returns true if `path` (normalized against this project's layout anchor) matches the

@@ -22,7 +22,7 @@ use self::taxonomy::CATALOG;
 pub use self::taxonomy::{AnalyzedInput, RegisteredRule, registered_topics};
 use crate::code_lint::project::{
     ArchitectureConfig, ArchitectureConfigError, CONFIG_FILE_NAME, ContextConfig, ProjectConfig,
-    compile_glob,
+    ProjectConfigScope, compile_glob,
 };
 use crate::config::{Config, HookConfig};
 use crate::diagnostic::RuleName;
@@ -402,6 +402,7 @@ pub fn parse_config_with_overrides(
             context: raw.context,
             root_dir: None,
             architecture: raw.architecture,
+            scope: ProjectConfigScope::Discovered,
         },
         hook: raw.hook,
         per_file_ignores,
@@ -504,6 +505,11 @@ fn load_domain_config_with(
         resolve_domain_config_with(start_directory, overrides, domain, global_config_path)?;
     let mut config = parse_config_with_overrides(&resolved.content, overrides)?;
     config.project.root_dir = Some(resolved.root_dir);
+    config.project.scope = if resolved.origin == ConfigOrigin::Explicit {
+        ProjectConfigScope::Explicit
+    } else {
+        ProjectConfigScope::Discovered
+    };
     if resolved.origin == ConfigOrigin::Repository && config.hook != HookConfig::default() {
         config.hook = HookConfig::default();
         config.warnings.push(
@@ -586,10 +592,14 @@ fn resolve_domain_config_with(
 
     if let Some(explicit_path) = overrides.config_path.as_deref() {
         let content = read_config_at(explicit_path)?;
-        let root_dir = resolve_against_cwd(explicit_path, Some(start_directory))
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| lexical_normalize(start_directory), Path::to_path_buf);
+        let working_dir = std::env::current_dir().ok();
+        let root_dir = resolve_against_cwd(
+            explicit_path,
+            working_dir.as_deref().or(Some(start_directory)),
+        )
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| lexical_normalize(start_directory), Path::to_path_buf);
         return Ok(ResolvedDomainConfig {
             content,
             root_dir,

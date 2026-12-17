@@ -73,6 +73,7 @@ omnicoach_arch::define_architecture! {
             architecture => [layout, paths],
             index => [architecture, layout, paths],
             facts => [index, layout, paths],
+            query => [layout, paths],
         }),
         context => [foundation, python, rust] (modules: {
             layout => [],

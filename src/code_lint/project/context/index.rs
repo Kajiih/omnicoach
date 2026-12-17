@@ -4,8 +4,8 @@ use super::layout::ProjectLayout;
 use crate::code_lint::ast::ParsedFile;
 use crate::code_lint::project::foundation::{
     ArchitectureConfig, ArchitectureError, ArchitectureSpec, CONFIG_FILE_NAME,
-    FileArchitectureFindings, FileSource, ProjectConfig, ProjectSourceFile, ProjectTomlError,
-    build_architecture_spec, is_vcs_boundary,
+    FileArchitectureFindings, FileSource, ProjectConfig, ProjectConfigScope, ProjectSourceFile,
+    ProjectTomlError, build_architecture_spec, is_vcs_boundary,
 };
 use crate::code_lint::project::python::PythonIndex;
 use crate::code_lint::project::rust::RustIndex;
@@ -95,29 +95,37 @@ impl<'s> ProjectIndex<'s> {
         source: &'s dyn FileSource,
         config: &ProjectConfig,
     ) -> Result<Self, ProjectTomlError> {
+        let is_explicit = config.scope == ProjectConfigScope::Explicit;
         let external_config_file = find_external_config_file(&base_layout.project_root, source);
-        let applies_to_project = config.root_dir.as_deref().map_or_else(
-            || {
-                config.architecture.is_some()
-                    || !config.context.source_roots.is_empty()
-                    || external_config_file.is_none()
-            },
-            |config_root| {
-                let resolved_config_root = base_layout.resolve_query_path(config_root);
-                base_layout.project_root == resolved_config_root
-                    || (base_layout.project_root.starts_with(&resolved_config_root)
-                        && external_config_file.as_ref().is_none_or(|external_path| {
-                            external_path.parent() == Some(resolved_config_root.as_path())
-                        }))
-            },
-        );
+        let applies_to_project = is_explicit
+            || config.root_dir.as_deref().map_or_else(
+                || {
+                    config.architecture.is_some()
+                        || !config.context.source_roots.is_empty()
+                        || external_config_file.is_none()
+                },
+                |config_root| {
+                    let resolved_config_root = base_layout.resolve_query_path(config_root);
+                    base_layout.project_root == resolved_config_root
+                        || (base_layout.project_root.starts_with(&resolved_config_root)
+                            && external_config_file.as_ref().is_none_or(|external_path| {
+                                external_path.parent() == Some(resolved_config_root.as_path())
+                            }))
+                },
+            );
         if applies_to_project {
             let mut effective_config = config.clone();
             let resolved_root = effective_config.root_dir.as_deref().map_or_else(
                 || base_layout.project_root.clone(),
                 |root| base_layout.resolve_query_path(root),
             );
-            effective_config.root_dir = Some(resolved_root);
+            let anchored_root =
+                if is_explicit && !base_layout.project_root.starts_with(&resolved_root) {
+                    base_layout.project_root.clone()
+                } else {
+                    resolved_root
+                };
+            effective_config.root_dir = Some(anchored_root);
             let configured_roots = effective_config.configured_source_roots();
             let layout = base_layout.with_configured_roots(&configured_roots);
             return Ok(Self::new(layout, source).with_project_config(effective_config));
@@ -129,12 +137,21 @@ impl<'s> ProjectIndex<'s> {
             };
             return Ok(Self::new(base_layout, source).with_project_config(default_config));
         };
-        let Ok(content) = source.read_to_string(&external_config_path) else {
-            let default_config = ProjectConfig {
-                root_dir: Some(base_layout.project_root.clone()),
-                ..ProjectConfig::default()
-            };
-            return Ok(Self::new(base_layout, source).with_project_config(default_config));
+        let content = match source.read_to_string(&external_config_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let default_config = ProjectConfig {
+                    root_dir: Some(base_layout.project_root.clone()),
+                    ..ProjectConfig::default()
+                };
+                return Ok(Self::new(base_layout, source).with_project_config(default_config));
+            }
+            Err(error) => {
+                return Err(ProjectTomlError::Io {
+                    path: external_config_path,
+                    message: error.to_string(),
+                });
+            }
         };
         let mut external = ProjectConfig::from_toml_str(&content)?;
         external.root_dir = external_config_path
@@ -253,19 +270,8 @@ impl<'s> ProjectIndex<'s> {
         file: &ParsedFile,
         path: &Path,
     ) -> Option<Arc<FileArchitectureFindings>> {
-        let resolved = self.try_architecture_spec().ok()?;
+        let spec = self.try_architecture_spec().ok()??;
         let source_text = file.source_text();
-        let mode = match file.lang() {
-            Language::Python => ArchitectureEvalMode::Python(resolved?),
-            Language::Rust => {
-                if resolved.is_none()
-                    && !RustIndex::has_unconfigured_architecture_candidates(&source_text)
-                {
-                    return None;
-                }
-                ArchitectureEvalMode::Rust(resolved)
-            }
-        };
         let fingerprint = source_fingerprint(&source_text);
         let normalized_path = self.layout.resolve_query_path(path);
         {
@@ -279,15 +285,14 @@ impl<'s> ProjectIndex<'s> {
                 return Some(Arc::clone(cached));
             }
         }
-        let evaluated = Arc::new(match mode {
-            ArchitectureEvalMode::Python(spec) => {
+        let evaluated = Arc::new(match file.lang() {
+            Language::Python => {
                 self.python
                     .evaluate_file_architecture(file, &normalized_path, spec)
             }
-            ArchitectureEvalMode::Rust(spec) => {
-                self.rust
-                    .evaluate_file_architecture(file, &normalized_path, spec)
-            }
+            Language::Rust => self
+                .rust
+                .evaluate_file_architecture(file, &normalized_path, spec),
         });
         {
             let mut guard = self
@@ -298,11 +303,6 @@ impl<'s> ProjectIndex<'s> {
         }
         Some(evaluated)
     }
-}
-
-enum ArchitectureEvalMode<'a> {
-    Python(&'a ArchitectureSpec),
-    Rust(Option<&'a ArchitectureSpec>),
 }
 
 fn resolve_workspace_architecture_spec(
@@ -535,34 +535,62 @@ mod tests {
     }
 
     #[test]
-    fn stray_component_macro_without_architecture_spec_is_reported_only_when_present() {
+    fn unconfigured_crate_returns_no_architecture_findings() {
         let root = Path::new("/repo");
         let core_src = "architecture_component!(Core);\npub fn run() {}\n";
-        let util_src = "pub fn helper() {}\n";
         let source = MemoryFileSource::from_relative_files(
             root,
             &[
                 ("Cargo.toml", "[package]\nname = \"demo\"\n"),
-                ("src/lib.rs", "pub mod core;\npub mod util;\n"),
+                ("src/lib.rs", "pub mod core;\n"),
                 ("src/core.rs", core_src),
-                ("src/util.rs", util_src),
             ],
         );
         let index = ProjectIndex::new(ProjectLayout::discover(root, &source, &[]), &source);
-        let parsed_util = ParsedFile::rust(util_src);
-        let util_findings =
-            index.file_architecture_findings(&parsed_util, &root.join("src/util.rs"));
         let parsed_core = ParsedFile::rust(core_src);
-        let core_findings = index
-            .file_architecture_findings(&parsed_core, &root.join("src/core.rs"))
-            .expect("stray architecture_component! should produce findings");
 
         assert!(index.architecture_spec().is_none());
-        assert!(util_findings.is_none());
-        assert_eq!(core_findings.invalid_architecture_components.len(), 1);
+        assert!(
+            index
+                .file_architecture_findings(&parsed_core, &root.join("src/core.rs"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn explicit_config_preserves_enclosing_root_and_reanchors_outside_root() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("packages/app/pyproject.toml", "[project]\nname = \"app\"\n"),
+                ("packages/app/src/app/__init__.py", ""),
+            ],
+        );
+        let enclosing = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            scope: ProjectConfigScope::Explicit,
+            ..ProjectConfig::default()
+        };
+        let outside = ProjectConfig {
+            root_dir: Some(PathBuf::from("/tmp/cfg")),
+            scope: ProjectConfigScope::Explicit,
+            ..ProjectConfig::default()
+        };
+        let enclosing_index =
+            ProjectIndex::discover_with_config(&root.join("packages/app"), &source, &enclosing)
+                .expect("enclosing explicit config");
+        let outside_index =
+            ProjectIndex::discover_with_config(&root.join("packages/app"), &source, &outside)
+                .expect("outside explicit config");
+
         assert_eq!(
-            core_findings.invalid_architecture_components[0].kind,
-            InvalidArchitectureComponentKind::MissingDefineArchitecture
+            enclosing_index.project_config().root_dir.as_deref(),
+            Some(root)
+        );
+        assert_eq!(
+            outside_index.project_config().root_dir.as_deref(),
+            Some(root.join("packages/app").as_path())
         );
     }
 

@@ -176,6 +176,28 @@ pub enum ProjectTomlError {
     /// Invalid `[architecture]` DAG or `public-exports` glob.
     #[error(transparent)]
     Architecture(#[from] ArchitectureConfigError),
+    /// Failed to read `.omnicoach.toml` from disk or the file source.
+    #[error("failed to read `{}`: {message}", path.display())]
+    Io {
+        /// Path to the unreadable configuration file.
+        path: PathBuf,
+        /// Underlying I/O error message.
+        message: String,
+    },
+}
+
+/// Whether a [`ProjectConfig`] applies only to projects under its `root_dir` (respecting
+/// closer `.omnicoach.toml` files), came from user-global fallback configuration, or overrides
+/// discovery for every evaluated project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectConfigScope {
+    /// Discovered from repository configuration or defaults.
+    #[default]
+    Discovered,
+    /// Loaded from user-global configuration when no repository `.omnicoach.toml` was found.
+    Global,
+    /// Supplied explicitly, overriding closer `.omnicoach.toml` files for every evaluated project.
+    Explicit,
 }
 
 /// Rule-registry-independent project layout, path context, and `[architecture]` settings from `.omnicoach.toml`.
@@ -187,6 +209,8 @@ pub struct ProjectConfig {
     pub root_dir: Option<PathBuf>,
     /// Optional validated `[architecture]` block declared in `.omnicoach.toml`.
     pub(crate) architecture: Option<ArchitectureConfig>,
+    /// Whether this configuration was discovered or supplied explicitly.
+    pub(crate) scope: ProjectConfigScope,
 }
 
 impl ProjectConfig {
@@ -206,6 +230,7 @@ impl ProjectConfig {
             context: raw.context,
             root_dir: None,
             architecture: raw.architecture,
+            scope: ProjectConfigScope::Discovered,
         })
     }
 
@@ -549,11 +574,11 @@ mod tests {
     #[test]
     fn test_from_toml_str_parses_context_and_architecture_while_ignoring_rule_keys() {
         let parsed = ProjectConfig::from_toml_str(indoc::indoc! {r#"
-            select = ["architecture"]
+            select = ["testing"]
             ignore = ["single-letter-name"]
 
             [per-file-ignores]
-            "scripts/**" = ["architecture"]
+            "scripts/**" = ["testing"]
 
             [context]
             source-roots = ["python"]

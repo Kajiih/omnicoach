@@ -146,7 +146,7 @@ fn test_repo_architecture_file_matches_compiled_enum() {
     let parsed_names: Vec<&str> = header
         .defined_architecture
         .iter()
-        .map(|component| component.name.as_str())
+        .map(|entry| entry.component.name.as_str())
         .collect();
     let compiled_names: Vec<&str> = ArchitectureComponent::all()
         .iter()
@@ -194,6 +194,7 @@ const ALLOWED_CONTEXT_DELEGATION_BINDINGS: &[&str] = &[
     "PythonIndex",
     "RustIndex",
     "PythonModuleContext",
+    "RustModuleContext",
     "collect_python_project_facts",
     "collect_rust_project_facts",
 ];
@@ -203,6 +204,7 @@ const ALLOWED_FACADE_DELEGATION_BINDINGS: &[&str] = &[
     "rust",
     "PythonClassId",
     "PythonModuleContext",
+    "RustModuleContext",
     "DocumentedOverrideMethod",
     "ResolvedClassAncestors",
 ];

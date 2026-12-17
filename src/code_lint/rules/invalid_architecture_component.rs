@@ -33,13 +33,12 @@ pub const RULE: ProjectCodeRule = ProjectCodeRule {
         doc: RuleDoc {
             summary: "Flags Rust `architecture_component!` declarations that do not establish a valid component root.",
             what_it_does: indoc::indoc! {r"
-                Checks every production `architecture_component!(...)` macro call in a Rust crate
-                and flags declarations that `omnicoach` ignores: calls in a crate without
-                `define_architecture!` in its `architecture` module (`src/architecture.rs` or
-                `src/architecture/mod.rs`), calls in a repository whose architecture comes from
-                `.omnicoach.toml`, calls naming a component absent from `define_architecture!`,
-                calls nested inside an inline item, duplicate top-level calls in the same module,
-                and calls inside a module subtree whose ancestor already declares a component root."},
+                Checks every production `architecture_component!(...)` macro call in a configured
+                Rust crate and flags declarations that `omnicoach` ignores: calls in a repository
+                whose architecture comes from `.omnicoach.toml`, calls naming a component absent
+                from `define_architecture!`, calls nested inside an inline item, duplicate
+                top-level calls in the same module, and calls inside a module subtree whose
+                ancestor already declares a component root."},
             why_is_this_bad: indoc::indoc! {r"
                 An `architecture_component!` marker that has no effect silently leaves the module
                 unmapped (or governed by an ancestor component) while looking to readers like an
@@ -121,9 +120,6 @@ fn check_file(
 
 fn format_reason(kind: &InvalidArchitectureComponentKind, component: &str, module: &str) -> String {
     match kind {
-        InvalidArchitectureComponentKind::MissingDefineArchitecture => {
-            "no `define_architecture!` declaration exists in `architecture`".to_owned()
-        }
         InvalidArchitectureComponentKind::TomlArchitectureActive => {
             "`.omnicoach.toml` declares `[[architecture.components]]`, so Rust component macros are inactive"
                 .to_owned()
@@ -233,24 +229,6 @@ crate::test_utils::rule_test!(
                 },
             ],
             fail: [
-                stray_without_define_architecture => {
-                    "src/lib.rs" => "pub mod domain;",
-                    "src/domain.rs" => "
-                        architecture_component!(Domain);
-                    ",
-                } => ("src/domain.rs", "architecture_component!(Domain);"),
-                define_architecture_outside_architecture_module => {
-                    "src/lib.rs" => "
-                        pub mod domain;
-
-                        define_architecture! {
-                            Domain => [],
-                        }
-                    ",
-                    "src/domain.rs" => "
-                        architecture_component!(Domain);
-                    ",
-                } => ("src/domain.rs", "architecture_component!(Domain);"),
                 stray_when_toml_architecture_active => {
                     ".omnicoach.toml" => r#"
                         [[architecture.components]]

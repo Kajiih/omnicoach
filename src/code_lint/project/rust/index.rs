@@ -3,7 +3,7 @@
 use super::architecture::{
     MAX_REEXPORT_HOPS, RUST_ARCHITECTURE_MODULE, SiblingIsolationRule,
     architecture_config_from_rust_headers, build_rust_sibling_isolation_rules,
-    evaluate_rust_file_architecture, evaluate_stray_rust_component_markers,
+    evaluate_rust_file_architecture,
 };
 use super::layout::RustLayout;
 use super::paths::{LIB_CRATE_ROOT, resolve_rust_reference_path};
@@ -29,7 +29,7 @@ pub(in crate::code_lint::project) struct RustIndex<'s> {
     layout: RustLayout,
     source: &'s dyn FileSource,
     slots: Mutex<HashMap<String, RustSlot>>,
-    all_headers: OnceLock<BTreeMap<String, Arc<RustFileSummary>>>,
+    all_headers: OnceLock<Result<BTreeMap<String, Arc<RustFileSummary>>, ArchitectureError>>,
     sibling_rules: OnceLock<Vec<SiblingIsolationRule>>,
 }
 
@@ -87,7 +87,9 @@ impl<'s> RustIndex<'s> {
     /// # Errors
     ///
     /// Returns [`ArchitectureError::InvalidMacroDeclaration`] when `define_architecture!` contains
-    /// an unknown, duplicate, or out-of-order clause or malformed syntax.
+    /// an unknown, duplicate, or out-of-order clause or malformed syntax, or
+    /// [`ArchitectureError::Io`] when `src/architecture.rs` or a Rust source file under
+    /// `source_root` cannot be read or traversed.
     pub(in crate::code_lint::project) fn macro_architecture_config(
         &self,
     ) -> Result<Option<ArchitectureConfig>, ArchitectureError> {
@@ -95,48 +97,28 @@ impl<'s> RustIndex<'s> {
             return Ok(None);
         }
         Ok(Some(architecture_config_from_rust_headers(
-            self.macro_headers_map(),
+            self.macro_headers_map()?,
         )))
     }
 
-    /// Returns true if a Rust file `source_text` may produce architectural findings even when no
-    /// [`ArchitectureSpec`] is declared (stray `architecture_component!`, `pub use`, or
-    /// `#[macro_export]`).
-    #[must_use]
-    pub(in crate::code_lint::project) fn has_unconfigured_architecture_candidates(
-        source_text: &str,
-    ) -> bool {
-        source_text.contains(ARCHITECTURE_COMPONENT_CALL_PREFIX)
-            || source_text.contains("use")
-            || source_text.contains("macro_export")
-    }
-
-    /// Evaluates Rust architectural conformance findings for `file` (`path`), falling back to
-    /// spec-independent stray-marker and re-export checks when `spec` is `None`.
+    /// Evaluates Rust architectural conformance findings for `file` (`path`) against `spec`.
     #[must_use]
     pub(in crate::code_lint::project) fn evaluate_file_architecture(
         &self,
         file: &ParsedFile,
         path: &Path,
-        spec: Option<&ArchitectureSpec>,
+        spec: &ArchitectureSpec,
     ) -> FileArchitectureFindings {
-        spec.map_or_else(
-            || evaluate_stray_rust_component_markers(file, path, &self.layout),
-            |resolved| {
-                let sibling_rules = self.sibling_rules.get_or_init(|| {
-                    build_rust_sibling_isolation_rules(&resolved.components, |root| {
-                        self.summary(root)
-                    })
-                });
-                evaluate_rust_file_architecture(
-                    file,
-                    path,
-                    &self.layout,
-                    resolved,
-                    sibling_rules,
-                    |module, symbol| self.resolve_reexport(module, symbol),
-                )
-            },
+        let sibling_rules = self.sibling_rules.get_or_init(|| {
+            build_rust_sibling_isolation_rules(&spec.components, |root| self.summary(root))
+        });
+        evaluate_rust_file_architecture(
+            file,
+            path,
+            &self.layout,
+            spec,
+            sibling_rules,
+            |module, symbol| self.resolve_reexport(module, symbol),
         )
     }
 
@@ -230,36 +212,52 @@ impl<'s> RustIndex<'s> {
         })
     }
 
-    fn macro_headers_map(&self) -> &BTreeMap<String, Arc<RustFileSummary>> {
+    fn macro_headers_map(
+        &self,
+    ) -> Result<&BTreeMap<String, Arc<RustFileSummary>>, ArchitectureError> {
         if let Some(headers) = self.all_headers.get() {
-            return headers;
+            return headers.as_ref().map_err(Clone::clone);
         }
         // Compute outside `OnceLock::get_or_init` so Rayon work-stealing inside
         // `collect_macro_headers` cannot re-enter and deadlock on `self.all_headers` while another
         // thread waits on it.
         let headers = self.collect_macro_headers();
-        self.all_headers.get_or_init(|| headers)
+        self.all_headers
+            .get_or_init(|| headers)
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
-    fn collect_macro_headers(&self) -> BTreeMap<String, Arc<RustFileSummary>> {
+    fn collect_macro_headers(
+        &self,
+    ) -> Result<BTreeMap<String, Arc<RustFileSummary>>, ArchitectureError> {
         if !self.source.is_dir(&self.layout.source_root) {
-            return BTreeMap::new();
+            return Ok(BTreeMap::new());
         }
         let rust_files: Vec<PathBuf> = self
             .source
-            .walk_files(&self.layout.source_root)
-            .unwrap_or_default()
+            .walk_files_strict(&self.layout.source_root)
+            .map_err(|error| ArchitectureError::Io {
+                path: self.layout.source_root.clone(),
+                message: error.to_string(),
+            })?
             .into_iter()
             .filter(|path| {
                 path.extension()
                     .is_some_and(|extension| extension == RUST_EXTENSION)
             })
             .collect();
-        rust_files
+        let parsed_entries: Vec<Result<Option<ModuleHeaderEntry>, ArchitectureError>> = rust_files
             .par_iter()
-            .filter_map(|path| self.parse_macro_candidate_header(path))
-            .map(|entry| (entry.module, entry.summary))
-            .collect()
+            .map(|path| self.parse_macro_candidate_header(path))
+            .collect();
+        let mut headers = BTreeMap::new();
+        for entry in parsed_entries {
+            if let Some(entry) = entry? {
+                headers.insert(entry.module, entry.summary);
+            }
+        }
+        Ok(headers)
     }
 
     /// Whether the crate declares `define_architecture!` in its `architecture` module
@@ -267,45 +265,66 @@ impl<'s> RustIndex<'s> {
     /// recognized, so crates without one pay at most a single module probe instead of a crate-wide
     /// header scan.
     fn declares_architecture(&self) -> Result<bool, ArchitectureError> {
-        let slot = self.slot(RUST_ARCHITECTURE_MODULE);
-        if let Some(cached) = slot.get() {
-            return header_declares_architecture(cached.as_deref());
+        if let Some(Some(cached)) = self.slot(RUST_ARCHITECTURE_MODULE).get() {
+            return header_declares_architecture(cached);
         }
-        let Some(text) = self
+        let Some(path) = self
             .layout
             .module_file(RUST_ARCHITECTURE_MODULE, self.source)
-            .and_then(|path| self.source.read_to_string(&path).ok())
-            .filter(|text| text.contains(DEFINE_ARCHITECTURE_CALL_PREFIX))
         else {
             return Ok(false);
         };
-        let summary = slot.get_or_init(|| {
-            let parsed = ParsedFile::rust(&text);
-            Some(Arc::new(summarize_rust_module_header(&parsed)))
-        });
-        header_declares_architecture(summary.as_deref())
+        let Some(summary) = self.load_header_if(RUST_ARCHITECTURE_MODULE, &path, |text| {
+            text.contains(DEFINE_ARCHITECTURE_CALL_PREFIX)
+        })?
+        else {
+            return Ok(false);
+        };
+        header_declares_architecture(&summary)
     }
 
-    fn parse_macro_candidate_header(&self, path: &Path) -> Option<ModuleHeaderEntry> {
-        let module = self.layout.module_of_path(path)?;
-        let slot = self.slot(&module);
-        if let Some(cached) = slot.get() {
-            return Some(ModuleHeaderEntry {
-                module,
-                summary: Arc::clone(cached.as_ref()?),
-            });
+    fn parse_macro_candidate_header(
+        &self,
+        path: &Path,
+    ) -> Result<Option<ModuleHeaderEntry>, ArchitectureError> {
+        let Some(module) = self.layout.module_of_path(path) else {
+            return Ok(None);
+        };
+        let Some(summary) =
+            self.load_header_if(&module, path, has_rust_architecture_macro_candidate)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ModuleHeaderEntry { module, summary }))
+    }
+
+    fn load_header_if(
+        &self,
+        module: &str,
+        path: &Path,
+        matches_prefilter: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<Arc<RustFileSummary>>, ArchitectureError> {
+        let slot = self.slot(module);
+        if let Some(Some(cached)) = slot.get() {
+            return Ok(Some(Arc::clone(cached)));
         }
-        let text = self.source.read_to_string(path).ok()?;
-        if !has_rust_architecture_macro_candidate(&text) {
-            return None;
+        let text = match self.source.read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ArchitectureError::Io {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        if !matches_prefilter(&text) {
+            return Ok(None);
         }
-        let summary = slot
-            .get_or_init(|| {
-                let parsed = ParsedFile::rust(&text);
-                Some(Arc::new(summarize_rust_module_header(&parsed)))
-            })
-            .clone()?;
-        Some(ModuleHeaderEntry { module, summary })
+        let parsed = ParsedFile::rust(&text);
+        let summary = Arc::new(summarize_rust_module_header(&parsed));
+        let _ = slot.set(Some(Arc::clone(&summary)));
+        Ok(Some(summary))
     }
 
     fn resolve_reexport(&self, module: &str, symbol: &str) -> Option<String> {
@@ -359,12 +378,7 @@ struct ModuleHeaderEntry {
     summary: Arc<RustFileSummary>,
 }
 
-fn header_declares_architecture(
-    header: Option<&RustFileSummary>,
-) -> Result<bool, ArchitectureError> {
-    let Some(summary) = header else {
-        return Ok(false);
-    };
+fn header_declares_architecture(summary: &RustFileSummary) -> Result<bool, ArchitectureError> {
     if let Some(error) = &summary.architecture_parse_error {
         return Err(ArchitectureError::InvalidMacroDeclaration(error.clone()));
     }

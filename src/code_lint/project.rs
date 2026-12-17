@@ -15,7 +15,7 @@ pub(super) use self::context::{
 };
 #[cfg(test)]
 pub(super) use self::foundation::CrossModuleRefFact;
-pub(crate) use self::foundation::{ArchitectureConfig, compile_glob};
+pub(crate) use self::foundation::{ArchitectureConfig, ProjectConfigScope, compile_glob};
 pub(super) use self::foundation::{
     ComponentFact, InvalidArchitectureComponentKind, ModuleFact, OverlayFileSource, ProjectFacts,
     ProjectSourceFile,
@@ -32,6 +32,11 @@ pub(super) use self::python::{
     DocumentedOverrideMethod, ImportedProtocolBinding, ResolvedClassAncestors,
 };
 pub(super) use self::python::{ProtocolSummary, PythonClassId};
+#[expect(
+    unused_imports,
+    reason = "re-exported so ProjectContext::rust return type remains nameable across code_lint callers"
+)]
+pub(super) use self::rust::RustModuleContext;
 
 pub use self::context::{ProjectContext, ProjectIndex, ProjectLayout};
 pub use self::foundation::{

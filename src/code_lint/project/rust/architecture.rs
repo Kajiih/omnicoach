@@ -7,16 +7,16 @@ use super::paths::{
     resolve_inherited_component_with_root, resolve_rust_reference_path, rust_subpath_under_root,
 };
 use crate::code_lint::ast::ParsedFile;
-use crate::code_lint::ast::rust::{RustFileSummary, summarize_rust_file};
+use crate::code_lint::ast::rust::{RustFileSummary, SpannedDefinedComponent, summarize_rust_file};
 use crate::code_lint::project::foundation::{
     ArchitectureComponentConfig, ArchitectureConfig, ArchitectureSpec, ArchitectureSubmoduleConfig,
     ComponentSpec, CrossComponentReference, CrossComponentRelativePathFinding,
     FileArchitectureFindings, InvalidArchitectureComponentFinding,
-    InvalidArchitectureComponentKind, ReexportedPublicItemFinding, SiblingModuleDependencyFinding,
-    UnmappedArchitectureModuleFinding, deduplicate_findings,
+    InvalidArchitectureComponentKind, MissingArchitectureRootFinding,
+    SiblingModuleDependencyFinding, UnmappedArchitectureModuleFinding, deduplicate_findings,
 };
 use crate::diagnostic::SourceSpan;
-use omnicoach_arch::{DefinedComponent, DefinedSubmodule};
+use omnicoach_arch::DefinedSubmodule;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -52,14 +52,17 @@ pub(super) fn evaluate_rust_file_architecture(
         return FileArchitectureFindings::default();
     };
     let summary = summarize_rust_file(file);
-    let mut findings = FileArchitectureFindings {
-        reexported_public_items: collect_rust_reexported_public_items(&module_path, &summary),
-        ..FileArchitectureFindings::default()
-    };
+    let mut findings = FileArchitectureFindings::default();
     if spec.components.is_empty() && !spec.from_macro_declarations {
-        deduplicate_findings(&mut findings);
         return findings;
     }
+
+    collect_rust_missing_architecture_roots(
+        &module_path,
+        &summary,
+        spec,
+        &mut findings.missing_architecture_roots,
+    );
 
     let enclosing = resolve_inherited_component_with_root(&module_path, spec.component_roots());
     let has_invalid_macro = check_rust_invalid_component_markers(
@@ -151,38 +154,6 @@ pub(super) fn evaluate_rust_file_architecture(
     findings
 }
 
-/// Evaluates spec-independent Rust architectural findings (stray `architecture_component!(...)`
-/// macro calls and non-root `pub use` re-exports) in `file` (`path`) when the project declares no
-/// [`ArchitectureSpec`].
-#[must_use]
-pub(super) fn evaluate_stray_rust_component_markers(
-    file: &ParsedFile,
-    path: &Path,
-    layout: &RustLayout,
-) -> FileArchitectureFindings {
-    let Some(module_path) = layout.module_of_path(path) else {
-        return FileArchitectureFindings::default();
-    };
-    let summary = summarize_rust_file(file);
-    let reexported_public_items = collect_rust_reexported_public_items(&module_path, &summary);
-    let mut findings = FileArchitectureFindings {
-        invalid_architecture_components: summary
-            .architecture_components
-            .into_iter()
-            .map(|(span, component)| InvalidArchitectureComponentFinding {
-                span,
-                component,
-                module: module_path.clone(),
-                kind: InvalidArchitectureComponentKind::MissingDefineArchitecture,
-            })
-            .collect(),
-        reexported_public_items,
-        ..FileArchitectureFindings::default()
-    };
-    deduplicate_findings(&mut findings);
-    findings
-}
-
 /// Synthesizes the component DAG of a crate that declares `define_architecture!` in its
 /// `architecture` module: components and dependencies from `define_architecture!`, roots from the
 /// modules declaring `architecture_component!(...)`.
@@ -190,12 +161,12 @@ pub(super) fn evaluate_stray_rust_component_markers(
 pub(super) fn architecture_config_from_rust_headers(
     rust_headers: &BTreeMap<String, Arc<RustFileSummary>>,
 ) -> ArchitectureConfig {
-    let defined_entries: &[DefinedComponent] = rust_headers
+    let defined_entries: &[SpannedDefinedComponent] = rust_headers
         .get(RUST_ARCHITECTURE_MODULE)
         .map_or(&[], |summary| summary.defined_architecture.as_slice());
     let defined_names: HashSet<&str> = defined_entries
         .iter()
-        .map(|entry| entry.name.as_str())
+        .map(|entry| entry.component.name.as_str())
         .collect();
 
     let mut accepted_roots: BTreeMap<String, String> = BTreeMap::new();
@@ -226,15 +197,18 @@ pub(super) fn architecture_config_from_rust_headers(
     let components = defined_entries
         .iter()
         .map(|entry| {
-            let roots = roots_by_component.remove(&entry.name).unwrap_or_default();
+            let component = &entry.component;
+            let roots = roots_by_component
+                .remove(&component.name)
+                .unwrap_or_default();
             ArchitectureComponentConfig {
-                name: entry.name.clone(),
+                name: component.name.clone(),
                 roots,
-                depends_on: entry.depends_on.clone(),
+                depends_on: component.depends_on.clone(),
                 isolate_children: true,
-                owns_external: entry.owns_external.clone(),
+                owns_external: component.owns_external.clone(),
                 public_exports: None,
-                submodules: submodule_configs_from_defined(&entry.submodules),
+                submodules: submodule_configs_from_defined(&component.submodules),
             }
         })
         .collect();
@@ -317,6 +291,28 @@ pub(super) fn build_rust_sibling_isolation_rules(
         }
     }
     rules
+}
+
+fn collect_rust_missing_architecture_roots(
+    module_path: &str,
+    summary: &RustFileSummary,
+    spec: &ArchitectureSpec,
+    findings: &mut Vec<MissingArchitectureRootFinding>,
+) {
+    if !spec.from_macro_declarations || module_path != RUST_ARCHITECTURE_MODULE {
+        return;
+    }
+    for entry in &summary.defined_architecture {
+        if spec
+            .component_spec(&entry.component.name)
+            .is_some_and(|component| component.roots.is_empty())
+        {
+            findings.push(MissingArchitectureRootFinding {
+                span: entry.name_span,
+                component: entry.component.name.clone(),
+            });
+        }
+    }
 }
 
 fn check_rust_invalid_component_markers(
@@ -638,33 +634,6 @@ fn check_rust_sibling_isolation(
             });
         }
     }
-}
-
-fn collect_rust_reexported_public_items(
-    module_path: &str,
-    summary: &RustFileSummary,
-) -> Vec<ReexportedPublicItemFinding> {
-    if is_rust_crate_root(module_path) {
-        return Vec::new();
-    }
-    let mut items: Vec<ReexportedPublicItemFinding> = summary
-        .visible_uses
-        .iter()
-        .filter(|reexport| !summary.is_private_child_facade_reexport(reexport))
-        .map(|reexport| ReexportedPublicItemFinding {
-            span: reexport.span,
-            expression: reexport.declaration_text.clone(),
-            module: module_path.to_owned(),
-        })
-        .collect();
-    for &span in &summary.macro_exports {
-        items.push(ReexportedPublicItemFinding {
-            span,
-            expression: "#[macro_export]".to_owned(),
-            module: module_path.to_owned(),
-        });
-    }
-    items
 }
 
 #[cfg(test)]

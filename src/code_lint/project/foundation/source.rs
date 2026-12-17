@@ -38,17 +38,17 @@ pub trait FileSource: Send + Sync {
     ///
     /// Returns an I/O error if `directory` does not exist or cannot be traversed.
     fn walk_files(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
-        if !self.is_dir(directory) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                directory.display().to_string(),
-            ));
-        }
-        let mut files = Vec::new();
-        walk_file_source_recursive(self, directory, &mut files);
-        files.sort();
-        files.dedup();
-        Ok(files)
+        walk_file_source(self, directory, WalkErrorMode::Skip)
+    }
+
+    /// Recursively lists all non-ignored regular files under `directory`, propagating any
+    /// directory-traversal error rather than skipping unreadable subdirectories.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if `directory` does not exist or any entry cannot be traversed.
+    fn walk_files_strict(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
+        walk_file_source(self, directory, WalkErrorMode::Propagate)
     }
 
     /// Returns the working directory used to resolve relative paths against this source, if any.
@@ -82,35 +82,11 @@ impl FileSource for DiskFileSource {
     }
 
     fn walk_files(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
-        if !self.is_dir(directory) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                directory.display().to_string(),
-            ));
-        }
-        // Disable host global gitignore (`~/.config/git/ignore`) so developer-machine patterns
-        // (such as ignoring `/tmp` or scratch prefixes) never hide target project source files.
-        let mut files: Vec<PathBuf> = ignore::WalkBuilder::new(directory)
-            .require_git(false)
-            .git_global(false)
-            .filter_entry(|entry| {
-                entry.depth() == 0
-                    || !should_skip_entry(
-                        entry.path(),
-                        entry
-                            .file_type()
-                            .is_some_and(|file_type| file_type.is_dir()),
-                        &Self,
-                    )
-            })
-            .build()
-            .filter_map(Result::ok)
-            .map(ignore::DirEntry::into_path)
-            .filter(|path| path.is_file())
-            .collect();
-        files.sort();
-        files.dedup();
-        Ok(files)
+        walk_disk_files(directory, WalkErrorMode::Skip)
+    }
+
+    fn walk_files_strict(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
+        walk_disk_files(directory, WalkErrorMode::Propagate)
     }
 
     fn current_dir(&self) -> Option<PathBuf> {
@@ -234,6 +210,41 @@ impl<B: FileSource> OverlayFileSource<B> {
         }
     }
 
+    fn walk_files_with_mode(
+        &self,
+        directory: &Path,
+        mode: WalkErrorMode,
+    ) -> io::Result<Vec<PathBuf>> {
+        let norm_dir = self.resolve_path(directory);
+        let base_result = match mode {
+            WalkErrorMode::Skip => self.base.walk_files(&norm_dir),
+            WalkErrorMode::Propagate => self.base.walk_files_strict(&norm_dir),
+        };
+        let mut files: BTreeSet<PathBuf> = match base_result {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| self.resolve_path(&entry))
+                .collect(),
+            Err(io_error)
+                if io_error.kind() == io::ErrorKind::NotFound
+                    && self.overlay_directories.contains(&norm_dir)
+                    && !self.base.is_dir(&norm_dir) =>
+            {
+                BTreeSet::new()
+            }
+            Err(io_error) => return Err(io_error),
+        };
+        for path in self.overlays.keys() {
+            if let Ok(relative) = path.strip_prefix(&norm_dir)
+                && !relative.as_os_str().is_empty()
+                && !should_skip_overlay_path(&norm_dir, relative, self)
+            {
+                files.insert(path.clone());
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
     fn resolve_path(&self, path: &Path) -> PathBuf {
         let cwd = self.base.current_dir();
         resolve_against_cwd(path, cwd.as_deref())
@@ -280,24 +291,11 @@ impl<B: FileSource> FileSource for OverlayFileSource<B> {
     }
 
     fn walk_files(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
-        let norm_dir = self.resolve_path(directory);
-        let mut files: BTreeSet<PathBuf> = match self.base.walk_files(&norm_dir) {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|entry| self.resolve_path(&entry))
-                .collect(),
-            Err(_) if self.overlay_directories.contains(&norm_dir) => BTreeSet::new(),
-            Err(io_error) => return Err(io_error),
-        };
-        for path in self.overlays.keys() {
-            if let Ok(relative) = path.strip_prefix(&norm_dir)
-                && !relative.as_os_str().is_empty()
-                && !should_skip_overlay_path(&norm_dir, relative, self)
-            {
-                files.insert(path.clone());
-            }
-        }
-        Ok(files.into_iter().collect())
+        self.walk_files_with_mode(directory, WalkErrorMode::Skip)
+    }
+
+    fn walk_files_strict(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
+        self.walk_files_with_mode(directory, WalkErrorMode::Propagate)
     }
 
     fn current_dir(&self) -> Option<PathBuf> {
@@ -337,13 +335,87 @@ fn should_skip_overlay_path<S: FileSource + ?Sized>(
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkErrorMode {
+    Skip,
+    Propagate,
+}
+
+fn walk_disk_files(directory: &Path, mode: WalkErrorMode) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in build_disk_walker(directory)? {
+        let path = match entry {
+            Ok(dir_entry) => dir_entry.into_path(),
+            Err(_) if mode == WalkErrorMode::Skip => continue,
+            Err(error) => {
+                let kind = error
+                    .io_error()
+                    .map_or(io::ErrorKind::Other, io::Error::kind);
+                return Err(io::Error::new(kind, error.to_string()));
+            }
+        };
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn build_disk_walker(directory: &Path) -> io::Result<ignore::Walk> {
+    if !DiskFileSource.is_dir(directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            directory.display().to_string(),
+        ));
+    }
+    // Disable host global gitignore (`~/.config/git/ignore`) so developer-machine patterns
+    // (such as ignoring `/tmp` or scratch prefixes) never hide target project source files.
+    Ok(ignore::WalkBuilder::new(directory)
+        .require_git(false)
+        .git_global(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !should_skip_entry(
+                    entry.path(),
+                    entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_dir()),
+                    &DiskFileSource,
+                )
+        })
+        .build())
+}
+
+fn walk_file_source<S: FileSource + ?Sized>(
+    source: &S,
+    directory: &Path,
+    mode: WalkErrorMode,
+) -> io::Result<Vec<PathBuf>> {
+    if !source.is_dir(directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            directory.display().to_string(),
+        ));
+    }
+    let mut files = Vec::new();
+    walk_file_source_recursive(source, directory, mode, &mut files)?;
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 fn walk_file_source_recursive<S: FileSource + ?Sized>(
     source: &S,
     directory: &Path,
+    mode: WalkErrorMode,
     out: &mut Vec<PathBuf>,
-) {
-    let Ok(entries) = source.read_dir(directory) else {
-        return;
+) -> io::Result<()> {
+    let entries = match source.read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) if mode == WalkErrorMode::Skip => return Ok(()),
+        Err(error) => return Err(error),
     };
     for entry in entries {
         let is_dir = source.is_dir(&entry);
@@ -351,11 +423,12 @@ fn walk_file_source_recursive<S: FileSource + ?Sized>(
             continue;
         }
         if is_dir {
-            walk_file_source_recursive(source, &entry, out);
+            walk_file_source_recursive(source, &entry, mode, out)?;
         } else if source.is_file(&entry) {
             out.push(entry);
         }
     }
+    Ok(())
 }
 
 fn should_skip_entry<S: FileSource + ?Sized>(path: &Path, is_dir: bool, source: &S) -> bool {
@@ -504,5 +577,107 @@ mod tests {
                 root.join("src/target/mod.rs"),
             ]
         );
+    }
+
+    struct FailingDirSource {
+        inner: MemoryFileSource,
+        denied_dir: PathBuf,
+    }
+
+    impl FileSource for FailingDirSource {
+        fn read_to_string(&self, path: &Path) -> io::Result<String> {
+            self.inner.read_to_string(path)
+        }
+
+        fn is_file(&self, path: &Path) -> bool {
+            self.inner.is_file(path)
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            path == self.denied_dir || self.inner.is_dir(path)
+        }
+
+        fn read_dir(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
+            if directory == self.denied_dir {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    directory.display().to_string(),
+                ));
+            }
+            self.inner.read_dir(directory)
+        }
+
+        fn current_dir(&self) -> Option<PathBuf> {
+            self.inner.current_dir()
+        }
+    }
+
+    #[test]
+    fn walk_files_strict_propagates_errors_through_default_and_overlay() {
+        let root = PathBuf::from(MemoryFileSource::VIRTUAL_ROOT);
+        let denied_dir = root.join("src/secret");
+        let base = FailingDirSource {
+            inner: MemoryFileSource::from_relative_files(
+                &root,
+                &[("src/lib.rs", ""), ("src/secret/mod.rs", "")],
+            ),
+            denied_dir,
+        };
+        let overlay = OverlayFileSource::new(
+            base,
+            HashMap::from([
+                (root.join("src/core.rs"), String::new()),
+                (root.join("src/virtual_only/mod.rs"), String::new()),
+            ]),
+        );
+
+        let default_skipped = overlay.walk_files(&root.join("src")).unwrap();
+        let strict_error = overlay.walk_files_strict(&root.join("src")).unwrap_err();
+        let virtual_only = overlay
+            .walk_files_strict(&root.join("src/virtual_only"))
+            .unwrap();
+        let missing_error = DiskFileSource
+            .walk_files_strict(&root.join("does_not_exist"))
+            .unwrap_err();
+
+        assert_eq!(
+            default_skipped,
+            vec![
+                root.join("src/core.rs"),
+                root.join("src/lib.rs"),
+                root.join("src/virtual_only/mod.rs"),
+            ]
+        );
+        assert_eq!(strict_error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(virtual_only, vec![root.join("src/virtual_only/mod.rs")]);
+        assert_eq!(missing_error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_walk_files_strict_propagates_unreadable_subdir_while_default_skips() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let secret = root.join("src/secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        fs::write(secret.join("mod.rs"), "").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(secret);
+
+        let skipped = DiskFileSource.walk_files(root).unwrap();
+        let strict_error = DiskFileSource.walk_files_strict(root).unwrap_err();
+
+        assert_eq!(skipped, vec![root.join("src/lib.rs")]);
+        assert_eq!(strict_error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

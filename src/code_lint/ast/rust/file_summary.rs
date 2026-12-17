@@ -67,6 +67,15 @@ pub struct VisibleUseDeclaration {
     pub reexports: Vec<(String, String)>,
 }
 
+/// A component parsed from `define_architecture!` paired with its file-relative name span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpannedDefinedComponent {
+    /// Parsed component entry (its `name_span` remains relative to the macro body).
+    pub component: DefinedComponent,
+    /// File-relative byte span of the component identifier.
+    pub name_span: SourceSpan,
+}
+
 /// Structural and dependency summary of the production code in a Rust source file,
 /// extracted in a single CST pass while skipping `#[cfg(test)]` and `#[test]` subtrees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,7 +85,7 @@ pub struct RustFileSummary {
     /// Byte spans of `architecture_component!(...)` invocations that do not sit at the top level of the file.
     pub nested_architecture_components: HashSet<SourceSpan>,
     /// Component entries extracted from `define_architecture! { ... }` macro invocations in production code.
-    pub defined_architecture: Vec<DefinedComponent>,
+    pub defined_architecture: Vec<SpannedDefinedComponent>,
     /// First parse error encountered while parsing a `define_architecture!` invocation in this file.
     pub architecture_parse_error: Option<ParseError>,
     /// Top-level external `mod <name>;` declarations (`mod foo;`, `pub mod foo;`).
@@ -378,8 +387,8 @@ fn record_architecture_component(
         .token_tree()
         .map_or_else(String::new, |token_tree| {
             let inner = token_tree_inner_text(&token_tree, file);
-            parse_component_arg(inner).map_or_else(
-                |_| inner.trim().to_owned(),
+            parse_component_arg(inner.text).map_or_else(
+                |_| inner.text.trim().to_owned(),
                 |component_ref| component_ref.component().to_owned(),
             )
         });
@@ -394,7 +403,21 @@ fn record_defined_architecture(
 ) {
     let result = macro_call.token_tree().map_or_else(
         || Err(ParseError::Syntax("missing macro body".to_owned())),
-        |token_tree| parse_define_architecture(token_tree_inner_text(&token_tree, file)),
+        |token_tree| {
+            let inner = token_tree_inner_text(&token_tree, file);
+            parse_define_architecture(inner.text).map(|components| {
+                components
+                    .into_iter()
+                    .map(|component| SpannedDefinedComponent {
+                        name_span: SourceSpan::new(
+                            inner.base_offset + component.name_span.start,
+                            inner.base_offset + component.name_span.end,
+                        ),
+                        component,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        },
     );
     match result {
         Ok(components) => summary.defined_architecture.extend(components),
@@ -404,9 +427,16 @@ fn record_defined_architecture(
     }
 }
 
-fn token_tree_inner_text<'a>(token_tree: &ast::TokenTree, file: &'a ParsedFile) -> &'a str {
-    let raw = file.span_text(span_from_rowan_range(token_tree.syntax().text_range()));
-    raw.strip_prefix('{')
+struct InnerText<'a> {
+    text: &'a str,
+    base_offset: usize,
+}
+
+fn token_tree_inner_text<'a>(token_tree: &ast::TokenTree, file: &'a ParsedFile) -> InnerText<'a> {
+    let span = span_from_rowan_range(token_tree.syntax().text_range());
+    let raw = file.span_text(span);
+    let stripped = raw
+        .strip_prefix('{')
         .and_then(|rest| rest.strip_suffix('}'))
         .or_else(|| {
             raw.strip_prefix('(')
@@ -415,8 +445,17 @@ fn token_tree_inner_text<'a>(token_tree: &ast::TokenTree, file: &'a ParsedFile) 
         .or_else(|| {
             raw.strip_prefix('[')
                 .and_then(|rest| rest.strip_suffix(']'))
-        })
-        .unwrap_or(raw)
+        });
+    stripped.map_or(
+        InnerText {
+            text: raw,
+            base_offset: span.start,
+        },
+        |text| InnerText {
+            text,
+            base_offset: span.start + 1,
+        },
+    )
 }
 
 fn summarize_use_item(
@@ -940,38 +979,43 @@ mod tests {
         let summary = summarize_rust_module_header(&file);
 
         let body_start = source.find('{').expect("opening brace") + 1;
-        let name_start = source.find("CodeLintProject").expect("component name") - body_start;
+        let file_name_start = source.find("CodeLintProject").expect("component name");
+        let relative_start = file_name_start - body_start;
+        let name_len = "CodeLintProject".len();
 
         assert_eq!(
             summary.defined_architecture,
-            vec![DefinedComponent {
-                name: "CodeLintProject".to_string(),
-                name_span: name_start..name_start + "CodeLintProject".len(),
-                depends_on: vec!["CodeLintAst".to_string()],
-                owns_external: vec!["ignore".to_string()],
-                submodules: vec![
-                    omnicoach_arch::DefinedSubmodule {
-                        name: "foundation".to_string(),
-                        depends_on: Vec::new(),
-                        submodules: vec![
-                            omnicoach_arch::DefinedSubmodule {
-                                name: "source".to_string(),
-                                depends_on: Vec::new(),
-                                submodules: Vec::new(),
-                            },
-                            omnicoach_arch::DefinedSubmodule {
-                                name: "config".to_string(),
-                                depends_on: vec!["source".to_string()],
-                                submodules: Vec::new(),
-                            },
-                        ],
-                    },
-                    omnicoach_arch::DefinedSubmodule {
-                        name: "context".to_string(),
-                        depends_on: vec!["foundation".to_string()],
-                        submodules: Vec::new(),
-                    },
-                ],
+            vec![SpannedDefinedComponent {
+                name_span: SourceSpan::new(file_name_start, file_name_start + name_len),
+                component: DefinedComponent {
+                    name: "CodeLintProject".to_string(),
+                    name_span: relative_start..relative_start + name_len,
+                    depends_on: vec!["CodeLintAst".to_string()],
+                    owns_external: vec!["ignore".to_string()],
+                    submodules: vec![
+                        omnicoach_arch::DefinedSubmodule {
+                            name: "foundation".to_string(),
+                            depends_on: Vec::new(),
+                            submodules: vec![
+                                omnicoach_arch::DefinedSubmodule {
+                                    name: "source".to_string(),
+                                    depends_on: Vec::new(),
+                                    submodules: Vec::new(),
+                                },
+                                omnicoach_arch::DefinedSubmodule {
+                                    name: "config".to_string(),
+                                    depends_on: vec!["source".to_string()],
+                                    submodules: Vec::new(),
+                                },
+                            ],
+                        },
+                        omnicoach_arch::DefinedSubmodule {
+                            name: "context".to_string(),
+                            depends_on: vec!["foundation".to_string()],
+                            submodules: Vec::new(),
+                        },
+                    ],
+                },
             }]
         );
     }
