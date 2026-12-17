@@ -1,11 +1,13 @@
 ---
 source: tests/cli.rs
-assertion_line: 195
+assertion_line: 209
 expression: "output.replace(BIN_NAME, \"<binary>\")"
 ---
 --- exit code ---
 0
 --- stdout ---
+## Code and command rules
+
 - `abbreviated-name` (python, rust): Flags names that contain an abbreviation such as `ctx` or `msg`.
 - `adhoc-type-annotation` (python, rust): Flags type annotations matching project-configured composite type patterns.
 - `annotated-type-in-docstring` (python): Flags docstring entries that state a type the code already annotates.
@@ -18,7 +20,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `concrete-collection-return` (python): Flags Python function return annotations using concrete collection types such as `list`, `dict`, `set`, `tuple`, or `frozenset`.
 - `constructor-after-method` (python, rust): Flags class and inherent `impl` constructors defined after regular methods.
 - `copied-base-docstring` (python): Flags `@override` method docstrings that repeat the inherited docstring or its summary.
-- `cross-component-relative-path` (python, rust): Flags relative imports and `super::` paths that escape the enclosing architecture component.
 - `deferral-docstring` (python): Flags `@override` method docstrings that only refer to the inherited documentation.
 - `divergent-jj-push` (command): Flags `jj git push` when the pushed mutable commit stack contains a divergent change.
 - `duplicated-test-setup` (python, rust): Flags sibling test functions that repeat the same leading setup statements.
@@ -34,7 +35,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `inline-interpreter-script` (command): Flags shell commands that execute inline Python or Node.js scripts.
 - `inline-public-attribute-annotation` (python): Flags public Python instance attributes annotated inline inside methods instead of in the class body.
 - `interactive-jj-command` (command): Flags Jujutsu commands that open an interactive text, diff, or merge editor.
-- `invalid-architecture-component` (rust): Flags Rust `architecture_component!` declarations that do not establish a valid component root.
 - `logic-in-tests` (python, rust): Flags control-flow statements and conditional expressions inside test functions.
 - `missing-suppression-reason` (python, rust): Requires every suppression directive to give a reason.
 - `mock-call-assertion` (python): Flags assertions on how a mock was called in Python tests.
@@ -56,7 +56,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `positional-tuple-return` (python, rust): Flags functions that return a positional tuple instead of a named record.
 - `primitive-duration` (python, rust): Flags durations held as plain numbers, detected by a time-unit suffix such as `timeout_secs` or `delay_ms`.
 - `private-before-public` (python, rust): Flags private functions, methods, and types defined above their owning or calling public entrypoints.
-- `private-component-import` (python, rust): Flags imports from an allowed dependency component that bypass its `public-exports` interface.
 - `quote-wrapped-placeholder` (python): Flags Python format placeholders wrapped in literal single or double quotes.
 - `redundant-shell-wrapper` (command): Flags redundant `bash -c`, `sh -c`, and static `eval` shell wrappers.
 - `reexported-public-item` (rust): Flags `pub use` re-exports of items outside a private child module and `#[macro_export]` outside the crate root.
@@ -67,7 +66,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `shell-file-edit` (command): Flags shell commands that edit statically named files in place.
 - `shell-file-read` (command): Flags shell commands that read statically named files directly to standard output.
 - `shell-file-write` (command): Flags shell commands that write fixed content to a file via redirection.
-- `sibling-module-dependency` (python, rust): Flags references between peer submodules inside an isolated architecture component.
 - `single-letter-name` (python, rust): Flags names made of a single letter.
 - `sleep-in-tests` (python, rust): Flags fixed-duration sleeps in tests.
 - `specific-collection-parameter` (python): Flags Python function parameters annotated with `Sequence` or `Collection` when the body only uses `Collection` or `Iterable` operations.
@@ -79,7 +77,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `type-suffixed-name` (python, rust): Flags names that end with a type suffix such as `_list` or `_str`.
 - `unbounded-jj-log` (command): Flags `jj log` invocations that do not bound the revision walk.
 - `uncolocated-helper` (python, rust): Flags private helpers that are neither colocated right after their single public consumer nor placed in the trailing helper section at the end of the scope.
-- `undeclared-component-dependency` (python, rust): Flags imports and path references targeting an architecture component that the enclosing component does not depend on.
 - `undocumented-nontrivial-function` (python): Requires a docstring on functions with many statements or a high cognitive complexity.
 - `undocumented-public-attribute` (python): Requires detailed Python class docstrings to list every public attribute under `Attributes:`.
 - `unexplained-optional-argument` (python): Flags docstring argument and attribute descriptions that call a value optional or nullable without saying what `None` or omission does.
@@ -88,9 +85,7 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `unexplained-return` (python): Requires a `Returns:` section when a nontrivial function has an optional, boolean, union or unannotated result.
 - `uninherited-protocol` (python): Flags Python classes that implement every method of an in-scope Protocol without inheriting from it.
 - `unknown-suppression-rule` (python, rust): Flags suppression directives that name an unknown or unsuppressible rule.
-- `unmapped-architecture-module` (python, rust): Flags production modules and non-routing items that do not belong to any declared architecture component.
 - `unmatched-logger-placeholder` (python): Flags logger calls that pass positional arguments to a message with an unmatched named placeholder.
-- `unowned-external-dependency` (python, rust): Flags imports of third-party packages or crates outside their declared owner components.
 - `unsandboxed-shell-pipeline` (command): Flags shell pipelines executed outside the terminal sandbox.
 - `unslotted-dataclass` (python): Requires Python dataclasses to declare `slots=True`.
 - `unstructured-task` (python): Flags asyncio tasks spawned outside a task group.
@@ -99,5 +94,16 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 - `verb-led-returns-section` (python): Flags docstring `Returns:` and `Yields:` sections that start with the verb `Returns` or `Yields`.
 - `yield-loop-in-tests` (python, rust): Flags scheduler-yield and spin-wait calls inside loops in tests.
 - `zero-sleep-in-tests` (python, rust): Flags zero-duration sleeps used to yield in tests.
+
+## Architecture checks (`<binary> arch`)
+
+- `cross-component-relative-path` (python, rust): Flags relative imports and `super::` paths that escape the enclosing architecture component.
+- `invalid-architecture-component` (rust): Flags Rust `architecture_component!` declarations that do not establish a valid component root.
+- `missing-architecture-root` (rust): Flags Rust components declared in `define_architecture!` that have no tagged root module.
+- `private-component-import` (python, rust): Flags imports from an allowed dependency component that bypass its `public-exports` interface.
+- `sibling-module-dependency` (python, rust): Flags references between peer submodules inside an isolated architecture component.
+- `undeclared-component-dependency` (python, rust): Flags imports and path references targeting an architecture component that the enclosing component does not depend on.
+- `unmapped-architecture-module` (python, rust): Flags production modules and non-routing items that do not belong to any declared architecture component.
+- `unowned-external-dependency` (python, rust): Flags imports of third-party packages or crates outside their declared owner components.
 
 --- stderr ---

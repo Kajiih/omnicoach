@@ -16,12 +16,10 @@ use omnicoach::code_lint::ast::rust::{
 };
 use omnicoach::code_lint::ast::{ParsedFile, collect_bindings};
 use omnicoach::code_lint::project::{
-    ArchitectureSpec, DiskFileSource, FileSource as _, ProjectIndex, ProjectLayout,
+    ArchitectureSpec, DiskFileSource, FileSource as _, ProjectConfig, ProjectIndex, ProjectLayout,
 };
-use omnicoach::code_lint::rules::CODE_RULES;
-use omnicoach::code_lint::runner::{LintOptions, run_code_lint};
-use omnicoach::config::Config;
-use omnicoach::diagnostic::{Language, RuleName};
+use omnicoach::code_lint::runner::run_architecture_check;
+use omnicoach::diagnostic::Language;
 
 fn repo_root_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -79,57 +77,16 @@ fn parent_module(module_path: &str) -> Option<&str> {
 
 #[test]
 fn test_production_architecture_rules_on_src() {
-    let architecture_rule_names: HashSet<RuleName> = [
-        "undeclared-component-dependency",
-        "sibling-module-dependency",
-        "cross-component-relative-path",
-        "unowned-external-dependency",
-        "private-component-import",
-        "reexported-public-item",
-        "unmapped-architecture-module",
-        "invalid-architecture-component",
-    ]
-    .into_iter()
-    .map(RuleName)
-    .collect();
-    let disabled_rules: HashSet<RuleName> = CODE_RULES
-        .iter()
-        .map(|rule| rule.name())
-        .filter(|name| !architecture_rule_names.contains(name))
-        .collect();
-    let config = Config {
-        disabled_rules,
-        ..Config::default()
-    };
-    let options = LintOptions {
-        paths: vec![source_root_directory()],
-        diff: false,
-        diff_rev: None,
-    };
-    let report = run_code_lint(&options, &config).expect("run_code_lint should succeed on src/");
+    let report = run_architecture_check(&[source_root_directory()], &ProjectConfig::default())
+        .expect("run_architecture_check should succeed on src/");
+    assert_eq!(report.project_count, 1);
+    assert_eq!(report.suppressed_count, 0);
+    assert_eq!(report.unreadable_files.len(), 0);
     assert!(
         report.diagnostics.is_empty(),
-        "Production Topic::ARCHITECTURE rules reported diagnostics on src/:\n{:#?}",
+        "Architecture checks reported diagnostics on src/:\n{:#?}",
         report.diagnostics
     );
-}
-
-/// Verifies that every variant in [`ArchitectureComponent::all`] is declared by at least one
-/// root module in `src/`.
-#[test]
-fn test_all_architecture_components_have_root_modules_in_src() {
-    let (_, spec) = repo_architecture_spec();
-    let uncovered_variants: Vec<ArchitectureComponent> = ArchitectureComponent::all()
-        .iter()
-        .copied()
-        .filter(|variant| {
-            !spec
-                .components
-                .iter()
-                .any(|comp| comp.name == variant.as_ref() && !comp.roots.is_empty())
-        })
-        .collect();
-    assert_eq!(uncovered_variants, Vec::<ArchitectureComponent>::new());
 }
 
 /// Verifies that `src/architecture.rs` parses cleanly through `omnicoach-arch` (via both

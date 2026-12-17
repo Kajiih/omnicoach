@@ -184,6 +184,8 @@ fn run_explain(rule: &str, config: &str) -> PlaygroundResponse {
     }
 }
 
+/// Lists only selectable rules from `registered_rules()` (omitting whole-project architecture
+/// checks, matching the playground's single-file `Lint` handler).
 fn run_catalog() -> PlaygroundResponse {
     let mut rules: Vec<CatalogEntry> = rule_selection::registered_rules()
         .iter()

@@ -6,8 +6,9 @@
 //!
 //! The `define_architecture!` block at the end of this file is the single list of components
 //! and their allowed dependencies; design rationale is in
-//! `docs/dev/decisions/006_architectural_dag_and_conformance.md`. `tests/architecture_conformance.rs`
-//! enforces:
+//! `docs/dev/decisions/006_architectural_dag_and_conformance.md`. `omnicoach arch` (and
+//! `tests/architecture_conformance.rs` for repository-specific invariants such as `PascalCase`
+//! naming, language isolation, and workspace export liveness) enforces:
 //! - **Naming**: a component is named after its module path (`code_lint::ast` →
 //!   `CodeLintAst`), and every source file declares its component.
 //! - **Reachability**: a module only imports from components its component depends on.

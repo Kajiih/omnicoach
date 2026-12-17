@@ -1016,4 +1016,30 @@ mod tests {
         let serialized = serialize_pre_invocation(&[]).expect("serialization succeeds");
         assert_eq!(serialized, "");
     }
+
+    #[test]
+    fn serialize_pre_invocation_separates_architecture_and_code_in_one_step() {
+        let architecture = QueuedWarning {
+            kind: WarningKind::Architecture,
+            rule_name: "undeclared-component-dependency".to_owned(),
+            message: "src/core.rs:2:1: [undeclared-component-dependency] Forbidden.".to_owned(),
+        };
+        let code = QueuedWarning {
+            kind: WarningKind::Code,
+            rule_name: "abbreviated-name".to_owned(),
+            message: "src/core.rs:3:5: [abbreviated-name] Abbreviated.".to_owned(),
+        };
+        let serialized = serialize_pre_invocation(&[code, architecture]).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid json");
+        let steps = parsed["injectSteps"].as_array().expect("injectSteps array");
+        let message = steps[0]["ephemeralMessage"].as_str().expect("message");
+        let (architecture_section, code_section) = message
+            .split_once("\n\n---\n\n")
+            .expect("sections separated by divider");
+
+        assert_eq!(steps.len(), 1);
+        assert!(architecture_section.contains("architecture contract check(s)"));
+        assert!(!architecture_section.contains("per-file-ignores"));
+        assert!(code_section.contains("code lint warnings"));
+    }
 }

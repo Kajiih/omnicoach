@@ -18,7 +18,7 @@ Contributor guidelines and yes/no classification tests live in [tag_guide.md](..
 
 ### 2.1. Faceted Classification Model (`D17`, `D19`–`D21`, `D23`, `D28`, `D38`)
 
-Every rule is classified across six orthogonal **facets**—three declared in the rule's own file and three derived automatically:
+Every selectable rule (`CODE_RULES`, `SUPPRESSION_AUDITS`, and `COMMAND_RULES`) is classified across six orthogonal **facets**—three declared in the rule's own file and three derived automatically (non-selectable architectural contract checks live in `ARCHITECTURE_RULES` outside `CATALOG` and omit `Classification` so `select`/`ignore`/`per-file-ignores` cannot toggle them; `RuleCatalog` renders them alongside `CATALOG` for `--list-rules` and `--explain`):
 
 | Facet (display label) | Cardinality | Values | Source |
 |---|---|---|---|

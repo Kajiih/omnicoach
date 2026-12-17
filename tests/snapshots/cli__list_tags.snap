@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-assertion_line: 195
+assertion_line: 209
 expression: "output.replace(BIN_NAME, \"<binary>\")"
 ---
 --- exit code ---
@@ -8,7 +8,6 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 --- stdout ---
 | Topic | Parent | Synonyms | Description | Scope note |
 |---|---|---|---|---|
-| `architecture` | — |  | Component ownership, module boundaries and allowed dependencies. | Declared architecture components, allowed module and external-package dependencies, sibling module isolation, and component public surfaces. Not intra-file declaration ordering (see `declaration-order`) or class inheritance (`static-typing`). |
 | `command-line` | — | `cli` | Command-line flag, argument, subcommand, pipeline, and shell wrapper structure. | How command-line programs, subcommands, flags, shell pipelines, and shell wrappers are structured in shell invocations. Not version-control workflow semantics (see `vcs`) or choosing dedicated agent tools over shell commands (see `tool-choice`). |
 | `concurrency` | — |  | Concurrent execution: coroutines, tasks and threads. | Spawning, awaiting and joining concurrent work and its lifetimes. Not sleeping or waiting in tests (see `test-timing`). |
 | `declaration-order` | — |  | Order in which declarations appear in a scope. | Ordering of functions, methods and items within a module or class. Not nesting depth (see `nesting`) or naming. |
@@ -18,6 +17,7 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 | `global-state` | — |  | Process-wide state read or written implicitly. | Reading or writing ambient process-wide state (environment variables, globals). Not file or network I/O. |
 | `literals` | — |  | How literal values are written in code. | Writing string and number literals (multiline strings, format placeholders, magic numbers). Not identifiers or logging calls (see `logging`). |
 | `logging` | — |  | Use of logging APIs. | Log calls and their arguments. Not `print` or metrics. |
+| `module-exports` | — |  | Re-exports and public surface exposure of individual modules. | Visible `use` re-exports and macro export placement within a single module so items keep one canonical import path. Not intra-file declaration ordering (see `declaration-order`) or cross-component dependency contracts enforced by `<binary> arch`. |
 | `naming` | — |  | How identifiers are named. | Identifier names. Not string contents, file names, formatting or layout. |
 | `abbreviated-names` | naming |  | Too short or cryptic names: abbreviations and single letters. | Abbreviations and single-letter identifiers. Not type or unit suffixes. |
 | `type-encoded-names` | naming |  | Names encoding a type, container or unit. | Type, container or unit encoded in the name (`users_dict`, `timeout_secs`). Not names that are just short. |

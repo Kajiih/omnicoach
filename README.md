@@ -39,6 +39,12 @@ Scan only modified lines/files (VCS aware):
 omnicoach code --diff
 ```
 
+Verify the whole-project architectural boundary contract (fail-closed):
+
+```bash
+omnicoach arch
+```
+
 Validate an intercepted workflow command:
 
 ```bash
@@ -150,7 +156,7 @@ Unknown labels, facet names (`consensus`) and a selector in both `select` and `i
 
 ### Project Context & Architectural Conformance
 
-Configure test-file globs, Python import roots, and an acyclic component dependency graph enforced by the `architecture` rules across Python and Rust:
+Configure test-file globs, Python import roots, and an acyclic component dependency graph enforced by `omnicoach arch` across Python and Rust:
 
 ```toml
 [context]
@@ -211,7 +217,7 @@ omnicoach_arch::architecture_component!(Domain);
 omnicoach_arch::architecture_component!(my_pkg::Bin);
 ```
 
-`omnicoach-arch` checks declaration order (`E0080`), duplicate markers (`E0428`), and unknown variant names (`E0599`) at compile time via `rustc`; `omnicoach code` (or `omnicoach hook`) enforces imports, sibling isolation, re-exports, and `owns_external` (`omnicoach --list-rules --tag architecture`). Set `select = ["architecture"]` in `.omnicoach.toml` to run only the 8 architecture rules, or keep `[architecture]` in `.omnicoach.toml` when you need `transitive-dependencies = false`, non-isolated multi-root components, `public-exports`, `require-component-coverage = false`, custom `source-roots`, selective `isolate-children`, or zero crate dependencies.
+`omnicoach-arch` checks declaration order (`E0080`), duplicate markers (`E0428`), and unknown variant names (`E0599`) at compile time via `rustc`; `omnicoach arch` enforces imports, sibling isolation, missing roots, and `owns_external` as a whole-project, fail-closed gate (with non-blocking per-edit coaching in `omnicoach hook`). Architecture checks cannot be toggled through `select`, `ignore`, `per-file-ignores`, or `[rules]` in `.omnicoach.toml` (`omnicoach --list-rules` lists them separately); keep `[architecture]` in `.omnicoach.toml` when you need `transitive-dependencies = false`, non-isolated multi-root components, `public-exports`, `require-component-coverage = false`, custom `source-roots`, selective `isolate-children`, or zero crate dependencies.
 
 ---
 

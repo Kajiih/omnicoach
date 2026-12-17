@@ -49,6 +49,7 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc -p omnicoach-arch --no-default-features --no-deps --locked
       - run: cargo clippy -p omnicoach-playground --target wasm32-unknown-unknown --locked -- -D warnings
       - run: cargo run --locked -- code
+      - run: cargo run --locked -- arch
       - run: cargo build --locked --release --target wasm32-unknown-unknown -p omnicoach-playground
       - run: node playground/tests/verify_wasm.mjs
       - run: cargo publish --workspace --dry-run --locked

@@ -9,7 +9,7 @@ This guide is for contributors who **classify a rule** or **add a tag**. Every s
 
 ## 1. The model in one screen
 
-A rule is described by **facets**. Each facet answers one question. Its **values** are the labels you can put in `select` / `ignore`.
+A selectable rule is described by **facets**. Each facet answers one question. Its **values** are the labels you can put in `select` / `ignore`. (Non-selectable architecture contract checks live in `ARCHITECTURE_RULES`, outside the taxonomy catalog, and are enforced directly by `omnicoach arch`.)
 
 | Facet (display label) | Question | Values | How it is set |
 |---|---|---|---|
@@ -48,7 +48,7 @@ pub const SLEEP_IN_TESTS: CodeRule<ListOption> = CodeRule {
 };
 ```
 
-Every registry (`CODE_RULES`, `SUPPRESSION_AUDITS` or `COMMAND_RULES`) holds rules built from a `Declaration`, so a rule cannot be registered without a classification. Forgetting a field, giving a field two values, or declaring a derived facet does not compile.
+Every selectable registry (`CODE_RULES`, `SUPPRESSION_AUDITS` or `COMMAND_RULES`) holds rules built from a `Declaration`, so a rule cannot be registered without a classification. Forgetting a field, giving a field two values, or declaring a derived facet does not compile.
 
 ### 2.1 Topics: most specific, at least one
 
@@ -164,6 +164,6 @@ Compiler checks are pinned by `compile_fail` doctests on `Classification` in `sr
 | §1, §4.1.4: labels are globally unique, `kebab-case`, and not facet labels | `tagonomy` (`DuplicateLabel`, `NameCollision`) + tests `the_registered_rules_form_a_valid_catalog` and `labels_are_kebab_case` |
 | §2.3, §4.1.5: every topic and facet value has at least one rule | Test `every_tag_has_a_rule` (`Catalog::unused_tags`) + `dead_code` lint on unused `pub(crate) const` topics |
 | §4.2: a topic's parent is a topic | Compiler (`E0308` type mismatch on `Topic::sub`) |
-| §1: behaviour never depends on a tag | Architecture graph (`src/architecture.rs`: rules and runners cannot depend on `RuleSelection`, and only `RuleDeclaration` / `RuleSelection` own `tagonomy`) checked by `test_production_architecture_rules_on_src` in `tests/architecture_conformance.rs` |
+| §1: behaviour never depends on a tag | Architecture graph (`src/architecture.rs`: rules and runners cannot depend on `RuleSelection`, and only `RuleDeclaration` / `RuleSelection` own `tagonomy`) checked by `omnicoach arch` and `test_production_architecture_rules_on_src` in `tests/architecture_conformance.rs` |
 | §4.1.3: every tag has a description and every topic has a scope note | `missing_docs` lint (`strum::EnumMessage` derives facet value descriptions from their doc comments) + compiler (`E0063` if a `TopicDoc` field is missing) + test `every_topic_is_documented` (non-empty); **Review** (meaning) |
 | §2.2–§2.3, §4.1.1–4.1.2: the yes/no questions | **Review.** A test cannot judge meaning; the worked examples are the reference. |

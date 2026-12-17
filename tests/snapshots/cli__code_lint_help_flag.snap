@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-assertion_line: 97
+assertion_line: 158
 expression: output
 ---
 --- exit code ---
@@ -11,6 +11,7 @@ Static code analysis and command workflow coach
 Usage: omnicoach [OPTIONS] [COMMAND]
 
 Commands:
+  arch     Verify whole-project architectural conformance contracts
   code     Inspect source files and directories
   command  Validate an intercepted shell command string
   graph    [ALPHA — experimental, under active investigation & design; format may change at any

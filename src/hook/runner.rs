@@ -1076,6 +1076,226 @@ mod tests {
         assert_eq!(warning_pairs, vec![(WarningKind::Code, "abbreviated-name")]);
     }
 
+    fn setup_rust_architecture_crate() -> tempfile::TempDir {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            indoc::indoc! {r"
+                mod architecture;
+                pub mod core;
+                pub mod api;
+            "},
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/architecture.rs"),
+            indoc::indoc! {r"
+                architecture_component!(Architecture);
+                define_architecture! {
+                    Architecture => [],
+                    Core => [],
+                    Api => [Core],
+                }
+            "},
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/core.rs"),
+            "architecture_component!(Core);\npub fn value() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/api.rs"),
+            "architecture_component!(Api);\npub fn serve() {}\n",
+        )
+        .unwrap();
+        temp_dir
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_tags_architecture_violations_separately() {
+        let temp_dir = setup_rust_architecture_crate();
+        let root = temp_dir.path();
+        let event = PreToolUseEvent {
+            workspace_paths: vec![root.to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: root.join("src/core.rs"),
+                edit: FileEdit::Overwrite(
+                    indoc::indoc! {r"
+                        architecture_component!(Core);
+                        use crate::api::serve;
+                        pub fn value() -> i32 { 1 }
+                    "}
+                    .to_owned(),
+                ),
+            },
+        };
+
+        let outcome = evaluate_pre_tool_use(&event);
+        let warning_pairs: Vec<(WarningKind, &str)> = outcome
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind, warning.rule_name.as_str()))
+            .collect();
+
+        assert_eq!(outcome.decision, PreToolDecision::NoObjection);
+        assert_eq!(
+            warning_pairs,
+            vec![(WarningKind::Architecture, "undeclared-component-dependency")]
+        );
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_deduplicates_unexplained_architecture_ignore_to_architecture_lane() {
+        let temp_dir = setup_rust_architecture_crate();
+        let root = temp_dir.path();
+        let event = PreToolUseEvent {
+            workspace_paths: vec![root.to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: root.join("src/core.rs"),
+                edit: FileEdit::Overwrite(
+                    indoc::indoc! {r"
+                        architecture_component!(Core);
+                        // omni:ignore [undeclared-component-dependency]
+                        use crate::api::serve;
+                        pub fn value() -> i32 { 1 }
+                    "}
+                    .to_owned(),
+                ),
+            },
+        };
+
+        let outcome = evaluate_pre_tool_use(&event);
+        let warning_pairs: Vec<(WarningKind, &str)> = outcome
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind, warning.rule_name.as_str()))
+            .collect();
+
+        assert_eq!(
+            warning_pairs,
+            vec![(WarningKind::Architecture, "missing-suppression-reason")]
+        );
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_does_not_unmask_legacy_architecture_ignore_when_macro_breaks() {
+        let temp_dir = setup_rust_architecture_crate();
+        let root = temp_dir.path();
+        let architecture_path = root.join("src/architecture.rs");
+        std::fs::write(
+            &architecture_path,
+            indoc::indoc! {r"
+                architecture_component!(Architecture);
+                // omni:ignore [missing-architecture-root]
+                define_architecture! {
+                    Architecture => [],
+                    Core => [],
+                    Api => [Core],
+                }
+            "},
+        )
+        .unwrap();
+        let event = PreToolUseEvent {
+            workspace_paths: vec![root.to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: architecture_path,
+                edit: FileEdit::Replace(vec![super::super::event::TextReplacement {
+                    target: "Api => [Core],".to_owned(),
+                    replacement: "Api => [Core] (unknown: []),".to_owned(),
+                    allow_multiple: false,
+                    line_range: None,
+                }]),
+            },
+        };
+
+        let outcome = evaluate_pre_tool_use(&event);
+        assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_reports_net_new_architecture_spillover_only() {
+        let temp_dir = setup_rust_architecture_crate();
+        let root = temp_dir.path();
+        let core_path = root.join("src/core.rs");
+        std::fs::write(
+            &core_path,
+            indoc::indoc! {r"
+                architecture_component!(Core);
+                use crate::api::serve;
+                pub fn value() -> i32 { 1 }
+            "},
+        )
+        .unwrap();
+        let event = PreToolUseEvent {
+            workspace_paths: vec![root.to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: core_path,
+                edit: FileEdit::Replace(vec![super::super::event::TextReplacement {
+                    target: "pub fn value() -> i32 { 1 }".to_owned(),
+                    replacement: "pub fn value() -> i32 { 2 }".to_owned(),
+                    allow_multiple: false,
+                    line_range: None,
+                }]),
+            },
+        };
+
+        let outcome = evaluate_pre_tool_use(&event);
+        assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
+    }
+
+    #[test]
+    fn evaluate_pre_tool_use_surfaces_unmodified_line_violation_when_component_marker_added() {
+        let temp_dir = setup_rust_architecture_crate();
+        let root = temp_dir.path();
+        let core_path = root.join("src/core.rs");
+        std::fs::write(
+            &core_path,
+            indoc::indoc! {r"
+                // unmapped before marker
+                use crate::api::serve;
+                pub fn value() -> i32 { 1 }
+            "},
+        )
+        .unwrap();
+        let event = PreToolUseEvent {
+            workspace_paths: vec![root.to_path_buf()],
+            agent_owned_dir: None,
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: core_path,
+                edit: FileEdit::Replace(vec![super::super::event::TextReplacement {
+                    target: "// unmapped before marker".to_owned(),
+                    replacement: "architecture_component!(Core);".to_owned(),
+                    allow_multiple: false,
+                    line_range: None,
+                }]),
+            },
+        };
+
+        let outcome = evaluate_pre_tool_use(&event);
+        let warning_pairs: Vec<(WarningKind, &str)> = outcome
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind, warning.rule_name.as_str()))
+            .collect();
+        assert_eq!(
+            warning_pairs,
+            vec![(WarningKind::Architecture, "undeclared-component-dependency")]
+        );
+    }
+
     #[rstest::rstest]
     #[case::raw_cwd_parent_dir("/tmp/link/..", &["/workspace"], true)]
     #[case::relative_cwd_with_workspace_parent_dir("sub", &["/tmp/link/.."], true)]

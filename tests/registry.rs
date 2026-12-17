@@ -4,20 +4,20 @@
 // Workaround for rust-lang/rust-clippy#13981 so clippy.toml `allow-*-in-tests` applies to the whole file.
 #![cfg(test)]
 
-use omnicoach::code_lint::rules::CODE_RULES;
+use omnicoach::code_lint::rules::{ARCHITECTURE_RULES, CODE_RULES};
 use omnicoach::code_lint::suppression::SUPPRESSION_AUDITS;
 use omnicoach::command_lint::contract::HookEscalation;
 use omnicoach::command_lint::rules::COMMAND_RULES;
 use omnicoach::diagnostic::{Language, LanguageText};
 use omnicoach::rule_declaration::{
-    Consensus, Declaration, DeclaredOptions, DeclaredRule, EnforcementMode, OptionSpec,
-    is_kebab_case,
+    Consensus, Declaration, DeclaredCheck, DeclaredOptions, DeclaredRule, EnforcementMode,
+    OptionSpec, is_kebab_case,
 };
 use rstest::rstest;
 use std::collections::HashSet;
 use strum::VariantArray as _;
 
-fn validate_rule(rule: &DeclaredRule) {
+fn validate_rule(rule: &DeclaredCheck) {
     let name = rule.name.0;
 
     let template = rule.template;
@@ -151,16 +151,28 @@ fn validate_options(rule: &DeclaredRule) {
 #[case::command_rules(COMMAND_RULES.iter().map(|rule| rule.declaration.declared()).collect())]
 fn test_registry_integrity(#[case] rules: Vec<DeclaredRule>) {
     for rule in &rules {
-        validate_rule(rule);
+        validate_rule(&rule.as_check());
         validate_options(rule);
     }
 }
 
 #[test]
+fn test_architecture_registry_integrity() {
+    for rule in ARCHITECTURE_RULES {
+        validate_rule(&rule.declaration.declared());
+    }
+}
+
+#[test]
 fn test_code_rules_declare_supported_languages() {
-    let code_rules = CODE_RULES.iter().map(|rule| rule.declaration());
-    let audits = SUPPRESSION_AUDITS.iter().map(Declaration::declared);
-    for rule in code_rules.chain(audits) {
+    let code_rules = CODE_RULES.iter().map(|rule| rule.declaration().as_check());
+    let audits = SUPPRESSION_AUDITS
+        .iter()
+        .map(|audit| audit.declared().as_check());
+    let architecture_rules = ARCHITECTURE_RULES
+        .iter()
+        .map(|rule| rule.declaration.declared());
+    for rule in code_rules.chain(audits).chain(architecture_rules) {
         assert!(
             !rule.languages.is_empty(),
             "Code rule {} must declare at least one supported language",
@@ -174,7 +186,15 @@ fn test_code_rules_declare_supported_languages() {
 fn test_code_rules_document_one_example_per_language() {
     use omnicoach::rule_declaration::DeclaredExamples;
 
-    for rule in CODE_RULES.iter().map(|rule| rule.declaration()) {
+    let checks = CODE_RULES
+        .iter()
+        .map(|rule| rule.declaration().as_check())
+        .chain(
+            ARCHITECTURE_RULES
+                .iter()
+                .map(|rule| rule.declaration.declared()),
+        );
+    for rule in checks {
         let example_languages: Vec<_> = match rule.doc.examples {
             DeclaredExamples::Code(examples) => {
                 examples.iter().map(|example| example.language).collect()
@@ -368,13 +388,26 @@ fn test_rule_module_docs_do_not_repeat_the_rule_name() {
 
 // The tests below enforce `docs/dev/naming_and_message_style_guide.md` §1, §2 and §3.
 
-/// Every rule the three registries declare.
+/// Every rule the three selectable registries declare.
 fn all_declared_rules() -> Vec<DeclaredRule> {
     CODE_RULES
         .iter()
         .map(|rule| rule.declaration())
         .chain(SUPPRESSION_AUDITS.iter().map(Declaration::declared))
         .chain(COMMAND_RULES.iter().map(|rule| rule.declaration.declared()))
+        .collect()
+}
+
+/// Every check across all four registries (selectable rules plus `ARCHITECTURE_RULES`).
+fn all_declared_checks() -> Vec<DeclaredCheck> {
+    all_declared_rules()
+        .into_iter()
+        .map(|rule| rule.as_check())
+        .chain(
+            ARCHITECTURE_RULES
+                .iter()
+                .map(|rule| rule.declaration.declared()),
+        )
         .collect()
 }
 
@@ -393,7 +426,7 @@ fn states_a_policy(name: &str) -> bool {
 #[test]
 fn test_rule_names_follow_the_naming_grammar() {
     let mut seen = HashSet::new();
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         assert!(is_kebab_case(name), "Rule name `{name}` is not kebab-case");
         assert!(
@@ -592,7 +625,7 @@ fn count_placeholders(options: &DeclaredOptions) -> Vec<String> {
 /// Guide §2.1: every field is a sentence in backtick-quoted prose with no judgement word.
 #[test]
 fn test_template_fields_share_the_common_form() {
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         let template = rule.template;
         for field in [template.summary, template.rationale, template.suggestion] {
@@ -624,7 +657,7 @@ fn test_template_fields_share_the_common_form() {
 /// Guide §2.2: a summary is one sentence stating the fact, with no fix verb.
 #[test]
 fn test_summaries_state_only_the_fact() {
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         for text in texts(&rule.template.summary) {
             let prose = prose(text);
@@ -647,7 +680,7 @@ fn test_summaries_state_only_the_fact() {
 /// Guide §2.3: a rationale explains the harm without commanding a fix.
 #[test]
 fn test_rationales_explain_without_commanding() {
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         for text in texts(&rule.template.rationale) {
             assert!(
@@ -665,7 +698,7 @@ fn test_rationales_explain_without_commanding() {
 /// Guide §2.4: a suggestion opens with a verb from the shared list.
 #[test]
 fn test_suggestions_open_with_a_listed_verb() {
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         for text in texts(&rule.template.suggestion) {
             assert!(
@@ -679,10 +712,20 @@ fn test_suggestions_open_with_a_listed_verb() {
 /// Guide §3: placeholders come from the shared vocabulary or the rule's own count keys.
 #[test]
 fn test_placeholders_use_the_shared_vocabulary() {
-    for rule in all_declared_rules() {
+    let entries = all_declared_rules()
+        .into_iter()
+        .map(|rule| {
+            let allowed = count_placeholders(&rule.options);
+            (rule.as_check(), allowed)
+        })
+        .chain(
+            ARCHITECTURE_RULES
+                .iter()
+                .map(|rule| (rule.declaration.declared(), Vec::new())),
+        );
+    for (rule, allowed) in entries {
         let name = rule.name.0;
         let template = rule.template;
-        let allowed = count_placeholders(&rule.options);
         for field in [template.summary, template.rationale, template.suggestion] {
             for placeholder in texts(&field).flat_map(placeholders) {
                 assert!(
@@ -735,7 +778,7 @@ fn is_one_sentence(text: &str) -> bool {
 /// Guide §2.5: a doc summary is one sentence opening with `Flags` or `Requires`.
 #[test]
 fn test_doc_summaries_open_with_flags_or_requires() {
-    for rule in all_declared_rules() {
+    for rule in all_declared_checks() {
         let name = rule.name.0;
         let summary = rule.doc.summary;
         assert!(
