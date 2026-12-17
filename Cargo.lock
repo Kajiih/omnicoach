@@ -1025,6 +1025,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnicoach-arch"
+version = "0.0.1"
+dependencies = [
+ "indoc",
+ "rstest",
+ "syn 3.0.5",
+ "thiserror",
+]
+
+[[package]]
 name = "omnicoach-playground"
 version = "0.1.0"
 dependencies = [

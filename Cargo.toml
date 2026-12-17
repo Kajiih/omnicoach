@@ -24,8 +24,14 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
 [workspace]
-members = [".", "crates/omnicoach-py", "crates/tagonomy", "playground"]
-default-members = [".", "crates/tagonomy"]
+members = [
+    ".",
+    "crates/omnicoach-arch",
+    "crates/omnicoach-py",
+    "crates/tagonomy",
+    "playground"
+]
+default-members = [".", "crates/omnicoach-arch", "crates/tagonomy"]
 
 [workspace.package]
 version = "0.8.0"
