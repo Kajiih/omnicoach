@@ -46,9 +46,9 @@ Key design decisions and invariants:
 Long-term, users should be able to check architecture without pulling in all `omnicoach` lint rules. Today, all active architecture users also run `omnicoach`, so the remaining extraction proceeds in stages ([crate_split_roadmap.md](../crate_split_roadmap.md), [ROADMAP.md](../../../ROADMAP.md) §1):
 
 1. **Now (`omnicoach-arch` `0.0.1`)**: Macros + opt-in `parse` feature; exact three-clause DSL.
-2. **Next cycle (`Kajiih/CrabForge#12`)**: Catalog-to-file completeness (and optional `PascalCase` naming) inside `omnicoach` so downstream repos can drop duplicated conformance-test catalog checks.
+2. **Next cycle (`Kajiih/CrabForge#12`)**: Catalog-to-file completeness inside `omnicoach` (scoped to macro-declared specs, since TOML allows `roots = []`) so downstream repos can drop duplicated conformance-test catalog checks.
 3. **In-place seams**: Split `SourceSpan` / `Language` out of `diagnostic` and separate `ArchitectureConfig` from `ContextConfig` inside `code_lint::project`.
-4. **Validated spec crate (`ArchitectureSpec`)**: Extract once a second independent consumer besides `omnicoach` needs it.
+4. **Validated spec crate (`ArchitectureSpec`)**: Extract once a second independent consumer besides `omnicoach` needs it (such as an optional nightly `rustc_private` compiler-driver backend sharing `omnicoach-arch` without pulling in `omnicoach`'s linter or Python stack).
 5. **Standalone checker crate (`omnicoach-arch-check`)**: Extract as a **separate crate**—never a `check` feature on `omnicoach-arch`, because `cargo test` unifies `[dev-dependencies]` features across every test run (triggering `cargo build` ↔ `cargo test` rebuilds), while `--all-features`, workspace peers enabling the feature in `[dependencies]`, or Resolver 1 workspaces pull it into normal builds—once at least two consumers need standalone `cargo test` enforcement without `omnicoach` CLI and the `ra_ap_syntax` (`0.0.x`, unstable) versus `syn` trade-off is settled.
 
 **Deferred / watch list:**
