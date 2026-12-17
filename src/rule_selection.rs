@@ -24,6 +24,7 @@ use crate::code_lint::project::{
     ArchitectureConfig, ArchitectureConfigError, CONFIG_FILE_NAME, ContextConfig, ProjectConfig,
     ProjectConfigScope, compile_glob,
 };
+use crate::code_lint::rules::ARCHITECTURE_RULES;
 use crate::config::{Config, HookConfig};
 use crate::diagnostic::RuleName;
 use crate::diff::detect_vcs_at;
@@ -56,6 +57,8 @@ pub enum Location {
     Ignore,
     /// A `per-file-ignores` pattern.
     PerFile(String),
+    /// The `[rules]` table.
+    Rules,
 }
 
 impl fmt::Display for Location {
@@ -64,6 +67,7 @@ impl fmt::Display for Location {
             Self::Select => formatter.write_str("`select`"),
             Self::Ignore => formatter.write_str("`ignore`"),
             Self::PerFile(pattern) => write!(formatter, "`per-file-ignores.\"{pattern}\"`"),
+            Self::Rules => formatter.write_str("`[rules]`"),
         }
     }
 }
@@ -107,6 +111,18 @@ pub enum ConfigError {
         location: Location,
         /// The facet's values, comma-separated.
         values: String,
+    },
+    /// An architecture contract check written in `select`, `ignore`, `per-file-ignores`, or `[rules]`.
+    #[error(
+        "`{label}` in {location} is an architecture check, not a selectable code rule; it is \
+         always enforced by `omnicoach arch` (use `omni:ignore [{label}] -- <reason>` or \
+         `omni:disable-file [{label}] -- <reason>` for deliberate exemptions)"
+    )]
+    ArchitectureCheckNotSelectable {
+        /// The architecture check name as written.
+        label: String,
+        /// Where it was written.
+        location: Location,
     },
     /// A canonical selector in both `select` and `ignore`.
     #[error(
@@ -152,6 +168,18 @@ pub struct UnknownLabel {
     kind: &'static str,
     label: String,
     suggestion: Option<&'static str>,
+}
+
+impl UnknownLabel {
+    /// Constructs an unknown-rule error with an optional closest registered name suggestion.
+    #[must_use]
+    pub(crate) fn unknown_rule(label: &str, suggestion: Option<&'static str>) -> Self {
+        Self {
+            kind: "rule",
+            label: label.to_owned(),
+            suggestion,
+        }
+    }
 }
 
 /// Every registered rule, in registry order.
@@ -387,9 +415,18 @@ pub fn parse_config_with_overrides(
             let rule = CATALOG
                 .item(name)
                 .map(|item| &CATALOG[item])
-                .ok_or_else(|| ConfigError::UnknownRule {
-                    name: name.clone(),
-                    suggestion: taxonomy::closest_rule_name(name),
+                .ok_or_else(|| {
+                    if is_architecture_check(name) {
+                        ConfigError::ArchitectureCheckNotSelectable {
+                            label: name.clone(),
+                            location: Location::Rules,
+                        }
+                    } else {
+                        ConfigError::UnknownRule {
+                            name: name.clone(),
+                            suggestion: taxonomy::closest_rule_name(name),
+                        }
+                    }
                 })?;
             let overrides = RuleOverrides::parse(name, &rule.options, rule.languages, value)?;
             Ok((rule.name, overrides))
@@ -841,12 +878,22 @@ fn resolve(label: &str, location: &Location) -> Result<Selector, ConfigError> {
             location: location.clone(),
             values: taxonomy::group_values(group),
         }),
+        Err(LabelError::Unknown) if is_architecture_check(label) => {
+            Err(ConfigError::ArchitectureCheckNotSelectable {
+                label: label.to_owned(),
+                location: location.clone(),
+            })
+        }
         Err(LabelError::Unknown) => Err(ConfigError::UnknownSelector {
             suggestion: taxonomy::closest_label(label),
             label: label.to_owned(),
             location: location.clone(),
         }),
     }
+}
+
+fn is_architecture_check(label: &str) -> bool {
+    ARCHITECTURE_RULES.iter().any(|rule| rule.name().0 == label)
 }
 
 #[cfg(test)]

@@ -132,7 +132,7 @@ omnicoach_arch::define_architecture! {
     /// Taxonomy queries, config selector resolution and rule option validation (`rule_selection`).
     RuleSelection       => [Diff, Paths, RuleDeclaration, CodeLintRules, CodeLintSuppression, CommandLintRules, Config] (owns_external: ["tagonomy"]),
     /// Rule list and single-rule Markdown rendering for discovery commands (`rule_catalog`).
-    RuleCatalog         => [RuleSelection, RuleDeclaration],
+    RuleCatalog         => [RuleSelection, RuleDeclaration, CodeLintRules],
 
     // --- Agent Lifecycle Hooks (`hook`) ---
     /// Agent-neutral tool-call evaluation, opt-in approval automation, per-agent protocol adapters, deferred warning queue, and in-memory virtual file patching (`hook`).

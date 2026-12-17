@@ -4,10 +4,12 @@ omnicoach_arch::architecture_component!(RuleCatalog);
 
 use strum::IntoEnumIterator as _;
 
+use crate::code_lint::contract::ArchitectureRule;
+use crate::code_lint::rules::ARCHITECTURE_RULES;
 use crate::diagnostic::{Diagnostic, Language};
 use crate::rule_declaration::{
-    Consensus, DeclaredExamples, DeclaredOptions, EnforcementMode, FilterListDefaults,
-    LanguageDefaults, OptionSpec,
+    Consensus, DeclaredCheck, DeclaredExamples, DeclaredOptions, EnforcementMode,
+    FilterListDefaults, LanguageDefaults, OptionSpec, closest_match,
 };
 use crate::rule_selection::{
     ConfigError, ConfigOverrides, RegisteredRule, RuleStatus, UnknownLabel, find_rule,
@@ -128,7 +130,25 @@ pub fn command_report_footer(binary: &str, diagnostics: &[Diagnostic]) -> String
     }
 }
 
+/// The footer note on exemptions for architecture contract checks.
+const ARCHITECTURE_SUPPRESSION_NOTE: &str = "Note: Deliberate exceptions require a reasoned inline \
+                                             directive: `omni:ignore [<check>] -- <reason>` (or \
+                                             `omni:disable-file [<check>] -- <reason>`). \
+                                             Architecture checks cannot be disabled via \
+                                             `.omnicoach.toml`.";
+
+/// The footer printed after plain `arch` diagnostics and architecture hook coaching.
+#[must_use]
+pub fn architecture_report_footer(binary: &str) -> String {
+    let explain = explain_footer(binary);
+    [FIX_NOTE, ARCHITECTURE_SUPPRESSION_NOTE, &explain].join("\n")
+}
+
 /// One Markdown bullet per rule, sorted by name: name, languages (or input) and summary.
+///
+/// When `tag` is `None`, renders two `##` sections: selectable code and command rules followed by
+/// always-on architecture checks (`omnicoach arch`). When `tag` is `Some`, renders flat bullets
+/// strictly over selectable rules matching `tag`.
 ///
 /// # Errors
 ///
@@ -139,14 +159,44 @@ pub fn list_rules(tag: Option<&str>) -> Result<String, CatalogError> {
         None => registered_rules().iter().collect(),
     };
     rules.sort_by_key(|rule| rule.name);
-    let lines: Vec<String> = rules
+    let catalog_bullets: Vec<String> = rules
         .iter()
         .map(|rule| {
-            let languages = rule.language_or_input_labels().join(", ");
-            format!("- `{}` ({languages}): {}", rule.name, rule.doc.summary)
+            format_rule_bullet(
+                rule.name.0,
+                &rule.language_or_input_labels(),
+                rule.doc.summary,
+            )
         })
         .collect();
+    if tag.is_some() {
+        return Ok(catalog_bullets.join("\n") + "\n");
+    }
+    let mut architecture_rules: Vec<&ArchitectureRule> = ARCHITECTURE_RULES.iter().collect();
+    architecture_rules.sort_by_key(|rule| rule.name());
+    let architecture_bullets: Vec<String> = architecture_rules
+        .iter()
+        .map(|rule| {
+            let languages: Vec<&str> = rule
+                .declaration
+                .languages
+                .iter()
+                .map(|&language| language.as_str())
+                .collect();
+            format_rule_bullet(rule.name().0, &languages, rule.declaration.doc.summary)
+        })
+        .collect();
+    let mut lines = vec!["## Code and command rules".to_owned(), String::new()];
+    lines.extend(catalog_bullets);
+    lines.push(String::new());
+    lines.push("## Architecture checks (`omnicoach arch`)".to_owned());
+    lines.push(String::new());
+    lines.extend(architecture_bullets);
     Ok(lines.join("\n") + "\n")
+}
+
+fn format_rule_bullet(name: &str, labels: &[&str], summary: &str) -> String {
+    format!("- `{name}` ({}): {summary}", labels.join(", "))
 }
 
 /// The topic tree as a Markdown table: each topic's label, parent, synonyms, description and
@@ -194,8 +244,12 @@ pub fn explain_with_overrides(
     name: &str,
     overrides: &ConfigOverrides,
 ) -> Result<String, CatalogError> {
-    let rule = find_rule(name)?;
-    Ok(render_rule(rule, &load_rule_status(rule, overrides)))
+    match lookup_explain_target(name)? {
+        ExplainTarget::Registered(rule) => {
+            Ok(render_rule(rule, &load_rule_status(rule, overrides)))
+        }
+        ExplainTarget::Architecture(rule) => Ok(render_architecture_rule(rule)),
+    }
 }
 
 /// The rule's full documentation as Markdown, evaluating its active status against `config_toml`.
@@ -204,8 +258,32 @@ pub fn explain_with_overrides(
 ///
 /// Returns [`CatalogError::Label`] if no rule is named `name`.
 pub fn explain_with_config(name: &str, config_toml: &str) -> Result<String, CatalogError> {
-    let rule = find_rule(name)?;
-    Ok(render_rule(rule, &rule_status(config_toml, rule)))
+    match lookup_explain_target(name)? {
+        ExplainTarget::Registered(rule) => Ok(render_rule(rule, &rule_status(config_toml, rule))),
+        ExplainTarget::Architecture(rule) => Ok(render_architecture_rule(rule)),
+    }
+}
+
+enum ExplainTarget {
+    Registered(&'static RegisteredRule),
+    Architecture(&'static ArchitectureRule),
+}
+
+fn lookup_explain_target(name: &str) -> Result<ExplainTarget, UnknownLabel> {
+    if let Ok(rule) = find_rule(name) {
+        return Ok(ExplainTarget::Registered(rule));
+    }
+    if let Some(rule) = ARCHITECTURE_RULES.iter().find(|rule| rule.name().0 == name) {
+        return Ok(ExplainTarget::Architecture(rule));
+    }
+    let suggestion = closest_match(
+        name,
+        registered_rules()
+            .iter()
+            .map(|rule| rule.name.0)
+            .chain(ARCHITECTURE_RULES.iter().map(|rule| rule.name().0)),
+    );
+    Err(UnknownLabel::unknown_rule(name, suggestion))
 }
 
 /// The line printed after plain diagnostics, pointing at `--explain`.
@@ -216,17 +294,85 @@ fn explain_footer(binary: &str) -> String {
     )
 }
 
+fn render_architecture_rule(rule: &ArchitectureRule) -> String {
+    let check = rule.declaration.declared();
+    let languages = check
+        .languages
+        .iter()
+        .map(|&language| language.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra_header = [
+        format!("Languages: {languages}"),
+        "Scope: production source files".to_owned(),
+    ];
+    let mut lines = render_check_body(
+        &check,
+        "Status: always enabled via `omnicoach arch` (cannot be toggled via `select`/`ignore`)"
+            .to_owned(),
+        &extra_header,
+        &[],
+    );
+    push_references(&mut lines, &check);
+    lines.join("\n") + "\n"
+}
+
 fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigError>) -> String {
-    let doc = rule.doc;
-    let template = rule.template;
+    let check = DeclaredCheck {
+        name: rule.name,
+        template: rule.template,
+        languages: rule.languages,
+        doc: rule.doc,
+    };
     let status_line = match status_result {
         Ok(status) => format!("Status: {status}"),
         Err(error) => format!("Status: <config error: {error}>"),
     };
-    let mut lines = vec![
-        format!("# {}", rule.name),
-        String::new(),
-        status_line,
+    let hook_escalation = hook_escalation_lines(rule);
+    let mut lines = render_check_body(&check, status_line, &[], &hook_escalation);
+    let configuration = configuration_lines(&rule.options);
+    if !configuration.is_empty() {
+        lines.extend([
+            String::new(),
+            "## Configuration".to_owned(),
+            String::new(),
+            format!(
+                "Keys under `[rules.{0}]`, or `[rules.{0}.<language>]` for one language:",
+                rule.name
+            ),
+            String::new(),
+        ]);
+        lines.extend(configuration);
+        if let Some(toml_block) = rule.options.default_toml(rule.name, rule.languages) {
+            lines.extend([
+                String::new(),
+                "```toml".to_owned(),
+                toml_block.trim_end().to_owned(),
+                "```".to_owned(),
+            ]);
+        }
+    }
+    push_references(&mut lines, &check);
+    lines.extend([String::new(), "## Tags".to_owned(), String::new()]);
+    lines.extend(
+        rule.facet_chains()
+            .into_iter()
+            .map(|(facet, chains)| format!("- {facet}: {}", format_facet_chains(&chains))),
+    );
+    lines.join("\n") + "\n"
+}
+
+fn render_check_body(
+    check: &DeclaredCheck,
+    status_line: String,
+    extra_header: &[String],
+    hook_escalation: &[String],
+) -> Vec<String> {
+    let doc = check.doc;
+    let template = check.template;
+    let mut lines = vec![format!("# {}", check.name), String::new(), status_line];
+    lines.extend(extra_header.iter().cloned());
+    lines.extend([
         String::new(),
         "## What it does".to_owned(),
         String::new(),
@@ -236,7 +382,7 @@ fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigE
         String::new(),
         doc.why_is_this_bad.trim_end().to_owned(),
         String::new(),
-    ];
+    ]);
     if let Some(when_to_allow) = doc.when_to_allow {
         lines.extend([
             "## When to allow".to_owned(),
@@ -245,7 +391,7 @@ fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigE
             String::new(),
         ]);
     }
-    lines.extend(hook_escalation_lines(rule));
+    lines.extend(hook_escalation.iter().cloned());
     if let Some(known_problems) = doc.known_problems {
         lines.extend([
             "## Known problems".to_owned(),
@@ -271,43 +417,20 @@ fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigE
                 .map(|(language, override_text)| format!("  - {language}: {override_text}")),
         );
     }
-    let configuration = configuration_lines(&rule.options);
-    if !configuration.is_empty() {
-        lines.extend([
-            String::new(),
-            "## Configuration".to_owned(),
-            String::new(),
-            format!(
-                "Keys under `[rules.{0}]`, or `[rules.{0}.<language>]` for one language:",
-                rule.name
-            ),
-            String::new(),
-        ]);
-        lines.extend(configuration);
-        if let Some(toml_block) = rule.options.default_toml(rule.name, rule.languages) {
-            lines.extend([
-                String::new(),
-                "```toml".to_owned(),
-                toml_block.trim_end().to_owned(),
-                "```".to_owned(),
-            ]);
-        }
-    }
-    if !doc.references.is_empty() {
+    lines
+}
+
+fn push_references(lines: &mut Vec<String>, check: &DeclaredCheck) {
+    if !check.doc.references.is_empty() {
         lines.extend([String::new(), "## References".to_owned(), String::new()]);
         lines.extend(
-            doc.references
+            check
+                .doc
+                .references
                 .iter()
                 .map(|reference| format!("- [{}]({})", reference.title, reference.url)),
         );
     }
-    lines.extend([String::new(), "## Tags".to_owned(), String::new()]);
-    lines.extend(
-        rule.facet_chains()
-            .into_iter()
-            .map(|(facet, chains)| format!("- {facet}: {}", format_facet_chains(&chains))),
-    );
-    lines.join("\n") + "\n"
 }
 
 /// Formats root-to-leaf facet chains comma-separated, naming the leaf topic for implied
@@ -545,13 +668,20 @@ mod tests {
 
     #[test]
     fn documented_rules_follow_the_doc_style() {
-        let problems: Vec<String> = registered_rules()
+        let all_checks = registered_rules()
             .iter()
-            .filter(|rule| !rule.doc.is_placeholder())
-            .flat_map(|rule| {
-                doc_problems(&rule.doc)
+            .map(|rule| (rule.name, rule.doc))
+            .chain(
+                ARCHITECTURE_RULES
+                    .iter()
+                    .map(|rule| (rule.name(), rule.declaration.doc.declared())),
+            );
+        let problems: Vec<String> = all_checks
+            .filter(|(_, doc)| !doc.is_placeholder())
+            .flat_map(|(name, doc)| {
+                doc_problems(&doc)
                     .into_iter()
-                    .map(|problem| format!("{}: {problem}", rule.name))
+                    .map(move |problem| format!("{name}: {problem}"))
             })
             .collect();
         assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -757,6 +887,14 @@ mod tests {
                 "Rule {} `--explain` TOML block did not round-trip to its declared defaults",
                 rule.name
             );
+        }
+        // omni:ignore[logic-in-tests] -- verifies every non-selectable architecture check omits config/tags
+        for rule in ARCHITECTURE_RULES {
+            let rendered =
+                explain_with_config(rule.name().0, "ignore = [\"opinionated\"]").unwrap();
+            assert!(!rendered.contains("## Configuration"));
+            assert!(!rendered.contains("## Hook escalation"));
+            assert!(!rendered.contains("## Tags"));
         }
     }
 

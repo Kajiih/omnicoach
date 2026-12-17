@@ -452,6 +452,20 @@ mod tests {
     }
 
     #[test]
+    fn architecture_checks_and_deleted_topic_do_not_collide_with_catalog_labels() {
+        use crate::code_lint::rules::ARCHITECTURE_RULES;
+
+        let catalog_labels: std::collections::HashSet<&str> = CATALOG.labels().collect();
+        let collisions: Vec<&str> = ARCHITECTURE_RULES
+            .iter()
+            .map(|rule| rule.name().0)
+            .filter(|name| catalog_labels.contains(name))
+            .collect();
+        assert_eq!(collisions, Vec::<&str>::new());
+        assert!(!catalog_labels.contains("architecture"));
+    }
+
+    #[test]
     fn build_rule_catalog_formats_taxonomy_violations() {
         let mut invalid = registered_items();
         invalid[0].tags.retain(|tag| !tag.belongs_to(Topic::GROUP));
