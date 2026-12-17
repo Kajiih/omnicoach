@@ -15,6 +15,25 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Identity of the architecture declaration governing a [`ProjectIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::code_lint) enum SpecOrigin<'a> {
+    /// Supplied via an explicit [`ProjectConfigScope::Explicit`] TOML configuration.
+    Explicit,
+    /// Discovered from macro declarations at this crate root or a discovered `.omnicoach.toml` in
+    /// this directory.
+    Root(&'a Path),
+}
+
+/// Borrowed identity and component count of a resolved project architecture specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::code_lint) struct ArchitectureSpecSummary<'a> {
+    /// Origin used to deduplicate shared TOML specifications across sub-packages.
+    pub origin: SpecOrigin<'a>,
+    /// Number of declared top-level components in the specification.
+    pub component_count: usize,
+}
+
 type CachedArchitectureFindings = (SourceFingerprint, Arc<FileArchitectureFindings>);
 
 /// Memoized cross-file summary index for a single CLI, hook, or test invocation.
@@ -203,7 +222,7 @@ impl<'s> ProjectIndex<'s> {
     }
 
     /// Lazily resolves and caches the `.omnicoach.toml` `[architecture]` specification without
-    /// probing macro declarations or mutating [`Self::architecture_error`].
+    /// probing macro declarations or recording an architecture error.
     #[must_use]
     pub(super) fn configured_architecture_spec(&self) -> Option<&ArchitectureSpec> {
         self.configured_architecture
@@ -253,8 +272,42 @@ impl<'s> ProjectIndex<'s> {
             .map_err(Clone::clone)
     }
 
+    /// Returns the borrowed origin and component count of this project's resolved
+    /// [`ArchitectureSpec`], or `None` when the project declares no architecture.
+    ///
+    /// Macro-declared specifications always report [`SpecOrigin::Root`] at `layout.project_root`
+    /// even when an explicit `--config` without `[architecture]` is passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchitectureError`] if architecture declarations conflict or fail validation/I/O.
+    pub(in crate::code_lint) fn architecture_spec_summary(
+        &self,
+    ) -> Result<Option<ArchitectureSpecSummary<'_>>, ArchitectureError> {
+        let Some(spec) = self.try_architecture_spec()? else {
+            return Ok(None);
+        };
+        let origin = if spec.from_macro_declarations {
+            SpecOrigin::Root(&self.layout.project_root)
+        } else if self.project_config.scope == ProjectConfigScope::Explicit {
+            SpecOrigin::Explicit
+        } else {
+            SpecOrigin::Root(
+                self.project_config
+                    .root_dir
+                    .as_deref()
+                    .unwrap_or(&self.layout.project_root),
+            )
+        };
+        Ok(Some(ArchitectureSpecSummary {
+            origin,
+            component_count: spec.components.len(),
+        }))
+    }
+
     /// Returns the [`ArchitectureError`] encountered while resolving this project's
     /// [`ArchitectureSpec`], if an architecture evaluation was attempted and failed.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn architecture_error(&self) -> Option<&ArchitectureError> {
         match self.resolved_architecture.get() {
@@ -303,6 +356,21 @@ impl<'s> ProjectIndex<'s> {
         }
         Some(evaluated)
     }
+}
+
+/// Returns true when the nearest `.omnicoach.toml` governing `project_root` (stopping at VCS
+/// boundaries) is `config_root/.omnicoach.toml`.
+///
+/// Synthetic in-memory configurations without a backing `.omnicoach.toml` file in `source`
+/// intentionally return `false`.
+#[must_use]
+pub(in crate::code_lint) fn inherits_config_root(
+    project_root: &Path,
+    config_root: &Path,
+    source: &dyn FileSource,
+) -> bool {
+    let expected = config_root.join(CONFIG_FILE_NAME);
+    find_external_config_file(project_root, source).as_deref() == Some(expected.as_path())
 }
 
 fn resolve_workspace_architecture_spec(

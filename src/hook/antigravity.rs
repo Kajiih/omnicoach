@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, TextReplacement, ToolCallPayload};
 use super::runner::evaluate_pre_tool_use;
-use super::warning_queue::{QueuedWarning, WarningQueue};
+use super::warning_queue::{QueuedWarning, WarningKind, WarningQueue};
 use crate::command_lint::contract::SandboxMode;
-use crate::rule_catalog::code_report_footer_for_rules;
+use crate::rule_catalog::{architecture_report_footer, code_report_footer_for_rules};
 
 /// Subdirectory of the conversation's artifact directory that Antigravity reserves for session
 /// scratch files (used for both the deferred warning queue and `PreToolUseEvent::scratch_dir`).
@@ -134,26 +134,54 @@ fn serialize_pre_invocation(
     if warnings.is_empty() {
         return Ok(String::new());
     }
-    let footer = code_report_footer_for_rules(
-        "omnicoach",
-        warnings.iter().map(|warning| warning.rule_name.as_str()),
-    );
-    let formatted_warnings = warnings
+    let architecture_warnings: Vec<&QueuedWarning> = warnings
         .iter()
-        .map(|warning| warning.message.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let inject_steps = vec![WireInjectStep {
-        ephemeral_message: indoc::formatdoc! {"
+        .filter(|warning| warning.kind == WarningKind::Architecture)
+        .collect();
+    let code_warnings: Vec<&QueuedWarning> = warnings
+        .iter()
+        .filter(|warning| warning.kind == WarningKind::Code)
+        .collect();
+    let mut sections = Vec::new();
+    if !architecture_warnings.is_empty() {
+        let formatted = join_warning_messages(&architecture_warnings);
+        let footer = architecture_report_footer("omnicoach");
+        sections.push(indoc::formatdoc! {"
+            [omnicoach] Proposed file modification(s) triggered architecture contract check(s) (evaluated pre-edit; paired edits in the same turn may resolve transient findings — run `omnicoach arch` to verify):
+
+            {formatted}
+
+            {footer}"});
+    }
+    if !code_warnings.is_empty() {
+        let formatted = join_warning_messages(&code_warnings);
+        let footer = code_report_footer_for_rules(
+            "omnicoach",
+            code_warnings
+                .iter()
+                .map(|warning| warning.rule_name.as_str()),
+        );
+        sections.push(indoc::formatdoc! {"
             [omnicoach] Proposed file modification(s) introduced code lint warnings. Please review and fix them if appropriate:
 
-            {formatted_warnings}
+            {formatted}
 
-            {footer}"},
+            {footer}"});
+    }
+    let inject_steps = vec![WireInjectStep {
+        ephemeral_message: sections.join("\n\n---\n\n"),
     }];
     Ok(serde_json::to_string(&WirePreInvocationResult {
         inject_steps,
     })?)
+}
+
+fn join_warning_messages(warnings: &[&QueuedWarning]) -> String {
+    warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[derive(Debug, Deserialize)]
@@ -932,6 +960,7 @@ mod tests {
     #[test]
     fn serialize_pre_invocation_injects_warnings_as_one_step() {
         let warning_one = QueuedWarning {
+            kind: WarningKind::Code,
             rule_name: "sleep-in-tests".to_owned(),
             message: indoc::indoc! {"
                 src/tests/test_foo.py:1:1: [sleep-in-tests] Test calls sleep.
@@ -941,6 +970,7 @@ mod tests {
             .to_owned(),
         };
         let warning_two = QueuedWarning {
+            kind: WarningKind::Code,
             rule_name: "sleep-in-tests".to_owned(),
             message: indoc::indoc! {"
                 src/tests/test_bar.py:2:1: [sleep-in-tests] Test calls sleep.
@@ -962,6 +992,7 @@ mod tests {
     #[test]
     fn serialize_pre_invocation_includes_suppression_note_for_opinionated_rule() {
         let warning = QueuedWarning {
+            kind: WarningKind::Code,
             rule_name: "abbreviated-name".to_owned(),
             message: indoc::indoc! {"
                 src/lib.rs:2:9: [abbreviated-name] Variable uses abbreviated name.

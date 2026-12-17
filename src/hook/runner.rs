@@ -1,7 +1,7 @@
 //! Agent-neutral evaluation of an intercepted tool call: command lint for shell commands and
 //! diff-scoped code lint for file edits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -9,13 +9,15 @@ use super::approval::evaluate_rm_policy;
 use super::escalation::evaluate_command_diagnostics;
 use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, ToolCallPayload};
 use super::virtual_edit::{VirtualFile, apply_virtual_edit};
-use super::warning_queue::QueuedWarning;
-use crate::code_lint::runner::{lint_virtual_file, lint_virtual_file_for_rules};
+use super::warning_queue::{QueuedWarning, WarningKind};
+use crate::code_lint::runner::{
+    MISSING_SUPPRESSION_REASON_NAME, VirtualFileReport, evaluate_virtual_file,
+};
 use crate::command_lint::command::ParsedCommand;
 use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint_parsed;
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, Language, RuleName};
+use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
 use crate::paths::{
     has_parent_dir_component, is_rooted_path, lexical_normalize, path_is_within,
     resolve_against_cwd,
@@ -177,13 +179,14 @@ fn lint_proposed_edit(
         return Vec::new();
     };
 
-    let post_edit_diagnostics = match lint_virtual_file(
+    let post_report = match evaluate_virtual_file(
         &project_root,
         &target_file_path,
         &virtual_file.content,
         &config,
+        None,
     ) {
-        Ok(diagnostics) => diagnostics,
+        Ok(report) => report,
         Err(error) => {
             eprintln!(
                 "[omnicoach hook] skipping lint of {}: {error}",
@@ -192,17 +195,87 @@ fn lint_proposed_edit(
             return Vec::new();
         }
     };
-    filter_relevant_diagnostics(
-        &project_root,
-        &target_file_path,
+    let post_architecture = match post_report.architecture {
+        Ok(diagnostics) => Some(diagnostics),
+        Err(error) => {
+            eprintln!(
+                "[omnicoach hook] skipping architecture check of {}: {error}",
+                target_file_path.display()
+            );
+            None
+        }
+    };
+
+    let baseline = evaluate_spillover_baseline(
+        &post_report.code,
+        post_architecture.as_deref().unwrap_or(&[]),
         original_content.as_deref(),
         &virtual_file,
+        &project_root,
+        &target_file_path,
         &config,
-        post_edit_diagnostics,
+    );
+    let (baseline_code, baseline_architecture) = match baseline {
+        Some(report) => (Some(report.code), report.architecture.ok()),
+        None => (None, None),
+    };
+
+    let kept_architecture = post_architecture.map_or_else(Vec::new, |diagnostics| {
+        filter_diagnostics_against_baseline(diagnostics, baseline_architecture, &virtual_file)
+    });
+    let deduplicated_post_code =
+        drop_shared_missing_reason_diagnostics(post_report.code, &kept_architecture);
+    let kept_code =
+        filter_diagnostics_against_baseline(deduplicated_post_code, baseline_code, &virtual_file);
+
+    kept_architecture
+        .iter()
+        .map(|diagnostic| format_warning(WarningKind::Architecture, &target_file_path, diagnostic))
+        .chain(
+            kept_code
+                .iter()
+                .map(|diagnostic| format_warning(WarningKind::Code, &target_file_path, diagnostic)),
+        )
+        .collect()
+}
+
+fn evaluate_spillover_baseline(
+    post_code: &[Diagnostic],
+    post_architecture: &[Diagnostic],
+    original_content: Option<&str>,
+    virtual_file: &VirtualFile,
+    project_root: &Path,
+    target_file_path: &Path,
+    config: &Config,
+) -> Option<VirtualFileReport> {
+    let spillover_rules = collect_spillover_rules(post_code, post_architecture, virtual_file);
+    let before_source = original_content.filter(|_| !spillover_rules.is_empty())?;
+    evaluate_virtual_file(
+        project_root,
+        target_file_path,
+        before_source,
+        config,
+        Some(&spillover_rules),
     )
-    .iter()
-    .map(|diagnostic| format_code_warning(&target_file_path, diagnostic))
-    .collect()
+    .ok()
+}
+
+fn drop_shared_missing_reason_diagnostics(
+    post_code: Vec<Diagnostic>,
+    kept_architecture: &[Diagnostic],
+) -> Vec<Diagnostic> {
+    let architecture_missing_reason_spans: HashSet<SourceSpan> = kept_architecture
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_name == MISSING_SUPPRESSION_REASON_NAME)
+        .map(|diagnostic| diagnostic.location.span)
+        .collect();
+    post_code
+        .into_iter()
+        .filter(|diagnostic| {
+            !(diagnostic.rule_name == MISSING_SUPPRESSION_REASON_NAME
+                && architecture_missing_reason_spans.contains(&diagnostic.location.span))
+        })
+        .collect()
 }
 
 fn is_within_workspace(target_file_path: &Path, workspace_paths: &[PathBuf]) -> bool {
@@ -212,44 +285,35 @@ fn is_within_workspace(target_file_path: &Path, workspace_paths: &[PathBuf]) -> 
             .any(|workspace| path_is_within(target_file_path, workspace))
 }
 
-/// Keeps diagnostics on lines touched by the edit, plus net-new spillover onto unmodified
-/// lines whose `(rule_name, summary)` multiplicity exceeds the pre-edit baseline.
-///
-/// The baseline lints the pre-edit source with only the rules that reported spillover, since no
-/// other rule's counts are consulted. Modified-line diagnostics bypass `baseline_counts` without
-/// decrementing it so adding a violation on a modified line never unmasks a matching
-/// pre-existing violation on an unmodified line.
-fn filter_relevant_diagnostics(
-    project_root: &Path,
-    target_file_path: &Path,
-    original_content: Option<&str>,
+fn collect_spillover_rules(
+    code_diagnostics: &[Diagnostic],
+    architecture_diagnostics: &[Diagnostic],
     virtual_file: &VirtualFile,
-    config: &Config,
-    post_edit_diagnostics: Vec<Diagnostic>,
-) -> Vec<Diagnostic> {
-    let spillover_rules: Vec<RuleName> = post_edit_diagnostics
+) -> Vec<RuleName> {
+    code_diagnostics
         .iter()
+        .chain(architecture_diagnostics.iter())
         .filter(|diagnostic| {
             !virtual_file
                 .modified_lines
                 .contains(&diagnostic.location.line)
         })
         .map(|diagnostic| diagnostic.rule_name)
-        .collect();
-    if spillover_rules.is_empty() {
-        return post_edit_diagnostics;
-    }
+        .collect()
+}
 
-    let Some(before_source) = original_content else {
-        return post_edit_diagnostics;
-    };
-    let Ok(baseline_diagnostics) = lint_virtual_file_for_rules(
-        project_root,
-        target_file_path,
-        before_source,
-        config,
-        &spillover_rules,
-    ) else {
+/// Keeps diagnostics on lines touched by the edit, plus net-new spillover onto unmodified
+/// lines whose `(rule_name, summary)` multiplicity exceeds the pre-edit baseline.
+///
+/// Modified-line diagnostics bypass `baseline_counts` without decrementing it so adding a
+/// violation on a modified line never unmasks a matching pre-existing violation on an unmodified
+/// line.
+fn filter_diagnostics_against_baseline(
+    post_edit_diagnostics: Vec<Diagnostic>,
+    baseline_diagnostics: Option<Vec<Diagnostic>>,
+    virtual_file: &VirtualFile,
+) -> Vec<Diagnostic> {
+    let Some(baseline_diagnostics) = baseline_diagnostics else {
         return post_edit_diagnostics;
     };
 
@@ -287,9 +351,9 @@ fn filter_relevant_diagnostics(
         .collect()
 }
 
-/// Formats a diagnostic into a structured [`QueuedWarning`] carrying both the rule name and the
+/// Formats a diagnostic into a structured [`QueuedWarning`] carrying its lane, rule name, and
 /// rendered warning block.
-fn format_code_warning(target_path: &Path, diagnostic: &Diagnostic) -> QueuedWarning {
+fn format_warning(kind: WarningKind, target_path: &Path, diagnostic: &Diagnostic) -> QueuedWarning {
     let mut warning = indoc::formatdoc! {"
         {}:{}:{}: [{}] {}
           Rationale: {}
@@ -306,6 +370,7 @@ fn format_code_warning(target_path: &Path, diagnostic: &Diagnostic) -> QueuedWar
         let _ = write!(warning, "\n  Or: {hint}");
     }
     QueuedWarning {
+        kind,
         rule_name: diagnostic.rule_name.0.to_owned(),
         message: warning,
     }
@@ -849,11 +914,12 @@ mod tests {
         message.explanation_hint = Some("Comment hint.".to_owned());
 
         let diagnostic = Diagnostic::new(RuleName("sample-rule"), message, location);
-        let warning = format_code_warning(Path::new("sample.rs"), &diagnostic);
+        let warning = format_warning(WarningKind::Code, Path::new("sample.rs"), &diagnostic);
 
         assert_eq!(
             warning,
             QueuedWarning {
+                kind: WarningKind::Code,
                 rule_name: "sample-rule".to_owned(),
                 message: concat!(
                     "sample.rs:1:1: [sample-rule] Summary message.\n",
@@ -1000,8 +1066,14 @@ mod tests {
             },
         };
         let outcome = evaluate_pre_tool_use(&event);
+        let warning_pairs: Vec<(WarningKind, &str)> = outcome
+            .warnings
+            .iter()
+            .map(|warning| (warning.kind, warning.rule_name.as_str()))
+            .collect();
 
-        assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
+        assert_eq!(outcome.decision, PreToolDecision::NoObjection);
+        assert_eq!(warning_pairs, vec![(WarningKind::Code, "abbreviated-name")]);
     }
 
     #[rstest::rstest]
@@ -1171,7 +1243,7 @@ mod tests {
                         "Rationale.",
                         "Suggestion.",
                     ),
-                    parsed_cmd.to_source_location(crate::diagnostic::SourceSpan::new(0, 2)),
+                    parsed_cmd.to_source_location(SourceSpan::new(0, 2)),
                 )]
             },
             |_| PreToolDecision::AutoApprove,

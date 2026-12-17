@@ -10,12 +10,14 @@ mod rust;
 #[cfg(test)]
 pub(super) use self::context::discover_project_sources_in;
 pub(super) use self::context::{
-    DiscoveredProjectSources, derive_project_title, discover_project_sources,
-    resolve_effective_paths,
+    ArchitectureSpecSummary, DiscoveredProjectSources, SpecOrigin, derive_project_title,
+    discover_project_sources, inherits_config_root, resolve_effective_paths,
 };
 #[cfg(test)]
 pub(super) use self::foundation::CrossModuleRefFact;
-pub(crate) use self::foundation::{ArchitectureConfig, ProjectConfigScope, compile_glob};
+pub(crate) use self::foundation::{
+    ArchitectureConfig, ProjectConfigScope, ProjectTomlError, compile_glob,
+};
 pub(super) use self::foundation::{
     ComponentFact, InvalidArchitectureComponentKind, ModuleFact, OverlayFileSource, ProjectFacts,
     ProjectSourceFile,

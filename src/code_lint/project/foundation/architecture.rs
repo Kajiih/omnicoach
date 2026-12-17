@@ -2,8 +2,8 @@
 //! and component DAG builders.
 
 use super::config::{
-    ArchitectureConfig, ArchitectureConfigError, ArchitectureSubmoduleConfig, ProjectTomlError,
-    compile_export_glob, validate_component_dag,
+    ArchitectureConfig, ArchitectureConfigError, ArchitectureSubmoduleConfig, compile_export_glob,
+    validate_component_dag,
 };
 use crate::diagnostic::SourceSpan;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -27,9 +27,6 @@ pub enum ArchitectureError {
     /// clause, or malformed syntax).
     #[error("invalid `define_architecture!` declaration: {0}")]
     InvalidMacroDeclaration(omnicoach_arch::ParseError),
-    /// Invalid TOML syntax or unknown keys in `.omnicoach.toml`.
-    #[error(transparent)]
-    InvalidProjectToml(#[from] toml::de::Error),
     /// Failed to read an architecture declaration file from disk or the file source.
     #[error("failed to read `{}`: {message}", path.display())]
     Io {
@@ -38,18 +35,6 @@ pub enum ArchitectureError {
         /// Underlying I/O error message.
         message: String,
     },
-}
-
-impl From<ProjectTomlError> for ArchitectureError {
-    fn from(error: ProjectTomlError) -> Self {
-        match error {
-            ProjectTomlError::Toml(toml_error) => Self::InvalidProjectToml(toml_error),
-            ProjectTomlError::Architecture(architecture_error) => {
-                Self::InvalidConfig(architecture_error)
-            }
-            ProjectTomlError::Io { path, message } => Self::Io { path, message },
-        }
-    }
 }
 
 /// Cross-component import or path reference evaluated against [`ArchitectureSpec`] reachability and

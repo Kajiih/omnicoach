@@ -13,13 +13,18 @@ use crate::code_lint::graph::{
     FindQueryOptions, GraphOptions, OutputFormat as GraphOutputFormat, ProjectDepth,
     SliceQueryOptions, generate_graph, run_find_query, run_slice_query,
 };
-use crate::code_lint::runner::{LintOptions, run_code_lint};
+use crate::code_lint::project::ProjectConfig;
+use crate::code_lint::runner::{
+    LintOptions, UnreadableFile, run_architecture_check, run_code_lint,
+};
 use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, OutputFormat, print_diagnostics};
 use crate::hook::{AntigravityEvent, run_antigravity_hook};
-use crate::rule_catalog::{DiscoveryArgs, code_report_footer, command_report_footer};
+use crate::rule_catalog::{
+    DiscoveryArgs, architecture_report_footer, code_report_footer, command_report_footer,
+};
 use crate::rule_selection::{
     ConfigOverrides, load_command_config, load_config, load_config_for_paths,
 };
@@ -106,6 +111,9 @@ struct CliArgs {
 
 #[derive(Subcommand, Debug)]
 enum DomainCommand {
+    /// Verify whole-project architectural conformance contracts
+    #[command(name = "arch")]
+    Architecture(ArchitectureArgs),
     /// Inspect source files and directories
     Code(CodeArgs),
     /// Validate an intercepted shell command string
@@ -132,6 +140,13 @@ enum HookAgent {
         #[arg(value_enum)]
         event: AntigravityEvent,
     },
+}
+
+#[derive(Args, Debug)]
+struct ArchitectureArgs {
+    /// Paths to verify (expands to each enclosing project)
+    #[arg(default_value = ".")]
+    paths: Vec<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -252,6 +267,27 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
     };
 
     match subcommand {
+        DomainCommand::Architecture(args) => {
+            if cli.config_overrides.select.is_some()
+                || !cli.config_overrides.ignore.is_empty()
+                || cli.diff
+                || cli.diff_rev.is_some()
+            {
+                anyhow::bail!(
+                    "`omnicoach arch` always checks the full project with all architecture checks \
+                     and does not accept `--select`, `--ignore`, `--diff`, or `--diff-rev`"
+                );
+            }
+            let overrides = ConfigOverrides {
+                config_path: cli.config_overrides.config_path,
+                ..ConfigOverrides::default()
+            };
+            let config = load(
+                |effective| load_config_for_paths(&args.paths, effective),
+                &overrides,
+            )?;
+            run_architecture(&args.paths, &config.project, cli.format)
+        }
         DomainCommand::Hook(args) => {
             match args.agent {
                 HookAgent::Antigravity { event } => {
@@ -359,6 +395,83 @@ fn run_hook_io<R: io::Read, W: io::Write, E: std::fmt::Display>(
     Ok(())
 }
 
+fn run_architecture(
+    paths: &[PathBuf],
+    project_config: &ProjectConfig,
+    format: OutputFormat,
+) -> anyhow::Result<u8> {
+    let report = run_architecture_check(paths, project_config)?;
+    if report.project_count == 0 {
+        let joined_paths = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Error: no architecture declaration found under {joined_paths} (expected \
+             `src/architecture.rs` with `define_architecture!` or `[[architecture.components]]` \
+             in `.omnicoach.toml`)"
+        );
+        return Ok(EXIT_ERROR);
+    }
+
+    if !report.diagnostics.is_empty() {
+        print_diagnostics(&report.diagnostics, format)?;
+    }
+    print_unreadable_files(&report.unreadable_files);
+    if format == OutputFormat::Plain {
+        let suppressed_suffix = if report.suppressed_count == 0 {
+            String::new()
+        } else {
+            format!(", {} suppressed", report.suppressed_count)
+        };
+        if !report.diagnostics.is_empty() {
+            let footer = architecture_report_footer(CLI_BIN_NAME);
+            write_stdout_line_ignoring_broken_pipe(&footer)?;
+            let summary = format!(
+                "Architecture FAILED: {} project(s) ({} components), {} violation(s){suppressed_suffix}.",
+                report.project_count,
+                report.component_count,
+                report.diagnostics.len(),
+            );
+            write_stdout_line_ignoring_broken_pipe(&summary)?;
+        } else if report.unreadable_files.is_empty() {
+            let summary = format!(
+                "Architecture OK: {} project(s) ({} components), 0 violations{suppressed_suffix}.",
+                report.project_count, report.component_count,
+            );
+            write_stdout_line_ignoring_broken_pipe(&summary)?;
+        }
+        if !report.unconfigured_roots.is_empty() {
+            let working_dir = std::env::current_dir().ok();
+            let roots = report
+                .unconfigured_roots
+                .iter()
+                .map(|root| {
+                    working_dir
+                        .as_deref()
+                        .and_then(|dir| root.strip_prefix(dir).ok())
+                        .filter(|relative| !relative.as_os_str().is_empty())
+                        .unwrap_or(root.as_path())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let note = format!(
+                "Note: {} sibling/nested project root(s) have no architecture declaration: {roots}",
+                report.unconfigured_roots.len(),
+            );
+            write_stdout_line_ignoring_broken_pipe(&note)?;
+        }
+    }
+    Ok(report_exit_code(
+        !report.unreadable_files.is_empty(),
+        !report.diagnostics.is_empty(),
+    ))
+}
+
 fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> anyhow::Result<u8> {
     let report = run_code_lint(options, config)?;
 
@@ -369,7 +482,19 @@ fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> any
             write_stdout_line_ignoring_broken_pipe(&footer)?;
         }
     }
-    for unreadable in &report.unreadable_files {
+    print_unreadable_files(&report.unreadable_files);
+    let exit_code = report_exit_code(
+        !report.unreadable_files.is_empty(),
+        !report.diagnostics.is_empty(),
+    );
+    if exit_code == EXIT_SUCCESS && format == OutputFormat::Plain {
+        write_stdout_line_ignoring_broken_pipe("All checks passed!")?;
+    }
+    Ok(exit_code)
+}
+
+fn print_unreadable_files(unreadable_files: &[UnreadableFile]) {
+    for unreadable in unreadable_files {
         let _ = writeln!(
             io::stderr().lock(),
             "Error: Failed to read file '{}': {}",
@@ -377,16 +502,16 @@ fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> any
             unreadable.error
         );
     }
-    if !report.unreadable_files.is_empty() {
-        return Ok(EXIT_ERROR);
+}
+
+const fn report_exit_code(has_unreadable: bool, has_violations: bool) -> u8 {
+    if has_unreadable {
+        EXIT_ERROR
+    } else if has_violations {
+        EXIT_VIOLATIONS
+    } else {
+        EXIT_SUCCESS
     }
-    if !report.diagnostics.is_empty() {
-        return Ok(EXIT_VIOLATIONS);
-    }
-    if format == OutputFormat::Plain {
-        write_stdout_line_ignoring_broken_pipe("All checks passed!")?;
-    }
-    Ok(EXIT_SUCCESS)
 }
 
 fn run_command_check(

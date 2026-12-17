@@ -26,7 +26,7 @@ const MISSING_REASON_TEMPLATE: ViolationTemplate = violation_template! {
 };
 
 /// Flags suppression directives missing a non-empty explanation reason.
-const MISSING_SUPPRESSION_REASON: Declaration = Declaration {
+pub(super) const MISSING_SUPPRESSION_REASON: Declaration = Declaration {
     name: RuleName("missing-suppression-reason"),
     template: &MISSING_REASON_TEMPLATE,
     languages: &[Language::Python, Language::Rust],
@@ -87,7 +87,7 @@ const UNUSED_SUPPRESSION_TEMPLATE: ViolationTemplate = violation_template! {
 };
 
 /// Flags suppression directives when no violation occurred for the specified rule.
-const UNUSED_SUPPRESSION: Declaration = Declaration {
+pub(super) const UNUSED_SUPPRESSION: Declaration = Declaration {
     name: RuleName("unused-suppression"),
     template: &UNUSED_SUPPRESSION_TEMPLATE,
     languages: &[Language::Python, Language::Rust],
@@ -334,6 +334,50 @@ impl SuppressionTracker {
         diagnostics
     }
 
+    /// Audits directives targeting any rule in `audited_rules` without consulting [`Config`].
+    ///
+    /// Emits `missing-suppression-reason` once per unique comment span when a directive targeting
+    /// `audited_rules` lacks a reason, and emits `unused-suppression` for each non-blanket target
+    /// in `evaluated_rules` that matched zero findings.
+    #[must_use]
+    pub(super) fn audit_for_rules(
+        &self,
+        path: &Path,
+        audited_rules: &HashSet<&'static str>,
+        evaluated_rules: &HashSet<&'static str>,
+    ) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        let mut seen_missing_spans = HashSet::new();
+        for directive in &self.directives {
+            let location = SourceLocation::file_span(path, directive.span, directive.coord);
+            let targets_audited = directive
+                .target_rules
+                .iter()
+                .any(|rule| audited_rules.contains(rule.as_str()));
+            if targets_audited && !directive.has_reason && seen_missing_spans.insert(directive.span)
+            {
+                diagnostics
+                    .push(MISSING_SUPPRESSION_REASON.render_diagnostic(&[], location.clone()));
+            }
+            if !directive.is_blanket {
+                for target_rule in &directive.target_rules {
+                    if evaluated_rules.contains(target_rule.as_str())
+                        && directive
+                            .matched_count
+                            .get(target_rule)
+                            .is_none_or(|&count| count == 0)
+                    {
+                        diagnostics.push(UNUSED_SUPPRESSION.render_diagnostic(
+                            &[(RULE_PLACEHOLDER, target_rule)],
+                            location.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        diagnostics
+    }
+
     /// Collects all omni and third-party suppression directives from a single comment node.
     fn collect_comment(
         &mut self,
@@ -356,6 +400,7 @@ impl SuppressionTracker {
             .last()
             .is_some_and(|last| segment_has_reason(last, language));
         let mut has_unexplained_segment = false;
+        let mut prose_above: Option<bool> = None;
 
         for segment in &segments {
             let trimmed = segment.trim_start();
@@ -367,7 +412,12 @@ impl SuppressionTracker {
                     rest: after_rules,
                 } = parse_bracketed_rules(remainder.trim_start());
                 let is_blanket = target_rules.is_empty();
-                has_unexplained_segment |= !(has_dash_reason(after_rules) || tail_has_reason);
+                let inline_reason = has_dash_reason(after_rules) || tail_has_reason;
+                has_unexplained_segment |= !inline_reason;
+                let has_reason = inline_reason
+                    || *prose_above.get_or_insert_with(|| {
+                        comment_index.has_prose_explanation_above(site.coord.line)
+                    });
                 let placement = resolve_directive_placement(is_file, content, line_extents, site);
                 let matched_count = target_rules.iter().map(|rule| (rule.clone(), 0)).collect();
                 self.directives.push(ParsedDirective {
@@ -376,6 +426,7 @@ impl SuppressionTracker {
                     coord: site.coord,
                     target_rules,
                     is_blanket,
+                    has_reason,
                     matched_count,
                 });
             } else if language == Language::Python
@@ -386,7 +437,10 @@ impl SuppressionTracker {
             }
         }
 
-        if has_unexplained_segment && !comment_index.has_prose_explanation_above(site.coord.line) {
+        if has_unexplained_segment
+            && !*prose_above
+                .get_or_insert_with(|| comment_index.has_prose_explanation_above(site.coord.line))
+        {
             self.unexplained_directives.push(site);
         }
     }
@@ -485,6 +539,8 @@ struct ParsedDirective {
     target_rules: Vec<String>,
     /// Whether the directive omitted bracketed rule names (`[...]`).
     is_blanket: bool,
+    /// Whether the directive carries a `-- <reason>` suffix (inline, chained tail, or prose above).
+    has_reason: bool,
     /// Counter of violations matched and suppressed for each target rule.
     matched_count: HashMap<String, usize>,
 }

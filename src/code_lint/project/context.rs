@@ -13,5 +13,8 @@ pub(in crate::code_lint) use self::discovery::{
     resolve_effective_paths,
 };
 pub use self::index::ProjectIndex;
+pub(in crate::code_lint) use self::index::{
+    ArchitectureSpecSummary, SpecOrigin, inherits_config_root,
+};
 pub use self::layout::ProjectLayout;
 pub use self::query::ProjectContext;

@@ -15,9 +15,20 @@ use serde::{Deserialize, Serialize};
 const QUEUE_FILENAME: &str = "omnicoach_lint_warnings.jsonl";
 const MAX_QUEUED_WARNINGS: usize = 64;
 
+/// Whether a queued warning originated from a selectable code rule or an architecture check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) enum WarningKind {
+    /// Selectable code lint rule (or code-lane suppression audit).
+    Code,
+    /// Non-selectable architecture contract check (or architecture-lane suppression audit).
+    Architecture,
+}
+
 /// A queued lint warning recorded during a tool call and replayed on the next turn.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct QueuedWarning {
+    /// Lane that produced the warning (used to frame code and architecture sections separately).
+    pub(super) kind: WarningKind,
     /// Canonical rule identifier (e.g., `"todo-comment"`).
     pub(super) rule_name: String,
     /// Rendered terminal warning block for this finding.
@@ -114,6 +125,7 @@ fn collect_unique_warnings(
     let added = new_warnings.iter().filter_map(|warning| {
         let trimmed = warning.message.trim();
         (!trimmed.is_empty()).then(|| QueuedWarning {
+            kind: warning.kind,
             rule_name: warning.rule_name.clone(),
             message: trimmed.to_owned(),
         })
@@ -136,6 +148,7 @@ mod tests {
 
     fn warning(rule_name: &str, message: &str) -> QueuedWarning {
         QueuedWarning {
+            kind: WarningKind::Code,
             rule_name: rule_name.to_owned(),
             message: message.to_owned(),
         }
@@ -214,7 +227,7 @@ mod tests {
         #[case] expected: Vec<QueuedWarning>,
     ) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut raw = br#"{"rule_name":"rule-a","message":"kept warning"}"#.to_vec();
+        let mut raw = br#"{"kind":"Code","rule_name":"rule-a","message":"kept warning"}"#.to_vec();
         raw.extend_from_slice(b"\n{\"rule_name\":\"rule-b\",\"message\":\"\xff\xfe");
         std::fs::write(temp_dir.path().join(QUEUE_FILENAME), raw).expect("write corrupted queue");
 
