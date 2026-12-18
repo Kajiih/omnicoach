@@ -9,7 +9,10 @@ use crate::code_lint::project::foundation::{
 use crate::code_lint::project::python::collect_python_project_facts;
 use crate::code_lint::project::rust::collect_rust_project_facts;
 use crate::diagnostic::Language;
-use crate::paths::resolve_against_cwd;
+use crate::paths::{
+    canonicalize_paths_against_cwd, resolve_against_cwd, resolve_canonical_against_cwd,
+};
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -68,7 +71,10 @@ pub(in crate::code_lint) fn discover_project_sources(
     paths: &[PathBuf],
     config: &ProjectConfig,
 ) -> anyhow::Result<DiscoveredProjectSources<'static>> {
-    discover_project_sources_in(paths, &DiskFileSource, config)
+    let working_dir = DiskFileSource.current_dir();
+    let canonical_paths = canonicalize_paths_against_cwd(paths, working_dir.as_deref());
+    let canonical_config = canonicalize_project_config(config, working_dir.as_deref());
+    discover_project_sources_in(&canonical_paths, &DiskFileSource, &canonical_config)
 }
 
 /// Discovers non-excluded `.rs` and `.py` files under `paths` in `source` alongside a shared
@@ -339,13 +345,33 @@ pub(in crate::code_lint) fn discover_architecture_targets(
     paths: &[PathBuf],
     config: &ProjectConfig,
 ) -> anyhow::Result<ArchitectureTargets<'static>> {
-    discover_architecture_targets_in(paths, &DiskFileSource, config)
+    let effective_paths = resolve_effective_paths_in(paths, &DiskFileSource)?;
+    let working_dir = DiskFileSource.current_dir();
+    let canonical_paths = canonicalize_paths_against_cwd(&effective_paths, working_dir.as_deref());
+    let canonical_config = canonicalize_project_config(config, working_dir.as_deref());
+    discover_architecture_targets_in(&canonical_paths, &DiskFileSource, &canonical_config)
 }
 
 /// Derives a human-readable project title from `paths` (falling back to the current directory name).
 #[must_use]
 pub(in crate::code_lint) fn derive_project_title(paths: &[PathBuf]) -> String {
     derive_project_title_with_cwd(paths, DiskFileSource.current_dir().as_deref())
+}
+
+fn canonicalize_project_config<'a>(
+    config: &'a ProjectConfig,
+    cwd: Option<&Path>,
+) -> Cow<'a, ProjectConfig> {
+    let Some(root) = config.root_dir.as_deref() else {
+        return Cow::Borrowed(config);
+    };
+    let canonical = resolve_canonical_against_cwd(root, cwd);
+    if canonical == root {
+        return Cow::Borrowed(config);
+    }
+    let mut updated = config.clone();
+    updated.root_dir = Some(canonical);
+    Cow::Owned(updated)
 }
 
 struct CachedDirectory {
@@ -360,17 +386,16 @@ struct ResolvedRoot {
 }
 
 fn discover_architecture_targets_in<'s>(
-    paths: &[PathBuf],
+    effective_paths: &[PathBuf],
     source: &'s dyn FileSource,
     config: &ProjectConfig,
 ) -> anyhow::Result<ArchitectureTargets<'s>> {
-    let effective_paths = resolve_effective_paths_in(paths, source)?;
     let mut discovery = ProjectDiscovery::new(source);
     let working_dir = discovery.working_dir.clone();
     let mut walked_cache: HashMap<PathBuf, Vec<SourceEntry>> = HashMap::new();
     let mut reportable_roots: HashSet<PathBuf> = HashSet::new();
 
-    for path in &effective_paths {
+    for path in effective_paths {
         let is_directory = source.is_dir(path);
         let index_pos = discovery.insert_or_merge_with_kind(path, is_directory, config)?;
         if !is_directory {
@@ -1568,5 +1593,55 @@ mod tests {
         assert!(source_roots.contains(&root.join("nested/sub/alpha/src")));
         assert!(source_roots.contains(&root.join("nested/sub/beta/src")));
         assert_eq!(targets.project_count, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_project_sources_deduplicates_and_applies_globs_across_symlink_aliases() {
+        use crate::code_lint::project::foundation::ProjectConfigScope;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_ws = temp.path().join("real_ws");
+        let link_ws = temp.path().join("link_ws");
+        let pkg = real_ws.join("pkg");
+        std::fs::create_dir_all(pkg.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(pkg.join("fixtures")).expect("mkdir fixtures");
+        std::fs::write(pkg.join("pyproject.toml"), "[project]\nname = \"demo\"\n")
+            .expect("write pyproject");
+        std::fs::write(pkg.join("src/app.py"), "value = 1\n").expect("write app.py");
+        std::fs::write(pkg.join("fixtures/sample.py"), "value = 2\n").expect("write fixture");
+        symlink(&real_ws, &link_ws).expect("symlink workspace");
+
+        // `root_dir` sits on a strict ancestor (`link_ws != real_ws/pkg`), so `Explicit` keeps
+        // `root_dir` at `link_ws` rather than re-anchoring to `pkg` — a relative `test-patterns`
+        // only skips `pkg/fixtures` when `config.root_dir` is canonicalized alongside targets.
+        let mut config =
+            ProjectConfig::from_toml_str("[context]\ntest-patterns = [\"pkg/fixtures/**\"]\n")
+                .expect("parse config");
+        config.root_dir = Some(link_ws.clone());
+        config.scope = ProjectConfigScope::Explicit;
+
+        let filtered =
+            discover_project_sources(&[pkg.clone(), link_ws.join("pkg/src/app.py")], &config)
+                .expect("discover filtered across aliases");
+        let unfiltered = discover_project_sources(
+            &[pkg, link_ws.join("pkg/src/app.py")],
+            &ProjectConfig::default(),
+        )
+        .expect("discover unfiltered across aliases");
+
+        let filtered_paths: Vec<&str> = filtered
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        let unfiltered_paths: Vec<&str> = unfiltered
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(filtered_paths, vec!["src/app.py"]);
+        assert_eq!(unfiltered_paths, vec!["fixtures/sample.py", "src/app.py"]);
     }
 }

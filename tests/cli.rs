@@ -342,6 +342,65 @@ fn test_code_lint_diff_flag_jj() {
     insta::assert_snapshot!("diff_only", output_diff);
 }
 
+#[cfg(unix)]
+#[test]
+fn test_code_lint_diff_rev_unifies_symlink_alias_targets_and_ignores() {
+    use std::os::unix::fs::symlink;
+
+    let temp_repo = setup_temp_jj_repo();
+    let real_repo = temp_repo.path().join("repo");
+    let link_repo = temp_repo.path().join("link_repo");
+    fs::create_dir_all(real_repo.join("ignored")).unwrap();
+    fs::create_dir_all(real_repo.join("checked")).unwrap();
+    fs::write(
+        real_repo.join(".omnicoach.toml"),
+        indoc! {r#"
+            select = ["single-letter-name"]
+
+            [per-file-ignores]
+            "ignored/**" = ["single-letter-name"]
+        "#},
+    )
+    .unwrap();
+    let new_output = std::process::Command::new("jj")
+        .arg("new")
+        .env("XDG_CONFIG_HOME", isolated_xdg_config_home())
+        .current_dir(temp_repo.path())
+        .output()
+        .expect("failed to run jj new");
+
+    fs::write(real_repo.join("ignored/skip.py"), "k = 1\n").unwrap();
+    fs::write(real_repo.join("checked/keep.py"), "k = 1\n").unwrap();
+    symlink(&real_repo, &link_repo).unwrap();
+
+    let output = run_cli_output(
+        &[
+            "code",
+            "--diff-rev",
+            "@-",
+            link_repo.join("ignored/skip.py").to_str().unwrap(),
+            link_repo.join("checked/keep.py").to_str().unwrap(),
+        ],
+        &real_repo,
+    );
+    assert!(new_output.status.success());
+    assert_eq!(
+        output.code, 1,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output.stdout.contains("checked/keep.py:1:1:"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        !output.stdout.contains("ignored/skip.py"),
+        "{}",
+        output.stdout
+    );
+}
+
 #[test]
 fn test_code_lint_non_existent_file_fails() {
     let output = run_cli(&["code", "non_existent_file.rs"], None);
@@ -986,6 +1045,59 @@ fn test_subdirectory_invocation_discovers_ancestor_config_and_anchors_globs() {
     assert!(
         output_root.contains("[single-letter-name]"),
         "{output_root}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_symlinked_config_and_alias_targets_apply_per_file_ignores() {
+    use std::os::unix::fs::symlink;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let real_repo = temp_dir.path().join("real_repo");
+    let link_repo = temp_dir.path().join("link_repo");
+    fs::create_dir_all(real_repo.join("ignored")).unwrap();
+    fs::create_dir_all(real_repo.join("checked")).unwrap();
+    let external_config = temp_dir.path().join("external.toml");
+    fs::write(
+        &external_config,
+        indoc! {r#"
+            select = ["single-letter-name"]
+
+            [per-file-ignores]
+            "ignored/**" = ["single-letter-name"]
+        "#},
+    )
+    .unwrap();
+    symlink(&external_config, real_repo.join("linked.toml")).unwrap();
+    fs::write(real_repo.join("ignored/skip.py"), "k = 1\n").unwrap();
+    fs::write(real_repo.join("checked/keep.py"), "k = 1\n").unwrap();
+    symlink(&real_repo, &link_repo).unwrap();
+
+    let linked_config_via_alias = link_repo.join("linked.toml");
+    let output = run_cli_output(
+        &[
+            "--config",
+            linked_config_via_alias.to_str().unwrap(),
+            "code",
+            ".",
+        ],
+        &real_repo,
+    );
+    assert_eq!(
+        output.code, 1,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output.stdout.contains("checked/keep.py:1:1:"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        !output.stdout.contains("ignored/skip.py"),
+        "{}",
+        output.stdout
     );
 }
 

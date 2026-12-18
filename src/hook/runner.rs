@@ -20,8 +20,8 @@ use crate::command_lint::runner::run_command_lint_parsed;
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Language, RuleName};
 use crate::paths::{
-    has_parent_dir_component, is_rooted_path, lexical_normalize, path_is_within,
-    resolve_against_cwd,
+    canonicalize_paths_against_cwd, has_parent_dir_component, is_rooted_path, path_is_within,
+    resolve_against_cwd, resolve_canonical_against_cwd,
 };
 use crate::rule_selection::{
     ConfigOverrides, discover_project_root, load_command_config_from_root, load_config_from_root,
@@ -86,7 +86,10 @@ fn check_command(
     let working_directory = resolve_in_workspace(raw_cwd, workspace_paths);
     let relative_base_dir = (!raw_working_dir_has_parent_dir(raw_cwd, workspace_paths))
         .then_some(working_directory.as_path());
-    let project_root = resolve_project_root(&working_directory, workspace_paths);
+    let canonical_workspaces = canonicalize_paths_against_cwd(workspace_paths, None);
+    let canonical_working_dir =
+        resolve_canonical_against_cwd(raw_cwd, canonical_workspaces.first().map(PathBuf::as_path));
+    let project_root = resolve_project_root(&canonical_working_dir, &canonical_workspaces);
     let Some(config) = load_hook_config(&project_root, load_command_config_from_root) else {
         return PreToolDecision::NoObjection;
     };
@@ -135,26 +138,14 @@ fn lint_proposed_edit(
     raw_target_path: &Path,
     edit: &FileEdit,
 ) -> Vec<QueuedWarning> {
-    let target_file_path = resolve_in_workspace(raw_target_path, &event.workspace_paths);
-
-    let is_agent_owned_file = event
-        .agent_owned_dir
-        .as_ref()
-        .is_some_and(|agent_owned_dir| {
-            !agent_owned_dir.as_os_str().is_empty()
-                && path_is_within(&target_file_path, agent_owned_dir)
-        });
-    if is_agent_owned_file {
+    let Some(ResolvedEditTarget {
+        target_path: target_file_path,
+        display_path: display_target_path,
+        project_root,
+    }) = resolve_edit_target(event, raw_target_path)
+    else {
         return Vec::new();
-    }
-
-    if !is_within_workspace(&target_file_path, &event.workspace_paths) {
-        return Vec::new();
-    }
-
-    if Language::from_path(&target_file_path).is_none() {
-        return Vec::new();
-    }
+    };
 
     let original_content = match std::fs::read_to_string(&target_file_path) {
         Ok(content) => Some(content),
@@ -162,7 +153,7 @@ fn lint_proposed_edit(
         Err(error) => {
             eprintln!(
                 "[omnicoach hook] skipping lint of {}: {error}",
-                target_file_path.display()
+                display_target_path.display()
             );
             return Vec::new();
         }
@@ -170,12 +161,6 @@ fn lint_proposed_edit(
     let Ok(virtual_file) = apply_virtual_edit(original_content.as_deref(), edit) else {
         return Vec::new();
     };
-
-    let parent_directory = target_file_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let project_root = resolve_project_root(parent_directory, &event.workspace_paths);
     let Some(config) = load_hook_config(&project_root, load_config_from_root) else {
         return Vec::new();
     };
@@ -194,7 +179,7 @@ fn lint_proposed_edit(
         Err(error) => {
             eprintln!(
                 "[omnicoach hook] skipping lint of {}: {error}",
-                target_file_path.display()
+                display_target_path.display()
             );
             return Vec::new();
         }
@@ -204,7 +189,7 @@ fn lint_proposed_edit(
         Err(error) => {
             eprintln!(
                 "[omnicoach hook] skipping architecture check of {}: {error}",
-                target_file_path.display()
+                display_target_path.display()
             );
             None
         }
@@ -232,13 +217,60 @@ fn lint_proposed_edit(
 
     kept_architecture
         .iter()
-        .map(|diagnostic| format_warning(WarningKind::Architecture, &target_file_path, diagnostic))
+        .map(|diagnostic| {
+            format_warning(WarningKind::Architecture, &display_target_path, diagnostic)
+        })
         .chain(
-            kept_code
-                .iter()
-                .map(|diagnostic| format_warning(WarningKind::Code, &target_file_path, diagnostic)),
+            kept_code.iter().map(|diagnostic| {
+                format_warning(WarningKind::Code, &display_target_path, diagnostic)
+            }),
         )
         .collect()
+}
+
+struct ResolvedEditTarget {
+    target_path: PathBuf,
+    display_path: PathBuf,
+    project_root: PathBuf,
+}
+
+fn resolve_edit_target(
+    event: &PreToolUseEvent,
+    raw_target_path: &Path,
+) -> Option<ResolvedEditTarget> {
+    let display_path = resolve_in_workspace(raw_target_path, &event.workspace_paths);
+    let canonical_workspaces = canonicalize_paths_against_cwd(&event.workspace_paths, None);
+    let target_path = resolve_canonical_against_cwd(
+        raw_target_path,
+        canonical_workspaces.first().map(PathBuf::as_path),
+    );
+    let is_agent_owned_file = event
+        .agent_owned_dir
+        .as_ref()
+        .filter(|agent_owned_dir| !agent_owned_dir.as_os_str().is_empty())
+        .is_some_and(|agent_owned_dir| {
+            let canonical_agent_dir = resolve_canonical_against_cwd(
+                agent_owned_dir,
+                canonical_workspaces.first().map(PathBuf::as_path),
+            );
+            path_is_within(&target_path, &canonical_agent_dir)
+        });
+    if is_agent_owned_file
+        || !is_within_workspace(&target_path, &canonical_workspaces)
+        || Language::from_path(&target_path).is_none()
+    {
+        return None;
+    }
+    let parent_directory = target_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let project_root = resolve_project_root(parent_directory, &canonical_workspaces);
+    Some(ResolvedEditTarget {
+        target_path,
+        display_path,
+        project_root,
+    })
 }
 
 fn evaluate_spillover_baseline(
@@ -369,13 +401,13 @@ fn resolve_in_workspace(raw_path: &Path, workspace_paths: &[PathBuf]) -> PathBuf
     resolve_against_cwd(raw_path, workspace_paths.first().map(PathBuf::as_path))
 }
 
-fn resolve_project_root(directory: &Path, workspace_paths: &[PathBuf]) -> PathBuf {
+fn resolve_project_root(directory: &Path, canonical_workspaces: &[PathBuf]) -> PathBuf {
     discover_project_root(directory)
         .or_else(|| {
-            workspace_paths
+            canonical_workspaces
                 .iter()
                 .find(|workspace| path_is_within(directory, workspace))
-                .map(|workspace| lexical_normalize(workspace))
+                .cloned()
         })
         .unwrap_or_else(|| directory.to_path_buf())
 }
@@ -1500,5 +1532,108 @@ mod tests {
             }
         );
         assert_eq!(unflagged_control, PreToolDecision::AutoApprove);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_file_edit_unifies_workspace_ignores_and_agent_dir_across_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_repo = temp.path().join("real_repo");
+        let link_repo = temp.path().join("link_repo");
+        let real_agent = real_repo.join("agent_dir");
+        let link_agent = temp.path().join("link_agent");
+        std::fs::create_dir_all(&real_agent).expect("mkdir agent_dir");
+        std::fs::write(
+            real_repo.join(".omnicoach.toml"),
+            indoc::indoc! {r#"
+                select = ["single-letter-name"]
+
+                [per-file-ignores]
+                "ignored/**" = ["single-letter-name"]
+            "#},
+        )
+        .expect("write config");
+        symlink(&real_repo, &link_repo).expect("symlink repo");
+        symlink(&real_agent, &link_agent).expect("symlink agent_dir");
+
+        let new_file_via_link = link_repo.join("src/new_dir/sample.py");
+        let checked_outcome = evaluate_pre_tool_use(&PreToolUseEvent {
+            workspace_paths: vec![link_repo.clone()],
+            agent_owned_dir: Some(link_agent.clone()),
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: new_file_via_link.clone(),
+                edit: FileEdit::Overwrite("k = 1\n".to_owned()),
+            },
+        });
+        let ignored_outcome = evaluate_pre_tool_use(&PreToolUseEvent {
+            workspace_paths: vec![real_repo],
+            agent_owned_dir: Some(link_agent.clone()),
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: link_repo.join("ignored/new_dir/skip.py"),
+                edit: FileEdit::Overwrite("k = 1\n".to_owned()),
+            },
+        });
+        let agent_outcome = evaluate_pre_tool_use(&PreToolUseEvent {
+            workspace_paths: vec![link_repo],
+            agent_owned_dir: Some(link_agent),
+            scratch_dir: None,
+            payload: ToolCallPayload::FileEdit {
+                path: real_agent.join("scratch/notes.py"),
+                edit: FileEdit::Overwrite("k = 1\n".to_owned()),
+            },
+        });
+
+        assert_eq!(checked_outcome.warnings.len(), 1, "{checked_outcome:?}");
+        assert!(
+            checked_outcome.warnings[0]
+                .message
+                .contains(&new_file_via_link.display().to_string()),
+            "{}",
+            checked_outcome.warnings[0].message
+        );
+        assert!(ignored_outcome.warnings.is_empty(), "{ignored_outcome:?}");
+        assert!(agent_outcome.warnings.is_empty(), "{agent_outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_command_config_resolves_symlinked_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical_base = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let real_repo = temp.path().join("real_repo");
+        let link_repo = temp.path().join("link_repo");
+        std::fs::create_dir_all(real_repo.join("sub")).expect("mkdir sub");
+        std::fs::write(
+            real_repo.join(".omnicoach.toml"),
+            "select = [\"single-letter-name\"]\n",
+        )
+        .expect("write config");
+        symlink(&real_repo, &link_repo).expect("symlink repo");
+
+        let mut seen_root = None;
+        let _ = evaluate_pre_tool_use_with_runner(
+            &PreToolUseEvent {
+                workspace_paths: vec![real_repo],
+                agent_owned_dir: None,
+                scratch_dir: None,
+                payload: ToolCallPayload::RunCommand {
+                    command_line: "echo hi".to_owned(),
+                    cwd: Some(link_repo.join("sub")),
+                    sandbox_mode: SandboxMode::Sandboxed,
+                },
+            },
+            |_, config, _| {
+                seen_root = config.project.root_dir.clone();
+                Vec::new()
+            },
+        );
+
+        assert_eq!(seen_root, Some(canonical_base.join("real_repo")));
     }
 }

@@ -252,6 +252,59 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn graph_and_slice_deduplicate_targets_across_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_repo = temp.path().join("real");
+        let link_repo = temp.path().join("link");
+        std::fs::create_dir_all(real_repo.join("src/pkg")).unwrap();
+        std::fs::write(
+            real_repo.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            real_repo.join("src/pkg/__init__.py"),
+            indoc::indoc! {"
+                def helper() -> int:
+                    return 1
+            "},
+        )
+        .unwrap();
+        symlink(&real_repo, &link_repo).unwrap();
+
+        let alias_paths = vec![real_repo, link_repo.join("src/pkg/__init__.py")];
+        let full_graph = generate_graph(
+            &GraphOptions {
+                paths: alias_paths.clone(),
+                depth: Some(ProjectDepth::Full),
+                format: OutputFormat::AnnotatedStubs,
+            },
+            &ProjectConfig::default(),
+        )
+        .unwrap();
+        let sliced = run_slice_query(
+            &SliceQueryOptions {
+                symbols: vec!["helper".to_owned()],
+                paths: alias_paths,
+                hops: 1,
+                budget: 800,
+            },
+            &ProjectConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(full_graph.matches("def helper").count(), 1, "{full_graph}");
+        assert_eq!(sliced.matches("# Graph Slice: ").count(), 1, "{sliced}");
+        assert!(
+            sliced.contains("Target: [L0 pub fn] pkg::helper"),
+            "{sliced}"
+        );
+    }
+
     fn multi_file_options(depth: Option<ProjectDepth>) -> GraphOptions {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         GraphOptions {

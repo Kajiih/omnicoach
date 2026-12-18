@@ -17,8 +17,11 @@ use crate::code_lint::suppression::{
 };
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
-use crate::paths::{is_rooted_path, lexical_normalize, resolve_against_cwd};
+use crate::paths::{
+    canonicalize_existing_prefix, is_rooted_path, lexical_normalize, resolve_canonical_against_cwd,
+};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -140,19 +143,16 @@ pub(crate) fn evaluate_virtual_file(
 ) -> Result<VirtualFileReport, ProjectTomlError> {
     let working_dir = std::env::current_dir().ok();
     let resolved = resolve_virtual_target(project_root, target_path, working_dir.as_deref());
-    let resolved_target = resolved.resolved_target;
+    let resolved_target = resolved.canonical_target;
     let display_path = target_path
         .strip_prefix(project_root)
-        .or_else(|_| resolved_target.strip_prefix(&resolved.normalized_root))
+        .or_else(|_| resolved_target.strip_prefix(&resolved.canonical_root))
         .unwrap_or(target_path);
     let Some(lang) = Language::from_path(&resolved_target) else {
         return Ok(VirtualFileReport::default());
     };
-    let mut effective_config = config.clone();
-    effective_config
-        .project
-        .root_dir
-        .get_or_insert(resolved.normalized_root);
+    let effective_config =
+        canonical_virtual_config(config, resolved.canonical_root, working_dir.as_deref());
 
     let code_filter = rule_filter.map(|filter| filter.code);
     let architecture_filter = rule_filter.map(|filter| filter.architecture);
@@ -311,7 +311,9 @@ pub struct ArchitectureReport {
 /// A source file that cannot be read is not an error: it is listed in
 /// [`LintReport::unreadable_files`].
 pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<LintReport> {
-    let targets = collect_targets(options)?;
+    let working_dir = std::env::current_dir().ok();
+    let config = canonicalize_config_root(config, working_dir.as_deref());
+    let targets = collect_targets(options, working_dir.as_deref())?;
     let has_project_rules = CODE_RULES.iter().any(|rule| {
         rule.requires_project_context() && !config.disabled_rules.contains(&rule.name())
     });
@@ -334,11 +336,10 @@ pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<L
         .zip(target_project_idx)
         .map(|(target, proj_idx)| {
             lint_single_file(
-                &target.path,
-                config,
+                &target,
+                &config,
                 proj_idx.and_then(|idx| project_indices.get(idx)),
                 proj_idx.and_then(|idx| project_contexts.get(idx)),
-                target.changed_lines.as_ref(),
             )
         })
         .collect();
@@ -422,9 +423,35 @@ pub fn run_architecture_check(
     Ok(report)
 }
 
+fn canonical_virtual_config(config: &Config, fallback_root: PathBuf, cwd: Option<&Path>) -> Config {
+    let mut updated = config.clone();
+    let resolved_root = updated
+        .project
+        .root_dir
+        .as_deref()
+        .map_or(fallback_root, |root| {
+            resolve_canonical_against_cwd(root, cwd)
+        });
+    updated.project.root_dir = Some(resolved_root);
+    updated
+}
+
+fn canonicalize_config_root<'a>(config: &'a Config, cwd: Option<&Path>) -> Cow<'a, Config> {
+    let Some(root) = config.project.root_dir.as_deref() else {
+        return Cow::Borrowed(config);
+    };
+    let canonical = resolve_canonical_against_cwd(root, cwd);
+    if canonical == root {
+        return Cow::Borrowed(config);
+    }
+    let mut updated = config.clone();
+    updated.project.root_dir = Some(canonical);
+    Cow::Owned(updated)
+}
+
 struct ResolvedVirtualTarget {
-    normalized_root: PathBuf,
-    resolved_target: PathBuf,
+    canonical_root: PathBuf,
+    canonical_target: PathBuf,
 }
 
 fn resolve_virtual_target(
@@ -432,17 +459,17 @@ fn resolve_virtual_target(
     target_path: &Path,
     working_dir: Option<&Path>,
 ) -> ResolvedVirtualTarget {
-    let normalized_root = resolve_against_cwd(project_root, working_dir);
-    let raw_target = if is_rooted_path(target_path) {
-        target_path.to_path_buf()
+    let canonical_root = resolve_canonical_against_cwd(project_root, working_dir);
+    let canonical_target = if is_rooted_path(target_path) {
+        canonicalize_existing_prefix(target_path)
     } else if let Ok(stripped) = target_path.strip_prefix(project_root) {
-        normalized_root.join(stripped)
+        canonicalize_existing_prefix(&canonical_root.join(stripped))
     } else {
-        normalized_root.join(target_path)
+        canonicalize_existing_prefix(&canonical_root.join(target_path))
     };
     ResolvedVirtualTarget {
-        normalized_root,
-        resolved_target: lexical_normalize(&raw_target),
+        canonical_root,
+        canonical_target,
     }
 }
 
@@ -698,11 +725,17 @@ fn restrict_code_config(
 /// A target file scheduled for static analysis.
 #[derive(Debug)]
 struct LintTarget {
+    /// Canonical filesystem path used for deduplication, glob matching, and project indexing.
     path: PathBuf,
+    /// Caller-facing path reported in diagnostics and unreadable-file errors.
+    display_path: PathBuf,
     changed_lines: Option<HashSet<usize>>,
 }
 
-fn collect_targets(options: &LintOptions) -> anyhow::Result<Vec<LintTarget>> {
+fn collect_targets(
+    options: &LintOptions,
+    working_dir: Option<&Path>,
+) -> anyhow::Result<Vec<LintTarget>> {
     let enable_diff = options.diff || options.diff_rev.is_some();
     let effective_paths = if options.paths.is_empty() {
         vec![PathBuf::from(".")]
@@ -724,57 +757,71 @@ fn collect_targets(options: &LintOptions) -> anyhow::Result<Vec<LintTarget>> {
 
         let target_paths: Vec<PathBuf> = effective_paths
             .iter()
-            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+            .map(|path| resolve_canonical_against_cwd(path, working_dir))
             .collect();
-        let working_dir = std::env::current_dir().ok();
 
         let targets = changes
             .into_iter()
-            .filter(|(file_path, _)| {
-                let canonical_file = file_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| file_path.clone());
-                target_paths.iter().any(|target| {
+            .filter_map(|(file_path, changed_lines)| {
+                if Language::from_path(&file_path).is_none() || !file_path.is_file() {
+                    return None;
+                }
+                let canonical_file = resolve_canonical_against_cwd(&file_path, working_dir);
+                let matches = target_paths.iter().any(|target| {
                     if target.is_file() {
                         target == &canonical_file
                     } else {
                         canonical_file.starts_with(target)
                     }
-                }) && Language::from_path(file_path).is_some()
-                    && file_path.is_file()
-            })
-            .map(|(file_path, changed_lines)| {
-                let relative_path = working_dir
-                    .as_deref()
-                    .and_then(|dir| file_path.strip_prefix(dir).ok())
-                    .map(Path::to_path_buf);
-                LintTarget {
-                    path: relative_path.unwrap_or(file_path),
-                    changed_lines: Some(changed_lines),
+                });
+                if !matches {
+                    return None;
                 }
+                let display_path = working_dir
+                    .and_then(|dir| canonical_file.strip_prefix(dir).ok())
+                    .map_or(file_path, Path::to_path_buf);
+                Some(LintTarget {
+                    path: canonical_file,
+                    display_path,
+                    changed_lines: Some(changed_lines),
+                })
             })
             .collect();
         Ok(targets)
     } else {
-        let working_dir = std::env::current_dir().ok();
         let mut seen_paths = HashSet::new();
         let mut targets = Vec::new();
         for path in &effective_paths {
             if path.is_file() {
-                if Language::from_path(path).is_some()
-                    && seen_paths.insert(resolve_against_cwd(path, working_dir.as_deref()))
-                {
-                    targets.push(LintTarget {
-                        path: path.clone(),
-                        changed_lines: None,
-                    });
+                if Language::from_path(path).is_some() {
+                    let canonical = resolve_canonical_against_cwd(path, working_dir);
+                    if seen_paths.insert(canonical.clone()) {
+                        targets.push(LintTarget {
+                            path: canonical,
+                            display_path: path.clone(),
+                            changed_lines: None,
+                        });
+                    }
                 }
             } else if path.is_dir() {
-                for candidate in collect_directory_candidates(path) {
-                    if seen_paths
-                        .insert(resolve_against_cwd(&candidate.path, working_dir.as_deref()))
+                let canonical_dir = resolve_canonical_against_cwd(path, working_dir);
+                for display_path in collect_directory_candidates(path) {
+                    let canonical = if fs::symlink_metadata(&display_path)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink())
                     {
-                        targets.push(candidate);
+                        resolve_canonical_against_cwd(&display_path, working_dir)
+                    } else {
+                        display_path.strip_prefix(path).map_or_else(
+                            |_| resolve_canonical_against_cwd(&display_path, working_dir),
+                            |relative| lexical_normalize(&canonical_dir.join(relative)),
+                        )
+                    };
+                    if seen_paths.insert(canonical.clone()) {
+                        targets.push(LintTarget {
+                            path: canonical,
+                            display_path,
+                            changed_lines: None,
+                        });
                     }
                 }
             } else {
@@ -785,45 +832,36 @@ fn collect_targets(options: &LintOptions) -> anyhow::Result<Vec<LintTarget>> {
     }
 }
 
-fn collect_directory_candidates(dir: &Path) -> impl Iterator<Item = LintTarget> {
+fn collect_directory_candidates(dir: &Path) -> impl Iterator<Item = PathBuf> {
     DiskFileSource
         .walk_files(dir)
         .unwrap_or_default()
         .into_iter()
         .filter(|path| Language::from_path(path).is_some())
-        .map(|path| LintTarget {
-            path,
-            changed_lines: None,
-        })
 }
 
 fn lint_single_file(
-    path: &Path,
+    target: &LintTarget,
     config: &Config,
     seed_index: Option<&ProjectIndex<'_>>,
     project: Option<&ProjectContext<'_>>,
-    changed_lines: Option<&HashSet<usize>>,
 ) -> Result<Vec<Diagnostic>, UnreadableFile> {
-    if !path.is_file() || Language::from_path(path).is_none() {
+    if !target.path.is_file() || Language::from_path(&target.path).is_none() {
         return Ok(Vec::new());
     }
 
-    let content = fs::read_to_string(path).map_err(|error| UnreadableFile {
-        path: path.to_path_buf(),
+    let content = fs::read_to_string(&target.path).map_err(|error| UnreadableFile {
+        path: target.display_path.clone(),
         error,
     })?;
 
-    let diagnostics = lint_file_with_index(path, &content, config, seed_index, project);
+    let mut diagnostics = lint_file_with_index(&target.path, &content, config, seed_index, project);
+    rewrite_diagnostic_paths(&mut diagnostics, &target.display_path);
 
-    if let Some(changed) = changed_lines {
-        let filtered = diagnostics
-            .into_iter()
-            .filter(|diagnostic| changed.contains(&diagnostic.location.line))
-            .collect();
-        Ok(filtered)
-    } else {
-        Ok(diagnostics)
+    if let Some(changed) = target.changed_lines.as_ref() {
+        diagnostics.retain(|diagnostic| changed.contains(&diagnostic.location.line));
     }
+    Ok(diagnostics)
 }
 
 fn rewrite_diagnostic_paths(diagnostics: &mut [Diagnostic], display_path: &Path) {
@@ -1654,14 +1692,13 @@ mod tests {
         let index = ProjectIndex::new(layout, &disk);
         let context = ProjectContext::new(&index);
 
-        let diagnostics = lint_single_file(
-            &service_path,
-            &config,
-            Some(&index),
-            Some(&context),
-            Some(&HashSet::from([changed_line])),
-        )
-        .expect("lint single file");
+        let target = LintTarget {
+            path: service_path.clone(),
+            display_path: service_path,
+            changed_lines: Some(HashSet::from([changed_line])),
+        };
+        let diagnostics = lint_single_file(&target, &config, Some(&index), Some(&context))
+            .expect("lint single file");
 
         assert_eq!(diagnostics.len(), expected_count);
     }
@@ -2343,5 +2380,184 @@ mod tests {
         .expect("run_code_lint");
 
         assert_eq!(report.diagnostics.len(), 1);
+    }
+
+    #[cfg(unix)]
+    fn create_symlinked_repo_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_repo = temp.path().join("real");
+        let link_repo = temp.path().join("link");
+        fs::create_dir_all(&real_repo).expect("mkdir real");
+        symlink(&real_repo, &link_repo).expect("symlink repo");
+        (temp, real_repo, link_repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_code_lint_applies_ignores_deduplicates_and_keeps_display_path_across_symlinks() {
+        use crate::code_lint::project::compile_glob;
+        use crate::diagnostic::LocationContext;
+        use std::os::unix::fs::symlink;
+
+        let (_temp, real_repo, link_repo) = create_symlinked_repo_pair();
+        fs::create_dir_all(real_repo.join("ignored")).expect("mkdir ignored");
+        fs::create_dir_all(real_repo.join("checked")).expect("mkdir checked");
+        let ignored_real = real_repo.join("ignored/skip.py");
+        let checked_link = link_repo.join("checked/keep.py");
+        let unreadable_link = link_repo.join("checked/bad.py");
+        fs::write(&ignored_real, "k = 1\n").expect("write skip.py");
+        fs::write(real_repo.join("checked/keep.py"), "k = 1\n").expect("write keep.py");
+        fs::write(real_repo.join("checked/bad.py"), b"name = '\xe9'\n").expect("write bad.py");
+        symlink(&ignored_real, real_repo.join("checked/alias.py")).expect("symlink file");
+
+        let mut config = config_enabling(&["single-letter-name"]);
+        config.project.root_dir = Some(link_repo);
+        config.per_file_ignores = vec![(
+            compile_glob("ignored/**").unwrap().compile_matcher(),
+            HashSet::from([RuleName("single-letter-name")]),
+        )];
+
+        let report = run_code_lint(
+            &LintOptions {
+                paths: vec![checked_link.clone(), unreadable_link.clone(), real_repo],
+                ..LintOptions::default()
+            },
+            &config,
+        )
+        .expect("run_code_lint");
+
+        assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
+        assert_eq!(
+            report.diagnostics[0].location.context,
+            LocationContext::File(checked_link)
+        );
+        assert_eq!(report.unreadable_files.len(), 1);
+        assert_eq!(report.unreadable_files[0].path, unreadable_link);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_architecture_check_unifies_symlink_alias_config_and_targets() {
+        let (_temp, real_repo, link_repo) = create_symlinked_repo_pair();
+        fs::create_dir_all(real_repo.join("packages/a/src/pkg_a")).expect("mkdir pkg_a");
+        fs::create_dir_all(real_repo.join("packages/b/src/pkg_b")).expect("mkdir pkg_b");
+        fs::write(
+            real_repo.join("packages/a/pyproject.toml"),
+            "[project]\nname = \"a\"\n",
+        )
+        .expect("write a");
+        fs::write(
+            real_repo.join("packages/a/src/pkg_a/__init__.py"),
+            "value = 1\n",
+        )
+        .expect("write pkg_a");
+        fs::write(
+            real_repo.join("packages/b/pyproject.toml"),
+            "[project]\nname = \"b\"\n",
+        )
+        .expect("write b");
+        fs::write(
+            real_repo.join("packages/b/src/pkg_b/__init__.py"),
+            "from pkg_a import value\n",
+        )
+        .expect("write pkg_b");
+
+        let mut config = ProjectConfig::from_toml_str(indoc::indoc! {r#"
+            [context]
+            source-roots = ["packages/a/src", "packages/b/src"]
+
+            [[architecture.components]]
+            name = "PkgA"
+            roots = ["pkg_a"]
+
+            [[architecture.components]]
+            name = "PkgB"
+            roots = ["pkg_b"]
+        "#})
+        .expect("parse arch config");
+        config.root_dir = Some(link_repo.clone());
+        config.scope = ProjectConfigScope::Explicit;
+
+        let report = run_architecture_check(&[real_repo, link_repo], &config)
+            .expect("run_architecture_check");
+        assert_eq!(report.project_count, 1);
+        assert_eq!(report.component_count, 2);
+        assert!(
+            matches!(
+                report.diagnostics.as_slice(),
+                [diagnostic] if diagnostic.rule_name == RuleName("undeclared-component-dependency")
+            ),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_architecture_check_deduplicates_unconfigured_roots_across_symlinks() {
+        let (_temp, real_dir, link_dir) = create_symlinked_repo_pair();
+        let canonical_real = fs::canonicalize(&real_dir).expect("canonicalize real_dir");
+        let unconfigured = real_dir.join("unconfigured");
+        let unconfigured_link = link_dir.join("unconfigured");
+        fs::create_dir_all(unconfigured.join("src")).expect("mkdir unconfigured/src");
+        fs::write(
+            unconfigured.join("pyproject.toml"),
+            "[project]\nname = \"plain\"\n",
+        )
+        .expect("write pyproject");
+        fs::write(unconfigured.join("src/plain.py"), "value = 1\n").expect("write plain.py");
+
+        let report = run_architecture_check(
+            &[unconfigured, unconfigured_link],
+            &ProjectConfig::default(),
+        )
+        .expect("run_architecture_check");
+        assert_eq!(report.project_count, 0);
+        assert_eq!(
+            report.unconfigured_roots,
+            vec![canonical_real.join("unconfigured")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_evaluate_virtual_file_canonicalizes_nonexistent_symlink_target() {
+        use crate::code_lint::project::compile_glob;
+        use crate::diagnostic::LocationContext;
+
+        let (_temp, real_repo, link_repo) = create_symlinked_repo_pair();
+
+        let mut config = config_enabling(&["single-letter-name"]);
+        config.project.root_dir = Some(link_repo.clone());
+        config.per_file_ignores = vec![(
+            compile_glob("ignored/**").unwrap().compile_matcher(),
+            HashSet::from([RuleName("single-letter-name")]),
+        )];
+
+        let ignored = evaluate_virtual_file(
+            &real_repo,
+            &link_repo.join("ignored/new_dir/skip.py"),
+            "k = 1\n",
+            &config,
+            None,
+        )
+        .expect("evaluate ignored virtual file");
+        let checked = evaluate_virtual_file(
+            &real_repo,
+            &link_repo.join("src/new_dir/keep.py"),
+            "k = 1\n",
+            &config,
+            None,
+        )
+        .expect("evaluate checked virtual file");
+
+        assert!(ignored.code.is_empty(), "{:?}", ignored.code);
+        assert_eq!(checked.code.len(), 1, "{:?}", checked.code);
+        assert_eq!(
+            checked.code[0].location.context,
+            LocationContext::File(PathBuf::from("src/new_dir/keep.py"))
+        );
     }
 }

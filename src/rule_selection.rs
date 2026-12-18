@@ -31,7 +31,7 @@ use crate::code_lint::project::{
 use crate::config::{Config, HookConfig};
 use crate::diagnostic::RuleName;
 use crate::diff::detect_vcs_at;
-use crate::paths::{lexical_normalize, resolve_against_cwd};
+use crate::paths::{canonicalize_existing_prefix, resolve_canonical_against_cwd};
 use crate::rule_declaration::{RuleOptionsError, RuleOverrides, closest_match};
 
 /// Target resolved by [`find_explain_rule`] across selectable rules and architecture checks.
@@ -355,22 +355,11 @@ pub(crate) fn load_command_config_from_root(
 /// when no configuration file or VCS marker is present.
 #[must_use]
 pub(crate) fn discover_project_root(start_directory: &Path) -> Option<PathBuf> {
-    const MANIFEST_MARKERS: &[&str] = &["pyproject.toml", "Cargo.toml"];
-    start_directory
-        .ancestors()
-        .find(|ancestor| {
-            !ancestor.as_os_str().is_empty()
-                && (ancestor.join(CONFIG_FILE_NAME).is_file() || detect_vcs_at(ancestor).is_some())
-        })
-        .or_else(|| {
-            start_directory.ancestors().find(|ancestor| {
-                !ancestor.as_os_str().is_empty()
-                    && MANIFEST_MARKERS
-                        .iter()
-                        .any(|marker| ancestor.join(marker).is_file())
-            })
-        })
-        .map(Path::to_path_buf)
+    if start_directory.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical_start = canonicalize_existing_prefix(start_directory);
+    discover_project_root_canonical(&canonical_start)
 }
 
 /// Whether `rule` is on under resolved configuration in the current directory (or
@@ -567,7 +556,7 @@ fn resolve_target_config_start_directory(cwd: &Path, paths: &[PathBuf]) -> PathB
         .iter()
         .map(|path| {
             let directory = existing_target_directory(cwd, path)?;
-            Some(discover_project_root(&directory).unwrap_or(directory))
+            Some(discover_project_root_canonical(&directory).unwrap_or(directory))
         })
         .collect();
     match roots.as_deref() {
@@ -577,7 +566,7 @@ fn resolve_target_config_start_directory(cwd: &Path, paths: &[PathBuf]) -> PathB
 }
 
 fn existing_target_directory(cwd: &Path, path: &Path) -> Option<PathBuf> {
-    let resolved = resolve_against_cwd(path, Some(cwd));
+    let resolved = resolve_canonical_against_cwd(path, Some(cwd));
     if resolved.is_dir() {
         Some(resolved)
     } else if resolved.is_file() {
@@ -698,28 +687,32 @@ fn resolve_domain_config_with(
     domain: AnalyzedInput,
     global_config_path: Option<&Path>,
 ) -> Result<ResolvedDomainConfig, ConfigError> {
-    let discovered_root = discover_project_root(start_directory);
-    let local_config_path = discovered_root
-        .as_deref()
-        .map(|root| root.join(CONFIG_FILE_NAME));
-    let root_dir = discovered_root.unwrap_or_else(|| start_directory.to_path_buf());
-
     if let Some(explicit_path) = overrides.config_path.as_deref() {
         let content = read_config_at(explicit_path)?;
-        let working_dir = std::env::current_dir().ok();
-        let root_dir = resolve_against_cwd(
-            explicit_path,
-            working_dir.as_deref().or(Some(start_directory)),
-        )
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(|| lexical_normalize(start_directory), Path::to_path_buf);
+        let raw_parent = explicit_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base = std::env::current_dir()
+            .unwrap_or_else(|_| canonicalize_existing_prefix(start_directory));
+        let root_dir = resolve_canonical_against_cwd(raw_parent, Some(&base));
         return Ok(ResolvedDomainConfig {
             content,
             root_dir,
             origin: ConfigOrigin::Explicit,
         });
     }
+
+    let canonical_start = canonicalize_existing_prefix(start_directory);
+    let discovered_root = if start_directory.as_os_str().is_empty() {
+        None
+    } else {
+        discover_project_root_canonical(&canonical_start)
+    };
+    let local_config_path = discovered_root
+        .as_deref()
+        .map(|root| root.join(CONFIG_FILE_NAME));
+    let root_dir = discovered_root.unwrap_or(canonical_start);
 
     let candidates: &[(Option<&Path>, ConfigOrigin)] = match domain {
         AnalyzedInput::Code => &[
@@ -756,6 +749,25 @@ fn read_config_at(path: &Path) -> Result<String, ConfigError> {
         path: path.display().to_string(),
         source,
     })
+}
+
+fn discover_project_root_canonical(canonical_start: &Path) -> Option<PathBuf> {
+    const MANIFEST_MARKERS: &[&str] = &["pyproject.toml", "Cargo.toml"];
+    canonical_start
+        .ancestors()
+        .find(|ancestor| {
+            !ancestor.as_os_str().is_empty()
+                && (ancestor.join(CONFIG_FILE_NAME).is_file() || detect_vcs_at(ancestor).is_some())
+        })
+        .or_else(|| {
+            canonical_start.ancestors().find(|ancestor| {
+                !ancestor.as_os_str().is_empty()
+                    && MANIFEST_MARKERS
+                        .iter()
+                        .any(|marker| ancestor.join(marker).is_file())
+            })
+        })
+        .map(Path::to_path_buf)
 }
 
 fn read_optional_config_at(path: &Path) -> Result<Option<String>, ConfigError> {
@@ -1510,7 +1522,7 @@ mod tests {
         .expect("resolve config");
 
         assert!(resolved.content.contains(expected_substring));
-        assert_eq!(resolved.root_dir, repo_dir);
+        assert_eq!(resolved.root_dir, canonicalize_existing_prefix(&repo_dir));
     }
 
     #[test]
@@ -1541,7 +1553,7 @@ mod tests {
         )
         .expect("resolve config");
 
-        assert_eq!(resolved.root_dir, repo_dir);
+        assert_eq!(resolved.root_dir, canonicalize_existing_prefix(&repo_dir));
         assert!(resolved.content.contains("nested-function"));
         assert!(!resolved.content.contains("escaped-multiline-string"));
     }
@@ -1563,7 +1575,7 @@ mod tests {
         let config = load_config_from_root(&discovered_root, &ConfigOverrides::default())
             .expect("load config should succeed");
         let rule = find_rule("sleep-in-tests").expect("rule exists");
-        assert_eq!(discovered_root, project_root);
+        assert_eq!(discovered_root, canonicalize_existing_prefix(&project_root));
         assert!(!config.is_rule_enabled(rule.name));
     }
 
@@ -1600,10 +1612,12 @@ mod tests {
         .expect("resolve explicit config");
         let discovered_manifest_root = discover_project_root(&manifest_pkg);
 
-        assert_eq!(resolved.root_dir, repo_dir);
+        assert_eq!(resolved.root_dir, canonicalize_existing_prefix(&repo_dir));
         assert_eq!(
             discovered_manifest_root,
-            Some(temp_dir.path().join("manifest_only"))
+            Some(canonicalize_existing_prefix(
+                &temp_dir.path().join("manifest_only")
+            ))
         );
     }
 
@@ -1648,7 +1662,7 @@ mod tests {
         );
         let empty = resolve_target_config_start_directory(&caller_repo, &[]);
 
-        assert_eq!(shared, target_repo);
+        assert_eq!(shared, canonicalize_existing_prefix(&target_repo));
         assert_eq!(mixed, caller_repo);
         assert_eq!(missing, caller_repo);
         assert_eq!(empty, caller_repo);
@@ -1775,5 +1789,56 @@ mod tests {
         assert!(loaded.project.architecture.is_none());
         assert_eq!(loaded.warnings.len(), 1);
         assert!(loaded.warnings[0].contains("`[architecture]`"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_discovery_unifies_real_and_symlinked_repository_paths() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical_base = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let caller_dir = temp.path().join("caller");
+        let real_repo = temp.path().join("real_repo");
+        let link_repo = temp.path().join("link_repo");
+        std::fs::create_dir_all(&caller_dir).expect("mkdir caller");
+        std::fs::create_dir_all(real_repo.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(real_repo.join("tests")).expect("mkdir tests");
+        let config_file = real_repo.join(CONFIG_FILE_NAME);
+        std::fs::write(&config_file, "ignore = [\"single-letter-name\"]\n").expect("write config");
+        std::fs::write(real_repo.join("src/app.py"), "").expect("write app.py");
+        std::fs::write(real_repo.join("tests/test_app.py"), "").expect("write test_app.py");
+        symlink(&real_repo, &link_repo).expect("symlink repo");
+
+        let canonical_repo = canonical_base.join("real_repo");
+        let empty_root = discover_project_root(Path::new(""));
+        let discovered_via_link = discover_project_root(&link_repo.join("src"));
+        let shared_external = temp.path().join("external_config.toml");
+        std::fs::write(&shared_external, "ignore = [\"single-letter-name\"]\n")
+            .expect("write external config");
+        let symlinked_config = link_repo.join("linked.toml");
+        symlink(&shared_external, &symlinked_config).expect("symlink config file");
+        let via_link_config = resolve_domain_config_with(
+            &caller_dir,
+            &ConfigOverrides {
+                config_path: Some(symlinked_config),
+                ..ConfigOverrides::default()
+            },
+            AnalyzedInput::Code,
+            None,
+        )
+        .expect("resolve explicit symlink config");
+        let joined = resolve_target_config_start_directory(
+            &caller_dir,
+            &[
+                real_repo.join("src/app.py"),
+                link_repo.join("tests/test_app.py"),
+            ],
+        );
+
+        assert_eq!(empty_root, None);
+        assert_eq!(discovered_via_link, Some(canonical_repo.clone()));
+        assert_eq!(via_link_config.root_dir, canonical_repo);
+        assert_eq!(joined, canonical_repo);
     }
 }

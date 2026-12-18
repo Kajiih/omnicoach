@@ -37,8 +37,11 @@ omnicoach_arch::define_architecture! {
     Diagnostic          => [] (owns_external: ["line_index"]),
     /// VCS detection and the changed lines of a working copy (`diff`).
     Diff                => [],
-    /// Host-independent lexical path normalization and anchoring utilities (`paths`).
-    Paths               => [] (owns_external: ["path_clean"]),
+    /// Host-independent lexical path math (`paths::lexical`) and OS-boundary canonicalization (`paths::os`).
+    Paths               => [] (owns_external: ["path_clean"]) (modules: {
+        lexical => [],
+        os => [lexical],
+    }),
     /// What every rule states about itself: name, template, languages, options, classification and doc (`rule_declaration`).
     RuleDeclaration     => [Diagnostic] (owns_external: ["tagonomy"]) (modules: {
         documentation => [],
