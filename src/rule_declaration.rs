@@ -77,6 +77,16 @@ impl<Examples> DeclaredCheck<Examples> {
         }
     }
 
+    /// A finding at `location`, with the template's fallback text filled with `params`.
+    #[must_use]
+    pub fn render_diagnostic(
+        &self,
+        params: &[(&str, &str)],
+        location: SourceLocation,
+    ) -> Diagnostic {
+        Diagnostic::new(self.name, self.template.render(params), location)
+    }
+
     /// A finding at `location`, with the template's text for `language` filled with `params`.
     #[must_use]
     pub fn render_diagnostic_for_lang(

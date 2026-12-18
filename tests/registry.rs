@@ -13,6 +13,7 @@ use omnicoach::rule_declaration::{
     Consensus, Declaration, DeclaredCheck, DeclaredOptions, DeclaredRule, EnforcementMode,
     OptionSpec, is_kebab_case,
 };
+use omnicoach::rule_selection::{ArchitectureCheckKind, architecture_checks};
 use rstest::rstest;
 use std::collections::HashSet;
 use strum::VariantArray as _;
@@ -158,8 +159,8 @@ fn test_registry_integrity(#[case] rules: Vec<DeclaredRule>) {
 
 #[test]
 fn test_architecture_registry_integrity() {
-    for rule in ARCHITECTURE_RULES {
-        validate_rule(&rule.declaration.declared());
+    for entry in architecture_checks() {
+        validate_rule(&entry.check);
     }
 }
 
@@ -169,9 +170,7 @@ fn test_code_rules_declare_supported_languages() {
     let audits = SUPPRESSION_AUDITS
         .iter()
         .map(|audit| audit.declared().as_check());
-    let architecture_rules = ARCHITECTURE_RULES
-        .iter()
-        .map(|rule| rule.declaration.declared());
+    let architecture_rules = architecture_checks().iter().map(|entry| entry.check);
     for rule in code_rules.chain(audits).chain(architecture_rules) {
         assert!(
             !rule.languages.is_empty(),
@@ -241,7 +240,16 @@ fn test_command_rules_document_one_example() {
 /// Nothing executes the examples of suppression audits, so they declare none.
 #[test]
 fn test_rules_without_an_example_harness_document_no_examples() {
-    for rule in SUPPRESSION_AUDITS.iter().map(Declaration::declared) {
+    let audits = SUPPRESSION_AUDITS
+        .iter()
+        .map(|audit| audit.declared().as_check())
+        .chain(
+            architecture_checks()
+                .iter()
+                .filter(|entry| entry.kind == ArchitectureCheckKind::SuppressionAudit)
+                .map(|entry| entry.check),
+        );
+    for rule in audits {
         assert!(
             rule.doc.examples.is_empty(),
             "Rule {} has no harness running its examples and must document none",
@@ -398,16 +406,12 @@ fn all_declared_rules() -> Vec<DeclaredRule> {
         .collect()
 }
 
-/// Every check across all four registries (selectable rules plus `ARCHITECTURE_RULES`).
+/// Every check across selectable rules and non-selectable architecture checks.
 fn all_declared_checks() -> Vec<DeclaredCheck> {
     all_declared_rules()
         .into_iter()
         .map(|rule| rule.as_check())
-        .chain(
-            ARCHITECTURE_RULES
-                .iter()
-                .map(|rule| rule.declaration.declared()),
-        )
+        .chain(architecture_checks().iter().map(|entry| entry.check))
         .collect()
 }
 
@@ -719,9 +723,9 @@ fn test_placeholders_use_the_shared_vocabulary() {
             (rule.as_check(), allowed)
         })
         .chain(
-            ARCHITECTURE_RULES
+            architecture_checks()
                 .iter()
-                .map(|rule| (rule.declaration.declared(), Vec::new())),
+                .map(|entry| (entry.check, Vec::new())),
         );
     for (rule, allowed) in entries {
         let name = rule.name.0;

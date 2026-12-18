@@ -1,7 +1,7 @@
 //! Agent-neutral evaluation of an intercepted tool call: command lint for shell commands and
-//! diff-scoped code lint for file edits.
+//! diff-scoped code lint and architecture contract coaching for file edits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -11,13 +11,14 @@ use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, ToolCallPayload};
 use super::virtual_edit::{VirtualFile, apply_virtual_edit};
 use super::warning_queue::{QueuedWarning, WarningKind};
 use crate::code_lint::runner::{
-    MISSING_SUPPRESSION_REASON_NAME, VirtualFileReport, evaluate_virtual_file,
+    VirtualFileReport, VirtualRuleFilter, evaluate_virtual_file,
+    filter_code_against_kept_architecture,
 };
 use crate::command_lint::command::ParsedCommand;
 use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint_parsed;
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
+use crate::diagnostic::{Diagnostic, Language, RuleName};
 use crate::paths::{
     has_parent_dir_component, is_rooted_path, lexical_normalize, path_is_within,
     resolve_against_cwd,
@@ -179,7 +180,10 @@ fn lint_proposed_edit(
         return Vec::new();
     };
 
-    let post_report = match evaluate_virtual_file(
+    let VirtualFileReport {
+        mut code,
+        architecture,
+    } = match evaluate_virtual_file(
         &project_root,
         &target_file_path,
         &virtual_file.content,
@@ -195,7 +199,7 @@ fn lint_proposed_edit(
             return Vec::new();
         }
     };
-    let post_architecture = match post_report.architecture {
+    let post_architecture = match architecture {
         Ok(diagnostics) => Some(diagnostics),
         Err(error) => {
             eprintln!(
@@ -207,7 +211,7 @@ fn lint_proposed_edit(
     };
 
     let baseline = evaluate_spillover_baseline(
-        &post_report.code,
+        &code,
         post_architecture.as_deref().unwrap_or(&[]),
         original_content.as_deref(),
         &virtual_file,
@@ -223,10 +227,8 @@ fn lint_proposed_edit(
     let kept_architecture = post_architecture.map_or_else(Vec::new, |diagnostics| {
         filter_diagnostics_against_baseline(diagnostics, baseline_architecture, &virtual_file)
     });
-    let deduplicated_post_code =
-        drop_shared_missing_reason_diagnostics(post_report.code, &kept_architecture);
-    let kept_code =
-        filter_diagnostics_against_baseline(deduplicated_post_code, baseline_code, &virtual_file);
+    filter_code_against_kept_architecture(&mut code, &kept_architecture);
+    let kept_code = filter_diagnostics_against_baseline(code, baseline_code, &virtual_file);
 
     kept_architecture
         .iter()
@@ -248,34 +250,23 @@ fn evaluate_spillover_baseline(
     target_file_path: &Path,
     config: &Config,
 ) -> Option<VirtualFileReport> {
-    let spillover_rules = collect_spillover_rules(post_code, post_architecture, virtual_file);
-    let before_source = original_content.filter(|_| !spillover_rules.is_empty())?;
+    let before_source = original_content?;
+    let code_rules = collect_unmodified_rule_names(post_code, virtual_file);
+    let architecture_rules = collect_unmodified_rule_names(post_architecture, virtual_file);
+    if code_rules.is_empty() && architecture_rules.is_empty() {
+        return None;
+    }
     evaluate_virtual_file(
         project_root,
         target_file_path,
         before_source,
         config,
-        Some(&spillover_rules),
+        Some(VirtualRuleFilter {
+            code: &code_rules,
+            architecture: &architecture_rules,
+        }),
     )
     .ok()
-}
-
-fn drop_shared_missing_reason_diagnostics(
-    post_code: Vec<Diagnostic>,
-    kept_architecture: &[Diagnostic],
-) -> Vec<Diagnostic> {
-    let architecture_missing_reason_spans: HashSet<SourceSpan> = kept_architecture
-        .iter()
-        .filter(|diagnostic| diagnostic.rule_name == MISSING_SUPPRESSION_REASON_NAME)
-        .map(|diagnostic| diagnostic.location.span)
-        .collect();
-    post_code
-        .into_iter()
-        .filter(|diagnostic| {
-            !(diagnostic.rule_name == MISSING_SUPPRESSION_REASON_NAME
-                && architecture_missing_reason_spans.contains(&diagnostic.location.span))
-        })
-        .collect()
 }
 
 fn is_within_workspace(target_file_path: &Path, workspace_paths: &[PathBuf]) -> bool {
@@ -285,14 +276,12 @@ fn is_within_workspace(target_file_path: &Path, workspace_paths: &[PathBuf]) -> 
             .any(|workspace| path_is_within(target_file_path, workspace))
 }
 
-fn collect_spillover_rules(
-    code_diagnostics: &[Diagnostic],
-    architecture_diagnostics: &[Diagnostic],
+fn collect_unmodified_rule_names(
+    diagnostics: &[Diagnostic],
     virtual_file: &VirtualFile,
 ) -> Vec<RuleName> {
-    code_diagnostics
+    diagnostics
         .iter()
-        .chain(architecture_diagnostics.iter())
         .filter(|diagnostic| {
             !virtual_file
                 .modified_lines
@@ -412,6 +401,7 @@ mod tests {
     use crate::command_lint::runner::run_command_lint_parsed_with;
     use crate::command_lint::vcs::{CommitSummary, JjClient};
     use crate::config::{HookConfig, HookRmConfig};
+    use crate::diagnostic::SourceSpan;
 
     fn evaluate_pre_tool_use_with(
         event: &PreToolUseEvent,
@@ -1115,8 +1105,39 @@ mod tests {
         temp_dir
     }
 
-    #[test]
-    fn evaluate_pre_tool_use_tags_architecture_violations_separately() {
+    #[rstest::rstest]
+    #[case::forbidden_import(
+        "src/core.rs",
+        indoc::indoc! {r"
+            architecture_component!(Core);
+            use crate::api::serve;
+            pub fn value() -> i32 { 1 }
+        "},
+        &[(WarningKind::Architecture, "undeclared-component-dependency")][..],
+    )]
+    #[case::unexplained_architecture_ignore(
+        "src/core.rs",
+        indoc::indoc! {r"
+            architecture_component!(Core);
+            // omni:ignore [undeclared-component-dependency]
+            use crate::api::serve;
+            pub fn value() -> i32 { 1 }
+        "},
+        &[(WarningKind::Architecture, "missing-suppression-reason")][..],
+    )]
+    #[case::outside_primary_source_root_skipped(
+        "build.rs",
+        indoc::indoc! {r"
+            // omni:disable-file [undeclared-component-dependency] -- ignored outside src
+            fn main() {}
+        "},
+        &[][..],
+    )]
+    fn evaluate_pre_tool_use_architecture_overwrite_cases(
+        #[case] relative_path: &str,
+        #[case] content: &str,
+        #[case] expected: &[(WarningKind, &str)],
+    ) {
         let temp_dir = setup_rust_architecture_crate();
         let root = temp_dir.path();
         let event = PreToolUseEvent {
@@ -1124,15 +1145,8 @@ mod tests {
             agent_owned_dir: None,
             scratch_dir: None,
             payload: ToolCallPayload::FileEdit {
-                path: root.join("src/core.rs"),
-                edit: FileEdit::Overwrite(
-                    indoc::indoc! {r"
-                        architecture_component!(Core);
-                        use crate::api::serve;
-                        pub fn value() -> i32 { 1 }
-                    "}
-                    .to_owned(),
-                ),
+                path: root.join(relative_path),
+                edit: FileEdit::Overwrite(content.to_owned()),
             },
         };
 
@@ -1144,45 +1158,7 @@ mod tests {
             .collect();
 
         assert_eq!(outcome.decision, PreToolDecision::NoObjection);
-        assert_eq!(
-            warning_pairs,
-            vec![(WarningKind::Architecture, "undeclared-component-dependency")]
-        );
-    }
-
-    #[test]
-    fn evaluate_pre_tool_use_deduplicates_unexplained_architecture_ignore_to_architecture_lane() {
-        let temp_dir = setup_rust_architecture_crate();
-        let root = temp_dir.path();
-        let event = PreToolUseEvent {
-            workspace_paths: vec![root.to_path_buf()],
-            agent_owned_dir: None,
-            scratch_dir: None,
-            payload: ToolCallPayload::FileEdit {
-                path: root.join("src/core.rs"),
-                edit: FileEdit::Overwrite(
-                    indoc::indoc! {r"
-                        architecture_component!(Core);
-                        // omni:ignore [undeclared-component-dependency]
-                        use crate::api::serve;
-                        pub fn value() -> i32 { 1 }
-                    "}
-                    .to_owned(),
-                ),
-            },
-        };
-
-        let outcome = evaluate_pre_tool_use(&event);
-        let warning_pairs: Vec<(WarningKind, &str)> = outcome
-            .warnings
-            .iter()
-            .map(|warning| (warning.kind, warning.rule_name.as_str()))
-            .collect();
-
-        assert_eq!(
-            warning_pairs,
-            vec![(WarningKind::Architecture, "missing-suppression-reason")]
-        );
+        assert_eq!(warning_pairs, expected);
     }
 
     #[test]
@@ -1222,20 +1198,15 @@ mod tests {
         assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
     }
 
-    #[test]
-    fn evaluate_pre_tool_use_reports_net_new_architecture_spillover_only() {
+    fn evaluate_core_replacement(
+        initial_source: &str,
+        target: &str,
+        replacement: &str,
+    ) -> Vec<QueuedWarning> {
         let temp_dir = setup_rust_architecture_crate();
         let root = temp_dir.path();
         let core_path = root.join("src/core.rs");
-        std::fs::write(
-            &core_path,
-            indoc::indoc! {r"
-                architecture_component!(Core);
-                use crate::api::serve;
-                pub fn value() -> i32 { 1 }
-            "},
-        )
-        .unwrap();
+        std::fs::write(&core_path, initial_source).unwrap();
         let event = PreToolUseEvent {
             workspace_paths: vec![root.to_path_buf()],
             agent_owned_dir: None,
@@ -1243,57 +1214,106 @@ mod tests {
             payload: ToolCallPayload::FileEdit {
                 path: core_path,
                 edit: FileEdit::Replace(vec![super::super::event::TextReplacement {
-                    target: "pub fn value() -> i32 { 1 }".to_owned(),
-                    replacement: "pub fn value() -> i32 { 2 }".to_owned(),
+                    target: target.to_owned(),
+                    replacement: replacement.to_owned(),
                     allow_multiple: false,
                     line_range: None,
                 }]),
             },
         };
-
-        let outcome = evaluate_pre_tool_use(&event);
-        assert_eq!(outcome.warnings, Vec::<QueuedWarning>::new());
+        evaluate_pre_tool_use(&event).warnings
     }
 
-    #[test]
-    fn evaluate_pre_tool_use_surfaces_unmodified_line_violation_when_component_marker_added() {
-        let temp_dir = setup_rust_architecture_crate();
-        let root = temp_dir.path();
-        let core_path = root.join("src/core.rs");
-        std::fs::write(
-            &core_path,
-            indoc::indoc! {r"
-                // unmapped before marker
-                use crate::api::serve;
-                pub fn value() -> i32 { 1 }
-            "},
-        )
-        .unwrap();
-        let event = PreToolUseEvent {
-            workspace_paths: vec![root.to_path_buf()],
-            agent_owned_dir: None,
-            scratch_dir: None,
-            payload: ToolCallPayload::FileEdit {
-                path: core_path,
-                edit: FileEdit::Replace(vec![super::super::event::TextReplacement {
-                    target: "// unmapped before marker".to_owned(),
-                    replacement: "architecture_component!(Core);".to_owned(),
-                    allow_multiple: false,
-                    line_range: None,
-                }]),
-            },
-        };
-
-        let outcome = evaluate_pre_tool_use(&event);
-        let warning_pairs: Vec<(WarningKind, &str)> = outcome
-            .warnings
+    #[rstest::rstest]
+    #[case::preexisting_forbidden_import_suppressed(
+        indoc::indoc! {r"
+            architecture_component!(Core);
+            use crate::api::serve;
+            pub fn value() -> i32 { 1 }
+        "},
+        "pub fn value() -> i32 { 1 }",
+        "pub fn value() -> i32 { 2 }",
+        &[],
+    )]
+    #[case::added_component_marker_surfaces_unmodified_import(
+        indoc::indoc! {r"
+            // unmapped before marker
+            use crate::api::serve;
+            pub fn value() -> i32 { 1 }
+        "},
+        "// unmapped before marker",
+        "architecture_component!(Core);",
+        &[(WarningKind::Architecture, "undeclared-component-dependency")],
+    )]
+    #[case::preexisting_architecture_file_disable_suppressed(
+        indoc::indoc! {r"
+            // omni:disable-file [undeclared-component-dependency] -- legacy
+            architecture_component!(Core);
+            pub fn value() -> i32 { 1 }
+        "},
+        "pub fn value() -> i32 { 1 }",
+        "pub fn value() -> i32 { 2 }",
+        &[],
+    )]
+    #[case::added_architecture_file_disable_reported(
+        indoc::indoc! {r"
+            // placeholder
+            architecture_component!(Core);
+            pub fn value() -> i32 { 1 }
+        "},
+        "// placeholder",
+        "// omni:disable-file [undeclared-component-dependency] -- legacy",
+        &[(WarningKind::Architecture, "file-level-architecture-suppression")],
+    )]
+    #[case::added_unexplained_architecture_file_disable_omits_missing_reason(
+        indoc::indoc! {r"
+            // placeholder
+            architecture_component!(Core);
+            pub fn value() -> i32 { 1 }
+        "},
+        "// placeholder",
+        "// omni:disable-file [undeclared-component-dependency]",
+        &[(WarningKind::Architecture, "file-level-architecture-suppression")],
+    )]
+    #[case::deleting_prose_above_preexisting_unexplained_file_disable_stays_quiet(
+        indoc::indoc! {r"
+            // legacy note
+            // omni:disable-file [undeclared-component-dependency]
+            architecture_component!(Core);
+            pub fn value() -> i32 { 1 }
+        "},
+        "// legacy note\n",
+        "",
+        &[],
+    )]
+    #[case::added_unexplained_mixed_file_disable_keeps_missing_reason(
+        indoc::indoc! {r"
+            // placeholder
+            architecture_component!(Core);
+            pub fn value() -> i32 {
+                let k = 1;
+                k
+            }
+        "},
+        "// placeholder",
+        "// omni:disable-file [single-letter-name, undeclared-component-dependency]",
+        &[
+            (WarningKind::Architecture, "file-level-architecture-suppression"),
+            (WarningKind::Code, "missing-suppression-reason"),
+        ],
+    )]
+    fn evaluate_pre_tool_use_reports_net_new_architecture_spillover_only(
+        #[case] initial_source: &str,
+        #[case] target: &str,
+        #[case] replacement: &str,
+        #[case] expected: &[(WarningKind, &str)],
+    ) {
+        let warnings = evaluate_core_replacement(initial_source, target, replacement);
+        let warning_pairs: Vec<(WarningKind, &str)> = warnings
             .iter()
             .map(|warning| (warning.kind, warning.rule_name.as_str()))
             .collect();
-        assert_eq!(
-            warning_pairs,
-            vec![(WarningKind::Architecture, "undeclared-component-dependency")]
-        );
+        assert_eq!(warning_pairs, expected);
     }
 
     #[rstest::rstest]

@@ -19,17 +19,29 @@ use serde::Deserialize;
 use tagonomy::{Catalog, ItemId, LabelError, Reason, Selection, Selector, Verdict};
 
 use self::taxonomy::CATALOG;
-pub use self::taxonomy::{AnalyzedInput, RegisteredRule, registered_topics};
+pub(crate) use self::taxonomy::find_architecture_check;
+pub use self::taxonomy::{
+    AnalyzedInput, ArchitectureCheck, ArchitectureCheckKind, RegisteredRule, architecture_checks,
+    registered_topics,
+};
 use crate::code_lint::project::{
     ArchitectureConfig, ArchitectureConfigError, CONFIG_FILE_NAME, ContextConfig, ProjectConfig,
     ProjectConfigScope, compile_glob,
 };
-use crate::code_lint::rules::ARCHITECTURE_RULES;
 use crate::config::{Config, HookConfig};
 use crate::diagnostic::RuleName;
 use crate::diff::detect_vcs_at;
 use crate::paths::{lexical_normalize, resolve_against_cwd};
-use crate::rule_declaration::{RuleOptionsError, RuleOverrides};
+use crate::rule_declaration::{RuleOptionsError, RuleOverrides, closest_match};
+
+/// Target resolved by [`find_explain_rule`] across selectable rules and architecture checks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExplainRule {
+    /// A selectable code, suppression-audit, or command rule in `CATALOG`.
+    Registered(&'static RegisteredRule),
+    /// A non-selectable architecture check enforced by `omnicoach arch`.
+    Architecture(ArchitectureCheck),
+}
 
 /// Command-line overrides for configuration loading and rule selection: `--config`, `--select`
 /// and `--ignore`.
@@ -115,14 +127,24 @@ pub enum ConfigError {
     /// An architecture contract check written in `select`, `ignore`, `per-file-ignores`, or `[rules]`.
     #[error(
         "`{label}` in {location} is an architecture check, not a selectable code rule; it is \
-         always enforced by `omnicoach arch` (use `omni:ignore [{label}] -- <reason>` or \
-         `omni:disable-file [{label}] -- <reason>` for deliberate exemptions)"
+         always enforced by `omnicoach arch` ({})",
+        match kind {
+            ArchitectureCheckKind::Contract => format!(
+                "use `omni:ignore [{label}] -- <reason>` for deliberate single-site exemptions"
+            ),
+            ArchitectureCheckKind::SuppressionAudit => "it cannot be disabled via config or \
+                 inline directives; replace `omni:disable-file` with site-level \
+                 `omni:ignore [<check>] -- <reason>`"
+                .to_owned(),
+        }
     )]
     ArchitectureCheckNotSelectable {
         /// The architecture check name as written.
         label: String,
         /// Where it was written.
         location: Location,
+        /// Whether the check is a contract rule or an unsuppressible suppression audit.
+        kind: ArchitectureCheckKind,
     },
     /// A canonical selector in both `select` and `ignore`.
     #[error(
@@ -173,13 +195,36 @@ pub struct UnknownLabel {
 impl UnknownLabel {
     /// Constructs an unknown-rule error with an optional closest registered name suggestion.
     #[must_use]
-    pub(crate) fn unknown_rule(label: &str, suggestion: Option<&'static str>) -> Self {
+    fn unknown_rule(label: &str, suggestion: Option<&'static str>) -> Self {
         Self {
             kind: "rule",
             label: label.to_owned(),
             suggestion,
         }
     }
+}
+
+/// Resolves `name` across selectable rules and architecture checks, computing a single edit-distance
+/// suggestion across both registries only on miss.
+///
+/// # Errors
+///
+/// Returns [`UnknownLabel`] if neither registry defines `name`.
+pub(crate) fn find_explain_rule(name: &str) -> Result<ExplainRule, UnknownLabel> {
+    if let Some(item) = CATALOG.item(name) {
+        return Ok(ExplainRule::Registered(&CATALOG[item]));
+    }
+    if let Some(entry) = find_architecture_check(name) {
+        return Ok(ExplainRule::Architecture(entry));
+    }
+    let suggestion = closest_match(
+        name,
+        registered_rules()
+            .iter()
+            .map(|rule| rule.name.0)
+            .chain(architecture_checks().iter().map(|entry| entry.check.name.0)),
+    );
+    Err(UnknownLabel::unknown_rule(name, suggestion))
 }
 
 /// Every registered rule, in registry order.
@@ -216,11 +261,7 @@ pub fn find_rule(name: &str) -> Result<&'static RegisteredRule, UnknownLabel> {
     CATALOG
         .item(name)
         .map(|item| &CATALOG[item])
-        .ok_or_else(|| UnknownLabel {
-            kind: "rule",
-            label: name.to_owned(),
-            suggestion: taxonomy::closest_rule_name(name),
-        })
+        .ok_or_else(|| UnknownLabel::unknown_rule(name, taxonomy::closest_rule_name(name)))
 }
 
 /// Loads configuration for the code analysis domain starting from the current directory (or
@@ -248,13 +289,22 @@ pub fn load_config_for_paths(
     paths: &[PathBuf],
     overrides: &ConfigOverrides,
 ) -> Result<Config, ConfigError> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let start_directory = if overrides.config_path.is_some() {
-        cwd
-    } else {
-        resolve_target_config_start_directory(&cwd, paths)
-    };
-    load_domain_config(&start_directory, overrides, AnalyzedInput::Code)
+    let global_config_path = default_global_config_path();
+    load_code_config_for_paths(paths, overrides, global_config_path.as_deref())
+}
+
+/// Loads repository-only configuration for `omnicoach arch`, honoring an explicit `--config` or the
+/// nearest ancestor `.omnicoach.toml` and never falling back to user-global `config.toml`.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] if the explicit or discovered configuration file cannot be read or
+/// parsed.
+pub(crate) fn load_architecture_config_for_paths(
+    paths: &[PathBuf],
+    overrides: &ConfigOverrides,
+) -> Result<Config, ConfigError> {
+    load_code_config_for_paths(paths, overrides, None)
 }
 
 /// Loads configuration for the command workflow safety domain.
@@ -416,17 +466,17 @@ pub fn parse_config_with_overrides(
                 .item(name)
                 .map(|item| &CATALOG[item])
                 .ok_or_else(|| {
-                    if is_architecture_check(name) {
-                        ConfigError::ArchitectureCheckNotSelectable {
-                            label: name.clone(),
-                            location: Location::Rules,
-                        }
-                    } else {
-                        ConfigError::UnknownRule {
+                    find_architecture_check(name).map_or_else(
+                        || ConfigError::UnknownRule {
                             name: name.clone(),
                             suggestion: taxonomy::closest_rule_name(name),
-                        }
-                    }
+                        },
+                        |entry| ConfigError::ArchitectureCheckNotSelectable {
+                            label: name.clone(),
+                            location: Location::Rules,
+                            kind: entry.kind,
+                        },
+                    )
                 })?;
             let overrides = RuleOverrides::parse(name, &rule.options, rule.languages, value)?;
             Ok((rule.name, overrides))
@@ -493,6 +543,25 @@ impl fmt::Display for RuleStatus {
 const GLOBAL_CONFIG_RELATIVE_PATH: &str = "omnicoach/config.toml";
 const DEFAULT_CONFIG_DIR_NAME: &str = ".config";
 
+fn load_code_config_for_paths(
+    paths: &[PathBuf],
+    overrides: &ConfigOverrides,
+    global_config_path: Option<&Path>,
+) -> Result<Config, ConfigError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let start_directory = if overrides.config_path.is_some() {
+        cwd
+    } else {
+        resolve_target_config_start_directory(&cwd, paths)
+    };
+    load_domain_config_with(
+        &start_directory,
+        overrides,
+        AnalyzedInput::Code,
+        global_config_path,
+    )
+}
+
 fn resolve_target_config_start_directory(cwd: &Path, paths: &[PathBuf]) -> PathBuf {
     let roots: Option<Vec<PathBuf>> = paths
         .iter()
@@ -542,16 +611,24 @@ fn load_domain_config_with(
         resolve_domain_config_with(start_directory, overrides, domain, global_config_path)?;
     let mut config = parse_config_with_overrides(&resolved.content, overrides)?;
     config.project.root_dir = Some(resolved.root_dir);
-    config.project.scope = if resolved.origin == ConfigOrigin::Explicit {
-        ProjectConfigScope::Explicit
-    } else {
-        ProjectConfigScope::Discovered
+    config.project.scope = match resolved.origin {
+        ConfigOrigin::Explicit => ProjectConfigScope::Explicit,
+        ConfigOrigin::Global => ProjectConfigScope::Global,
+        ConfigOrigin::Repository | ConfigOrigin::None => ProjectConfigScope::Discovered,
     };
     if resolved.origin == ConfigOrigin::Repository && config.hook != HookConfig::default() {
         config.hook = HookConfig::default();
         config.warnings.push(
             "`[hook]` settings in repository `.omnicoach.toml` are ignored; configure them in \
              `~/.config/omnicoach/config.toml`"
+                .to_owned(),
+        );
+    }
+    if resolved.origin == ConfigOrigin::Global && config.project.architecture.is_some() {
+        config.project.architecture = None;
+        config.warnings.push(
+            "`[architecture]` settings in user-global `config.toml` are ignored; configure them \
+             in repository `.omnicoach.toml` or `src/architecture.rs`"
                 .to_owned(),
         );
     }
@@ -878,22 +955,23 @@ fn resolve(label: &str, location: &Location) -> Result<Selector, ConfigError> {
             location: location.clone(),
             values: taxonomy::group_values(group),
         }),
-        Err(LabelError::Unknown) if is_architecture_check(label) => {
-            Err(ConfigError::ArchitectureCheckNotSelectable {
-                label: label.to_owned(),
-                location: location.clone(),
-            })
-        }
-        Err(LabelError::Unknown) => Err(ConfigError::UnknownSelector {
-            suggestion: taxonomy::closest_label(label),
-            label: label.to_owned(),
-            location: location.clone(),
-        }),
+        Err(LabelError::Unknown) => find_architecture_check(label).map_or_else(
+            || {
+                Err(ConfigError::UnknownSelector {
+                    suggestion: taxonomy::closest_label(label),
+                    label: label.to_owned(),
+                    location: location.clone(),
+                })
+            },
+            |entry| {
+                Err(ConfigError::ArchitectureCheckNotSelectable {
+                    label: label.to_owned(),
+                    location: location.clone(),
+                    kind: entry.kind,
+                })
+            },
+        ),
     }
-}
-
-fn is_architecture_check(label: &str) -> bool {
-    ARCHITECTURE_RULES.iter().any(|rule| rule.name().0 == label)
 }
 
 #[cfg(test)]
@@ -1664,5 +1742,38 @@ mod tests {
         .expect("load repo config");
         assert_eq!(loaded.hook, HookConfig::default());
         assert_eq!(loaded.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn global_config_strips_architecture_and_marks_global_scope() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp_dir.path().join("repo");
+        let global_path = temp_dir.path().join("global.toml");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        std::fs::write(
+            &global_path,
+            indoc::indoc! {r#"
+                [context]
+                test-patterns = ["**/*.rs"]
+
+                [[architecture.components]]
+                name = "Global"
+                roots = ["global_pkg"]
+            "#},
+        )
+        .expect("write global config");
+
+        let loaded = load_domain_config_with(
+            &repo_dir,
+            &ConfigOverrides::default(),
+            AnalyzedInput::Code,
+            Some(&global_path),
+        )
+        .expect("load global fallback config");
+
+        assert_eq!(loaded.project.scope, ProjectConfigScope::Global);
+        assert!(loaded.project.architecture.is_none());
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("`[architecture]`"));
     }
 }

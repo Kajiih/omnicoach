@@ -9,7 +9,7 @@ Meanwhile, `omnicoach` parsed `define_architecture!` and `architecture_component
 1. **Silent drift on unknown clauses**: Unrecognized parenthesized clauses in `define_architecture!` (for example `(exports: [...])`) were silently discarded, so an older `omnicoach` binary could pass silently on a newer macro invocation. Because external CLIs cannot use Cargo's exact-version lockstep (`cfg(any())` pins or BOMs), the verifier must fail closed on unrecognized syntax.
 2. **Duplicate grammar ownership**: The macro definition lived in each consumer's `src/architecture.rs` while its parser lived inside `omnicoach` and hand-stripped `"` quotes with `trim_matches('"')`, instead of sharing one owner with a workspace contract test.
 
-Separately, extracting the *entire* conformance engine immediately would pull 62 transitive crates (19.2 s cold `cargo build`), weekly SemVer-incompatible `ra_ap_syntax` `0.0.x` (MSRV 1.98), and roughly 3,800 production lines across the Rust summary, foundation spec/config, and Rust conformance layers ([02_references.md](../architecture_extraction/02_references.md) §2.2) of still-coupled seams (`SourceSpan` inside `diagnostic`, `ArchitectureConfig` inside `foundation/config.rs`, and `RustFileSummary` inside `file_summary.rs`) into consumers' test builds—even though every active architecture consumer already runs the `omnicoach` CLI, and can already isolate the 8 architecture rules via `select = ["architecture"]`.
+Separately, extracting the *entire* conformance engine immediately would pull 62 transitive crates (19.2 s cold `cargo build`), weekly SemVer-incompatible `ra_ap_syntax` `0.0.x` (MSRV 1.98), and roughly 3,800 production lines across the Rust summary, foundation spec/config, and Rust conformance layers ([02_references.md](../architecture_extraction/02_references.md) §2.2) of still-coupled seams (`SourceSpan` inside `diagnostic`, `ArchitectureConfig` inside `foundation/config.rs`, and `RustFileSummary` inside `file_summary.rs`) into consumers' test builds—even though every active architecture consumer already runs the `omnicoach` CLI, and at the time isolated the 8 architecture rules via `select = ["architecture"]` (subsequently replaced by the dedicated `omnicoach arch` subcommand).
 
 Supporting survey data, offline Rust 1.100.1 measurements, and rejected alternatives live in [01_understand.md](../architecture_extraction/01_understand.md), [02_references.md](../architecture_extraction/02_references.md), and [03_design.md](../architecture_extraction/03_design.md).
 
@@ -20,8 +20,8 @@ Extract the Rust architecture-declaration macros and their fail-closed parser in
 ```mermaid
 flowchart LR
     Consumer["Consumer crate\n(src/architecture.rs, src/*.rs,\nsrc/bin/*.rs)"] -->|"default (no_std, 0 deps)"| Arch["omnicoach-arch 0.0.1\nmacros + opt-in parse"]
-    Omnicoach["omnicoach CLI / lib\n(8 architecture rules, graph)"] -->|"features = ['parse']\n(syn 3 parsing + thiserror)"| Arch
-    Consumer -. "verified via\nomnicoach code / hook" .-> Omnicoach
+    Omnicoach["omnicoach CLI / lib\n(8 architecture rules + 1 suppression audit, graph)"] -->|"features = ['parse']\n(syn 3 parsing, proc-macro2, thiserror)"| Arch
+    Consumer -. "verified via\nomnicoach arch / hook" .-> Omnicoach
 ```
 
 *Figure 1: Both consumers and `omnicoach` depend downward on `omnicoach-arch` (no Cargo cycle); only `omnicoach` enables the `parse` feature.*
@@ -60,7 +60,7 @@ Long-term, users should be able to check architecture without pulling in all `om
 
 - `omnicoach` dogfoods `omnicoach-arch` across [src/architecture.rs](../../../src/architecture.rs), all component root modules, [src/bin/omnicoach.rs](../../../src/bin/omnicoach.rs) (`omnicoach::Bin`), and [tests/architecture_conformance.rs](../../../tests/architecture_conformance.rs), removing inline `define_architecture!` / `define_submodules!` (93 lines), `#[macro_export] architecture_component!` from [src/lib.rs](../../../src/lib.rs), `strum` from `src/architecture.rs` (kept in root `Cargo.toml` for `Language::VARIANTS` and taxonomy enums), `DefinedComponentEntry`, and the unused `extract_macro_arguments` helper.
 - `omnicoach-playground` compiles `omnicoach-arch` with `features = ["parse"]` to `wasm32-unknown-unknown` with zero WebAssembly host imports.
-- **Initial publish and rollout ordering**: Per [releasing.md](../releasing.md), `omnicoach-arch 0.0.1` requires one manual crates.io publish and Trusted Publishing (OIDC) registration before [scripts/publish_crates.py](../../../scripts/publish_crates.py) handles subsequent releases automatically. Release the `omnicoach` update containing `krate::Component` and fail-closed parsing **with or before** migrating downstream repositories whose CI runs an unpinned `uvx omnicoach code`.
+- **Initial publish and rollout ordering**: Per [releasing.md](../releasing.md), `omnicoach-arch 0.0.1` requires one manual crates.io publish and Trusted Publishing (OIDC) registration before [scripts/publish_crates.py](../../../scripts/publish_crates.py) handles subsequent releases automatically. Release the `omnicoach` update containing `krate::Component` and fail-closed parsing **with or before** migrating downstream repositories whose CI runs an unpinned `uvx omnicoach code` (and switch architecture gating in CI to `omnicoach arch`).
 
 ## References
 

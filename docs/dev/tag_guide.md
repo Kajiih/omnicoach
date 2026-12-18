@@ -9,7 +9,7 @@ This guide is for contributors who **classify a rule** or **add a tag**. Every s
 
 ## 1. The model in one screen
 
-A selectable rule is described by **facets**. Each facet answers one question. Its **values** are the labels you can put in `select` / `ignore`. (Non-selectable architecture contract checks live in `ARCHITECTURE_RULES`, outside the taxonomy catalog, and are enforced directly by `omnicoach arch`.)
+A selectable rule is described by **facets**. Each facet answers one question. Its **values** are the labels you can put in `select` / `ignore`. (Non-selectable architecture contract checks live in `ARCHITECTURE_RULES` alongside `FILE_LEVEL_ARCHITECTURE_SUPPRESSION`—exposed together via `rule_selection::architecture_checks()`—outside the taxonomy catalog, and are enforced directly by `omnicoach arch`.)
 
 | Facet (display label) | Question | Values | How it is set |
 |---|---|---|---|

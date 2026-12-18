@@ -15,10 +15,10 @@ The Rust items below are documented in Rustdoc: hover them in your IDE, or run `
 6. **Document it.** Fill `RuleDoc`, with one executed `Example` per language. The goal is predictability: a reader of `--explain` can tell whether their code is flagged ([rule_design_guide.md](rule_design_guide.md) §6). Contract: `RuleDoc` and `Example` in [documentation.rs](../../src/rule_declaration/documentation.rs). Doc summary wording: [naming_and_message_style_guide.md](naming_and_message_style_guide.md) §2.5.
 7. **Implement the check and evolve the shared abstractions** through `code_lint::ast`, `code_lint::semantic`, and `code_lint::policy`. Treat adding or updating a rule as an opportunity to improve the architecture, never as a narrow patch: when an existing extractor bakes in a single rule's exemptions or misses a language fact, refactor the shared model so `ast` exposes pure facts and rules own policy ([ADR 012](decisions/012_module_placement_by_abstraction.md), Phase 5 of [rule_batch_playbook.md](rule_batch_playbook.md)). Contract: `CodeRule`.
 8. **Test it** with one `rule_test!` invocation at the end of the file. Contract and case-writing standards: `rule_test!` in [test_utils.rs](../../src/test_utils.rs). Give each named exemption a dedicated `pass` case and verify branch and mutation adequacy with `cargo mutants --cap-lints=true -f src/code_lint/rules/<rule_name>.rs -- --lib` (or `cargo mutants --cap-lints=true --in-diff -- --lib`) and `cargo +nightly llvm-cov --lib --branch`.
-9. **Verify.** Run all four checks locally (rustdoc broken-link lints only run under `cargo doc`):
+9. **Verify.** Run all five checks locally (rustdoc broken-link lints only run under `cargo doc`):
 
    ```bash
-   cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo doc --no-deps --document-private-items
+   cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo doc --no-deps --document-private-items && cargo run --locked -- arch
    ```
 
    `cargo test` includes the registry tests (`tests/registry.rs`), which check names, messages, docs and examples against the guides. `omnicoach --explain <rule-name>` shows the rule as users will see it.
@@ -26,3 +26,7 @@ The Rust items below are documented in Rustdoc: hover them in your IDE, or run `
 ## Command rules
 
 A command rule follows the same steps with `CommandRule` and `CommandEnv` in [contract.rs](../../src/command_lint/contract.rs), registered in `COMMAND_RULES` in [rules.rs](../../src/command_lint/rules.rs), documented with one executed `CommandExample` in [documentation.rs](../../src/rule_declaration/documentation.rs), and tested with `command_rule_test!` in [test_utils.rs](../../src/test_utils.rs).
+
+## Architecture checks
+
+Non-selectable architectural contract checks define an `ArchitectureRule` constant (backed by `DeclaredCheck`, omitting `options`, `classification`, and `target`) in [contract.rs](../../src/code_lint/contract.rs) and register in `ARCHITECTURE_RULES` in [rules.rs](../../src/code_lint/rules.rs). Architecture-only suppression audits (such as `FILE_LEVEL_ARCHITECTURE_SUPPRESSION` in [suppression.rs](../../src/code_lint/suppression.rs)) are also `DeclaredCheck` constants; both are surfaced together for `--list-rules`, `--explain`, and config rejection through `rule_selection::architecture_checks()`. Test architecture rules with `rule_test!` and [tests/architecture_conformance.rs](../../tests/architecture_conformance.rs).

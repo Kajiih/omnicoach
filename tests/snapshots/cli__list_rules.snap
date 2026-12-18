@@ -98,6 +98,7 @@ expression: "output.replace(BIN_NAME, \"<binary>\")"
 ## Architecture checks (`<binary> arch`)
 
 - `cross-component-relative-path` (python, rust): Flags relative imports and `super::` paths that escape the enclosing architecture component.
+- `file-level-architecture-suppression` (python, rust): Flags `omni:disable-file` directives targeting an architecture check.
 - `invalid-architecture-component` (rust): Flags Rust `architecture_component!` declarations that do not establish a valid component root.
 - `missing-architecture-root` (rust): Flags Rust components declared in `define_architecture!` that have no tagged root module.
 - `private-component-import` (python, rust): Flags imports from an allowed dependency component that bypass its `public-exports` interface.

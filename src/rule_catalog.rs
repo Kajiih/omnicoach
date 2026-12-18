@@ -4,15 +4,14 @@ omnicoach_arch::architecture_component!(RuleCatalog);
 
 use strum::IntoEnumIterator as _;
 
-use crate::code_lint::contract::ArchitectureRule;
-use crate::code_lint::rules::ARCHITECTURE_RULES;
 use crate::diagnostic::{Diagnostic, Language};
 use crate::rule_declaration::{
     Consensus, DeclaredCheck, DeclaredExamples, DeclaredOptions, EnforcementMode,
-    FilterListDefaults, LanguageDefaults, OptionSpec, closest_match,
+    FilterListDefaults, LanguageDefaults, OptionSpec,
 };
 use crate::rule_selection::{
-    ConfigError, ConfigOverrides, RegisteredRule, RuleStatus, UnknownLabel, find_rule,
+    ArchitectureCheckKind, ConfigError, ConfigOverrides, ExplainRule, RegisteredRule, RuleStatus,
+    UnknownLabel, architecture_checks, find_architecture_check, find_explain_rule, find_rule,
     load_rule_status, registered_rules, registered_topics, rule_status, rules_tagged,
 };
 use std::path::Path;
@@ -102,13 +101,7 @@ pub fn code_report_footer_for_rules<'a>(
         find_rule(rule_name)
             .is_ok_and(|rule| rule.classification.consensus == Consensus::Opinionated)
     });
-    let explain = explain_footer(binary);
-    let mut lines = vec![FIX_NOTE];
-    if has_opinionated {
-        lines.push(SUPPRESSION_NOTE);
-    }
-    lines.push(&explain);
-    lines.join("\n")
+    format_code_style_footer(binary, has_opinionated.then_some(SUPPRESSION_NOTE))
 }
 
 /// The footer note on hook escalation, printed after plain `command` reports when any reported
@@ -132,16 +125,38 @@ pub fn command_report_footer(binary: &str, diagnostics: &[Diagnostic]) -> String
 
 /// The footer note on exemptions for architecture contract checks.
 const ARCHITECTURE_SUPPRESSION_NOTE: &str = "Note: Deliberate exceptions require a reasoned inline \
-                                             directive: `omni:ignore [<check>] -- <reason>` (or \
-                                             `omni:disable-file [<check>] -- <reason>`). \
-                                             Architecture checks cannot be disabled via \
+                                             directive: `omni:ignore [<check>] -- <reason>` \
+                                             (`omni:disable-file` is not allowed for architecture \
+                                             checks). Architecture checks cannot be disabled via \
                                              `.omnicoach.toml`.";
 
-/// The footer printed after plain `arch` diagnostics and architecture hook coaching.
+/// The footer printed after plain `arch` diagnostics: `FIX_NOTE`, `ARCHITECTURE_SUPPRESSION_NOTE`
+/// when any reported diagnostic is an inline-suppressible architecture contract rule, and the
+/// `--explain` pointer.
 #[must_use]
-pub fn architecture_report_footer(binary: &str) -> String {
-    let explain = explain_footer(binary);
-    [FIX_NOTE, ARCHITECTURE_SUPPRESSION_NOTE, &explain].join("\n")
+pub(crate) fn architecture_report_footer(binary: &str, diagnostics: &[Diagnostic]) -> String {
+    architecture_report_footer_for_rules(
+        binary,
+        diagnostics.iter().map(|diagnostic| diagnostic.rule_name.0),
+    )
+}
+
+/// The footer printed after architecture diagnostics for a collection of rule names: `FIX_NOTE`,
+/// `ARCHITECTURE_SUPPRESSION_NOTE` when any named check is an inline-suppressible contract rule,
+/// and the `--explain` pointer.
+#[must_use]
+pub(crate) fn architecture_report_footer_for_rules<'a>(
+    binary: &str,
+    rule_names: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let has_suppressible = rule_names.into_iter().any(|rule_name| {
+        find_architecture_check(rule_name)
+            .is_some_and(|entry| entry.kind == ArchitectureCheckKind::Contract)
+    });
+    format_code_style_footer(
+        binary,
+        has_suppressible.then_some(ARCHITECTURE_SUPPRESSION_NOTE),
+    )
 }
 
 /// One Markdown bullet per rule, sorted by name: name, languages (or input) and summary.
@@ -172,18 +187,20 @@ pub fn list_rules(tag: Option<&str>) -> Result<String, CatalogError> {
     if tag.is_some() {
         return Ok(catalog_bullets.join("\n") + "\n");
     }
-    let mut architecture_rules: Vec<&ArchitectureRule> = ARCHITECTURE_RULES.iter().collect();
-    architecture_rules.sort_by_key(|rule| rule.name());
-    let architecture_bullets: Vec<String> = architecture_rules
+    let mut checks: Vec<DeclaredCheck> = architecture_checks()
         .iter()
-        .map(|rule| {
-            let languages: Vec<&str> = rule
-                .declaration
+        .map(|entry| entry.check)
+        .collect();
+    checks.sort_by_key(|check| check.name);
+    let architecture_bullets: Vec<String> = checks
+        .iter()
+        .map(|check| {
+            let languages: Vec<&str> = check
                 .languages
                 .iter()
                 .map(|&language| language.as_str())
                 .collect();
-            format_rule_bullet(rule.name().0, &languages, rule.declaration.doc.summary)
+            format_rule_bullet(check.name.0, &languages, check.doc.summary)
         })
         .collect();
     let mut lines = vec!["## Code and command rules".to_owned(), String::new()];
@@ -244,11 +261,9 @@ pub fn explain_with_overrides(
     name: &str,
     overrides: &ConfigOverrides,
 ) -> Result<String, CatalogError> {
-    match lookup_explain_target(name)? {
-        ExplainTarget::Registered(rule) => {
-            Ok(render_rule(rule, &load_rule_status(rule, overrides)))
-        }
-        ExplainTarget::Architecture(rule) => Ok(render_architecture_rule(rule)),
+    match find_explain_rule(name)? {
+        ExplainRule::Registered(rule) => Ok(render_rule(rule, &load_rule_status(rule, overrides))),
+        ExplainRule::Architecture(entry) => Ok(render_architecture_check(entry.check)),
     }
 }
 
@@ -258,32 +273,22 @@ pub fn explain_with_overrides(
 ///
 /// Returns [`CatalogError::Label`] if no rule is named `name`.
 pub fn explain_with_config(name: &str, config_toml: &str) -> Result<String, CatalogError> {
-    match lookup_explain_target(name)? {
-        ExplainTarget::Registered(rule) => Ok(render_rule(rule, &rule_status(config_toml, rule))),
-        ExplainTarget::Architecture(rule) => Ok(render_architecture_rule(rule)),
+    match find_explain_rule(name)? {
+        ExplainRule::Registered(rule) => Ok(render_rule(rule, &rule_status(config_toml, rule))),
+        ExplainRule::Architecture(entry) => Ok(render_architecture_check(entry.check)),
     }
 }
 
-enum ExplainTarget {
-    Registered(&'static RegisteredRule),
-    Architecture(&'static ArchitectureRule),
-}
-
-fn lookup_explain_target(name: &str) -> Result<ExplainTarget, UnknownLabel> {
-    if let Ok(rule) = find_rule(name) {
-        return Ok(ExplainTarget::Registered(rule));
+/// Joins `FIX_NOTE`, an optional domain suppression note, and [`explain_footer`].
+#[must_use]
+fn format_code_style_footer(binary: &str, note: Option<&str>) -> String {
+    let explain = explain_footer(binary);
+    let mut lines = vec![FIX_NOTE];
+    if let Some(note) = note {
+        lines.push(note);
     }
-    if let Some(rule) = ARCHITECTURE_RULES.iter().find(|rule| rule.name().0 == name) {
-        return Ok(ExplainTarget::Architecture(rule));
-    }
-    let suggestion = closest_match(
-        name,
-        registered_rules()
-            .iter()
-            .map(|rule| rule.name.0)
-            .chain(ARCHITECTURE_RULES.iter().map(|rule| rule.name().0)),
-    );
-    Err(UnknownLabel::unknown_rule(name, suggestion))
+    lines.push(&explain);
+    lines.join("\n")
 }
 
 /// The line printed after plain diagnostics, pointing at `--explain`.
@@ -294,8 +299,7 @@ fn explain_footer(binary: &str) -> String {
     )
 }
 
-fn render_architecture_rule(rule: &ArchitectureRule) -> String {
-    let check = rule.declaration.declared();
+fn render_architecture_check(check: DeclaredCheck) -> String {
     let languages = check
         .languages
         .iter()
@@ -318,12 +322,7 @@ fn render_architecture_rule(rule: &ArchitectureRule) -> String {
 }
 
 fn render_rule(rule: &RegisteredRule, status_result: &Result<RuleStatus, ConfigError>) -> String {
-    let check = DeclaredCheck {
-        name: rule.name,
-        template: rule.template,
-        languages: rule.languages,
-        doc: rule.doc,
-    };
+    let check = rule.as_check();
     let status_line = match status_result {
         Ok(status) => format!("Status: {status}"),
         Err(error) => format!("Status: <config error: {error}>"),
@@ -672,9 +671,9 @@ mod tests {
             .iter()
             .map(|rule| (rule.name, rule.doc))
             .chain(
-                ARCHITECTURE_RULES
+                architecture_checks()
                     .iter()
-                    .map(|rule| (rule.name(), rule.declaration.doc.declared())),
+                    .map(|entry| (entry.check.name, entry.check.doc)),
             );
         let problems: Vec<String> = all_checks
             .filter(|(_, doc)| !doc.is_placeholder())
@@ -889,9 +888,9 @@ mod tests {
             );
         }
         // omni:ignore[logic-in-tests] -- verifies every non-selectable architecture check omits config/tags
-        for rule in ARCHITECTURE_RULES {
+        for entry in architecture_checks() {
             let rendered =
-                explain_with_config(rule.name().0, "ignore = [\"opinionated\"]").unwrap();
+                explain_with_config(entry.check.name.0, "ignore = [\"opinionated\"]").unwrap();
             assert!(!rendered.contains("## Configuration"));
             assert!(!rendered.contains("## Hook escalation"));
             assert!(!rendered.contains("## Tags"));

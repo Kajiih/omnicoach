@@ -18,7 +18,7 @@ Contributor guidelines and yes/no classification tests live in [tag_guide.md](..
 
 ### 2.1. Faceted Classification Model (`D17`, `D19`–`D21`, `D23`, `D28`, `D38`)
 
-Every selectable rule (`CODE_RULES`, `SUPPRESSION_AUDITS`, and `COMMAND_RULES`) is classified across six orthogonal **facets**—three declared in the rule's own file and three derived automatically (non-selectable architectural contract checks live in `ARCHITECTURE_RULES` outside `CATALOG` and omit `Classification` so `select`/`ignore`/`per-file-ignores` cannot toggle them; `RuleCatalog` renders them alongside `CATALOG` for `--list-rules` and `--explain`):
+Every selectable rule (`CODE_RULES`, `SUPPRESSION_AUDITS`, and `COMMAND_RULES`) is classified across six orthogonal **facets**—three declared in the rule's own file and three derived automatically (non-selectable architectural contract checks live in `ARCHITECTURE_RULES`, alongside `FILE_LEVEL_ARCHITECTURE_SUPPRESSION`, exposed together via `rule_selection::architecture_checks()` outside `CATALOG` and omit `Classification` so `select`/`ignore`/`per-file-ignores` cannot toggle them; `RuleCatalog` renders them alongside `CATALOG` for `--list-rules` and `--explain`):
 
 | Facet (display label) | Cardinality | Values | Source |
 |---|---|---|---|
@@ -77,7 +77,7 @@ Every rule has a set of **branches**: one root-to-leaf path per declared topic (
    - unknown selector labels (reporting the closest registered label via case-insensitive optimal string alignment edit distance when within `max(1, len / 3)`);
    - facet display labels used as selectors, matched case-insensitively in both space-separated (`"Impacted quality"`) and `kebab-case` (`"impacted-quality"`) forms (listing the facet's valid values);
    - the same canonical selector appearing in both `select` and `ignore` (after resolving synonyms).
-   A `select` or `ignore` entry whose removal changes no rule's outcome is a warning (`D35`): `Config::warnings`, printed on stderr by the `code`, `command` and `graph` commands (hooks stay silent).
+   A `select` or `ignore` entry whose removal changes no rule's outcome is a warning (`D35`): `Config::warnings`, printed on stderr by the `code`, `arch`, `command` and `graph` commands (hooks stay silent).
 
 ### 2.4. Architectural Isolation of Taxonomy and Suppression Audits (`DI4`, `D37`)
 
@@ -91,7 +91,7 @@ Rules and runners must never branch on tags (`M13`):
    - `config::Config::is_rule_enabled` and `config::Config::is_rule_enabled_for_path` live in `Config` (`src/config.rs`) and check only `RuleName`, with zero tag visibility in runners or rules.
    - Selection is resolved only by `rule_selection::load_config` / `rule_selection::parse_config`.
 3. **Separate Suppression-Audit Registry**:
-   - The four suppression meta-rules (`MISSING_SUPPRESSION_REASON`, `UNUSED_SUPPRESSION`, `UNKNOWN_SUPPRESSION_RULE`, `BLANKET_SUPPRESSION`) live in their own `SUPPRESSION_AUDITS: &[Declaration]` registry in `CodeSuppressionEngine` rather than checking a tag in `src/code_lint/runner.rs`. Both code rules and suppression-audit rules derive the `code` analyzed-input value.
+   - The four suppression meta-rules (`MISSING_SUPPRESSION_REASON`, `UNUSED_SUPPRESSION`, `UNKNOWN_SUPPRESSION_RULE`, `BLANKET_SUPPRESSION`) live in their own `SUPPRESSION_AUDITS: &[Declaration]` registry in `CodeSuppressionEngine` rather than checking a tag in `src/code_lint/runner.rs`. Both code rules and suppression-audit rules derive the `code` analyzed-input value. A fifth audit, `FILE_LEVEL_ARCHITECTURE_SUPPRESSION` (`file-level-architecture-suppression`), is declared alongside them as a non-selectable `DeclaredCheck` (outside `SUPPRESSION_AUDITS` and `CATALOG`), is always enforced by `omnicoach arch`, and is surfaced with `ARCHITECTURE_RULES` through `rule_selection::architecture_checks()`.
 
 ---
 

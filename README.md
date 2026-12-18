@@ -64,7 +64,7 @@ Run as an agent lifecycle hook (Antigravity):
 
 ```bash
 omnicoach hook antigravity pre-tool-use    # evaluates PreToolUse events from stdin
-omnicoach hook antigravity pre-invocation  # injects queued code warnings on PreInvocation
+omnicoach hook antigravity pre-invocation  # injects queued code and architecture warnings on PreInvocation
 ```
 
 Wire into `~/.gemini/config/hooks.json` (listing `~/.local/bin` before `~/.cargo/bin` prefers a `uv` tool install):
@@ -113,6 +113,7 @@ Omnicoach resolves configuration across two scopes:
 - **Project configuration (`.omnicoach.toml`)**: Discovered by walking up ancestor directories from the target path (or current directory), stopping at `.git` or `.jj` repository boundaries. Relative `[per-file-ignores]` globs are anchored to the directory containing `.omnicoach.toml`.
 - **Global user configuration (`$XDG_CONFIG_HOME/omnicoach/config.toml` or `~/.config/omnicoach/config.toml`)**:
   - **`code` & `graph` (repo-first fallback)**: Used only when no ancestor `.omnicoach.toml` is found for a target, preserving team-shared repository configs.
+  - **`arch` & `hook` architecture checks (repository-only)**: Read only an explicit `--config` or an ancestor `.omnicoach.toml`; ignore user-global `config.toml` (and `[architecture]` in user-global `config.toml` is ignored with a warning).
   - **`command` & `--explain <command-rule>` (global-first precedence)**: User-level shell and VCS guardrails in global config take precedence over repository `.omnicoach.toml`.
 
 ### Framework Rule Design: Enforcement Modes
@@ -266,6 +267,8 @@ def traced(handler):
 ```python
 # omni:disable-file [nested-function, single-letter-name] -- generated schema
 ```
+
+File-level suppressions apply to `omnicoach code` rules only; `omnicoach arch` rejects `omni:disable-file` targeting an architecture check and requires site-level `omni:ignore [<check>] -- <reason>`.
 
 ---
 

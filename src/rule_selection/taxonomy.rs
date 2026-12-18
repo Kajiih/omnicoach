@@ -7,14 +7,14 @@ use strum::{EnumIter, IntoEnumIterator as _, VariantArray as _};
 use tagonomy::{Cardinality, Catalog, Item, ItemId, Selector, Tag, TagGroup, TagSet, Vocabulary};
 
 use crate::code_lint::contract::RuleTarget;
-use crate::code_lint::rules::CODE_RULES;
-use crate::code_lint::suppression::SUPPRESSION_AUDITS;
+use crate::code_lint::rules::{ARCHITECTURE_RULES, CODE_RULES};
+use crate::code_lint::suppression::{FILE_LEVEL_ARCHITECTURE_SUPPRESSION, SUPPRESSION_AUDITS};
 use crate::command_lint::contract::HookEscalation;
 use crate::command_lint::rules::COMMAND_RULES;
 use crate::diagnostic::{Language, RuleName, ViolationTemplate};
 use crate::rule_declaration::{
-    Classification, Consensus, DeclaredExamples, DeclaredOptions, DeclaredRule, ImpactedQuality,
-    RuleDoc, Topic, closest_match,
+    Classification, Consensus, DeclaredCheck, DeclaredExamples, DeclaredOptions, DeclaredRule,
+    ImpactedQuality, RuleDoc, Topic, closest_match,
 };
 
 /// The languages facet, derived from the languages a rule analyzes.
@@ -100,6 +100,17 @@ impl RegisteredRule {
         matches!(self.hook_escalation, Some(HookEscalation::AllowForceAsk))
     }
 
+    /// This rule's selection-independent metadata projected as a [`DeclaredCheck`].
+    #[must_use]
+    pub const fn as_check(&self) -> DeclaredCheck {
+        DeclaredCheck {
+            name: self.name,
+            template: self.template,
+            languages: self.languages,
+            doc: self.doc,
+        }
+    }
+
     /// Canonical labels for the rule's supported languages, or its analyzed-input label when
     /// the rule analyzes commands rather than source files.
     #[must_use]
@@ -146,6 +157,53 @@ pub fn registered_topics() -> Vec<Topic> {
         .into_iter()
         .map(|id| Topic::from_tag(*vocabulary.tag(id)))
         .collect()
+}
+
+/// Whether an always-on architecture check may be silenced inline on a single site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchitectureCheckKind {
+    /// An architectural contract rule suppressible per site via `omni:ignore [<check>] -- <reason>`.
+    Contract,
+    /// A suppression audit that cannot be disabled via config or inline directives.
+    SuppressionAudit,
+}
+
+/// Metadata for a non-selectable check always enforced by `omnicoach arch`.
+#[derive(Debug, Clone, Copy)]
+pub struct ArchitectureCheck {
+    /// The check's shared declaration metadata.
+    pub check: DeclaredCheck,
+    /// Whether the check is a contract rule or an unsuppressible suppression audit.
+    pub kind: ArchitectureCheckKind,
+}
+
+/// Every non-selectable check always enforced by `omnicoach arch` (contract rules plus
+/// architecture-specific suppression audits).
+#[must_use]
+pub fn architecture_checks() -> &'static [ArchitectureCheck] {
+    static CHECKS: LazyLock<Vec<ArchitectureCheck>> = LazyLock::new(|| {
+        ARCHITECTURE_RULES
+            .iter()
+            .map(|rule| ArchitectureCheck {
+                check: rule.declaration.declared(),
+                kind: ArchitectureCheckKind::Contract,
+            })
+            .chain(std::iter::once(ArchitectureCheck {
+                check: FILE_LEVEL_ARCHITECTURE_SUPPRESSION.declared(),
+                kind: ArchitectureCheckKind::SuppressionAudit,
+            }))
+            .collect()
+    });
+    &CHECKS
+}
+
+/// Looks up an always-on architecture check by its exact kebab-case name.
+#[must_use]
+pub fn find_architecture_check(label: &str) -> Option<ArchitectureCheck> {
+    architecture_checks()
+        .iter()
+        .copied()
+        .find(|entry| entry.check.name.0 == label)
 }
 
 /// The canonical label of `selector` in `catalog`: a rule name or a tag label.
@@ -453,12 +511,10 @@ mod tests {
 
     #[test]
     fn architecture_checks_and_deleted_topic_do_not_collide_with_catalog_labels() {
-        use crate::code_lint::rules::ARCHITECTURE_RULES;
-
         let catalog_labels: std::collections::HashSet<&str> = CATALOG.labels().collect();
-        let collisions: Vec<&str> = ARCHITECTURE_RULES
+        let collisions: Vec<&str> = architecture_checks()
             .iter()
-            .map(|rule| rule.name().0)
+            .map(|entry| entry.check.name.0)
             .filter(|name| catalog_labels.contains(name))
             .collect();
         assert_eq!(collisions, Vec::<&str>::new());

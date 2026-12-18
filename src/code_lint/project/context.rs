@@ -9,12 +9,10 @@ mod query;
 #[cfg(test)]
 pub(in crate::code_lint) use self::discovery::discover_project_sources_in;
 pub(in crate::code_lint) use self::discovery::{
-    DiscoveredProjectSources, derive_project_title, discover_project_sources,
+    ArchitectureSourceFile, ArchitectureTargets, DiscoveredProjectSources, ProjectDiscovery,
+    derive_project_title, discover_architecture_targets, discover_project_sources,
     resolve_effective_paths,
 };
 pub use self::index::ProjectIndex;
-pub(in crate::code_lint) use self::index::{
-    ArchitectureSpecSummary, SpecOrigin, inherits_config_root,
-};
 pub use self::layout::ProjectLayout;
 pub use self::query::ProjectContext;

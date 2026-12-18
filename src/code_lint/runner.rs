@@ -5,27 +5,25 @@ omnicoach_arch::architecture_component!(CodeLintRunner);
 use crate::code_lint::ast::{self, ParsedFile};
 use crate::code_lint::contract::{AnyCodeRule, RuleTarget};
 use crate::code_lint::project::{
-    ArchitectureError, ArchitectureSpecSummary, DiskFileSource, FileSource as _, OverlayFileSource,
-    ProjectConfig, ProjectContext, ProjectIndex, ProjectLayout, ProjectTomlError, SpecOrigin,
-    inherits_config_root,
+    ArchitectureError, ArchitectureSourceFile, ArchitectureTargets, DiskFileSource, FileSource,
+    OverlayFileSource, ProjectConfig, ProjectConfigScope, ProjectContext, ProjectDiscovery,
+    ProjectIndex, ProjectTomlError, discover_architecture_targets,
 };
 use crate::code_lint::rules::{ARCHITECTURE_RULES, CODE_RULES};
 use crate::code_lint::semantic::may_contain_suppression_directive;
 use crate::code_lint::suppression::{
-    MISSING_SUPPRESSION_REASON, SUPPRESSION_AUDITS, SuppressionTracker, UNUSED_SUPPRESSION,
+    FILE_LEVEL_ARCHITECTURE_SUPPRESSION, FilteredDiagnostics, MISSING_SUPPRESSION_REASON,
+    RuleAuditScope, SUPPRESSION_AUDITS, SuppressionTracker, UNUSED_SUPPRESSION,
 };
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, Language, RuleName};
+use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
 use crate::paths::{is_rooted_path, lexical_normalize, resolve_against_cwd};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-
-/// Canonical name of `missing-suppression-reason`, re-exported for hook cross-lane deduplication.
-pub(crate) const MISSING_SUPPRESSION_REASON_NAME: RuleName = MISSING_SUPPRESSION_REASON.name;
 
 static SUPPRESSIBLE_RULES: std::sync::LazyLock<HashSet<&'static str>> =
     std::sync::LazyLock::new(|| {
@@ -65,6 +63,17 @@ pub fn lint_file_in_project(
     lint_file_with_index(path, content, config, None, project)
 }
 
+/// Lane-scoped rule filter for [`evaluate_virtual_file`] baseline spillover checks.
+///
+/// An empty slice skips that lane entirely without guessing ownership of shared suppression audits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VirtualRuleFilter<'a> {
+    /// Code-lane rules and suppression audits to evaluate.
+    pub(crate) code: &'a [RuleName],
+    /// Architecture-lane checks and suppression audits to evaluate.
+    pub(crate) architecture: &'a [RuleName],
+}
+
 /// Separate code-lint and architecture-contract results produced by [`evaluate_virtual_file`].
 #[derive(Debug)]
 pub(crate) struct VirtualFileReport {
@@ -84,14 +93,39 @@ impl Default for VirtualFileReport {
     }
 }
 
+/// Removes code-lane `missing-suppression-reason` diagnostics already represented in
+/// `kept_architecture` at the same span so a single unexplained directive is reported once.
+pub(crate) fn filter_code_against_kept_architecture(
+    code: &mut Vec<Diagnostic>,
+    kept_architecture: &[Diagnostic],
+) {
+    let suppressed_spans: HashSet<SourceSpan> = kept_architecture
+        .iter()
+        .filter(|diagnostic| diagnostic.rule_name == MISSING_SUPPRESSION_REASON.name)
+        .map(|diagnostic| diagnostic.location.span)
+        .collect();
+    if suppressed_spans.is_empty() {
+        return;
+    }
+    code.retain(|diagnostic| {
+        !(diagnostic.rule_name == MISSING_SUPPRESSION_REASON.name
+            && suppressed_spans.contains(&diagnostic.location.span))
+    });
+}
+
 /// Analyzes an in-memory edit to `target_path` within `project_root` in a single parse and
-/// suppression pass, keeping the code and architecture lanes separate and un-deduplicated so
-/// callers performing baseline spillover filtering compare matching lanes.
+/// suppression pass, keeping the code and architecture lanes separate so callers performing
+/// baseline spillover filtering compare matching lanes. Code-lane `missing-suppression-reason`
+/// diagnostics are dropped only on architecture-only `omni:disable-file` spans where the
+/// architecture lane emitted `file-level-architecture-suppression` (when `rule_filter` omits
+/// `file-level-architecture-suppression`, those entries stay in `code`); shared site-level
+/// `missing-suppression-reason` deduplication is left to [`filter_code_against_kept_architecture`].
 ///
-/// `only_rules` is an optimization hint rather than a strict output filter: when it names
-/// `unused-suppression`, all enabled rules for the language run so directive match counts are
-/// accurate, and architecture-lane `missing-suppression-reason` may also be emitted alongside
-/// `unused-suppression`.
+/// `rule_filter` is an optimization hint rather than a strict output filter: when a lane names
+/// `unused-suppression`, all enabled rules for the language in that lane run so directive match
+/// counts are accurate, and requesting any of `missing-suppression-reason`, `unused-suppression`,
+/// or `file-level-architecture-suppression` in the architecture lane runs the full
+/// architecture-lane audit and may emit the others.
 ///
 /// # Errors
 ///
@@ -102,35 +136,36 @@ pub(crate) fn evaluate_virtual_file(
     target_path: &Path,
     virtual_content: &str,
     config: &Config,
-    only_rules: Option<&[RuleName]>,
+    rule_filter: Option<VirtualRuleFilter<'_>>,
 ) -> Result<VirtualFileReport, ProjectTomlError> {
     let working_dir = std::env::current_dir().ok();
-    let ResolvedVirtualTarget {
-        normalized_root,
-        resolved_target,
-    } = resolve_virtual_target(project_root, target_path, working_dir.as_deref());
+    let resolved = resolve_virtual_target(project_root, target_path, working_dir.as_deref());
+    let resolved_target = resolved.resolved_target;
     let display_path = target_path
         .strip_prefix(project_root)
-        .or_else(|_| resolved_target.strip_prefix(&normalized_root))
+        .or_else(|_| resolved_target.strip_prefix(&resolved.normalized_root))
         .unwrap_or(target_path);
     let Some(lang) = Language::from_path(&resolved_target) else {
         return Ok(VirtualFileReport::default());
     };
     let mut effective_config = config.clone();
-    if effective_config.project.root_dir.is_none() {
-        effective_config.project.root_dir = Some(normalized_root);
-    }
+    effective_config
+        .project
+        .root_dir
+        .get_or_insert(resolved.normalized_root);
 
-    let code_config = restrict_code_config(&effective_config, &resolved_target, only_rules);
-    let may_need_architecture = only_rules.is_none_or(|rules| {
-        rules
-            .iter()
-            .copied()
-            .any(is_architecture_or_suppression_audit)
-    });
+    let code_filter = rule_filter.map(|filter| filter.code);
+    let architecture_filter = rule_filter.map(|filter| filter.architecture);
+    let may_need_code = code_filter.is_none_or(|rules| !rules.is_empty());
+    let may_need_architecture = architecture_filter.is_none_or(|rules| !rules.is_empty());
     let code_is_test = effective_config.is_test_path(&resolved_target);
-    let has_code_project_rules =
-        has_applicable_code_project_rules(&resolved_target, lang, code_is_test, &code_config);
+    let code_config = if may_need_code {
+        restrict_code_config(effective_config, &resolved_target, code_filter)
+    } else {
+        effective_config
+    };
+    let has_code_project_rules = may_need_code
+        && has_applicable_code_project_rules(&resolved_target, lang, code_is_test, &code_config);
 
     let overlay = (may_need_architecture || has_code_project_rules).then(|| {
         OverlayFileSource::new(
@@ -138,73 +173,75 @@ pub(crate) fn evaluate_virtual_file(
             HashMap::from([(resolved_target.clone(), virtual_content.to_owned())]),
         )
     });
-    let index = overlay
-        .as_ref()
-        .map(|source| {
-            ProjectIndex::discover_with_config(&resolved_target, source, &effective_config.project)
-        })
-        .transpose()?;
-    let architecture_is_test = index.as_ref().is_some_and(|project_index| {
-        project_index
-            .project_config()
-            .is_test_path(&resolved_target)
-    });
-    let needs_architecture = may_need_architecture && !architecture_is_test;
-    let needs_code = !should_skip_ast_parse(
-        &resolved_target,
-        lang,
-        virtual_content,
-        code_is_test,
-        index.is_some(),
-        &code_config,
-    );
+    let indices = match overlay.as_ref() {
+        Some(source) => VirtualIndices::open(
+            &resolved_target,
+            source,
+            &code_config.project,
+            has_code_project_rules,
+            may_need_architecture,
+        )?,
+        None => VirtualIndices::Empty,
+    };
+    let needs_architecture = may_need_architecture
+        && indices
+            .architecture()
+            .is_some_and(|index| index.may_apply_architecture_to_file(&resolved_target, lang));
+    let needs_code = may_need_code
+        && !should_skip_ast_parse(
+            &resolved_target,
+            lang,
+            virtual_content,
+            code_is_test,
+            indices.code().is_some(),
+            &code_config,
+        );
     if !needs_code && !needs_architecture {
         return Ok(VirtualFileReport::default());
     }
 
     let file = ParsedFile::new(virtual_content, lang);
-    if let Some(ref project_index) = index {
-        project_index.seed_from_parsed(&resolved_target, &file);
-    }
-    let context = index.as_ref().map(ProjectContext::new);
+    indices.seed_from_parsed(&resolved_target, &file);
+    let code_context = indices.code().map(ProjectContext::new);
     let mut tracker = SuppressionTracker::from_file(&file, virtual_content);
-    let inline_test_ranges = rust_inline_test_ranges(lang, &file);
+    let inline_test_ranges = if !code_is_test || needs_architecture {
+        rust_inline_test_ranges(lang, &file)
+    } else {
+        &[]
+    };
 
-    let mut code = if needs_code {
+    let code = if needs_code {
         evaluate_code_lane(
             &resolved_target,
             &file,
             &code_config,
             code_is_test,
             inline_test_ranges,
-            context.as_ref(),
+            code_context.as_ref(),
             &mut tracker,
         )
     } else {
         Vec::new()
     };
 
-    let mut architecture = if needs_architecture
-        && let (Some(project_index), Some(project_context)) = (index.as_ref(), context.as_ref())
-    {
-        evaluate_virtual_architecture_lane(
+    let architecture = if needs_architecture && let Some(project_index) = indices.architecture() {
+        evaluate_virtual_architecture(
             &resolved_target,
             &file,
             project_index,
-            project_context,
             inline_test_ranges,
             &mut tracker,
-            only_rules,
+            architecture_filter,
         )
     } else {
         Ok(Vec::new())
     };
-
-    rewrite_diagnostic_paths(&mut code, display_path);
-    if let Ok(ref mut diagnostics) = architecture {
-        rewrite_diagnostic_paths(diagnostics, display_path);
-    }
-    Ok(VirtualFileReport { code, architecture })
+    Ok(finalize_virtual_report(
+        display_path,
+        code,
+        architecture,
+        &tracker,
+    ))
 }
 
 /// Configuration options for the codebase linting pipeline.
@@ -256,7 +293,7 @@ pub struct ArchitectureReport {
     pub unconfigured_roots: Vec<PathBuf>,
     /// Unsuppressed architecture and suppression-audit diagnostics across all configured projects.
     pub diagnostics: Vec<Diagnostic>,
-    /// Number of architecture diagnostics suppressed by inline or file-level directives.
+    /// Number of architecture diagnostics suppressed by site-level (`omni:ignore`) directives.
     pub suppressed_count: usize,
     /// Production source files in configured projects that could not be read.
     pub unreadable_files: Vec<UnreadableFile>,
@@ -278,21 +315,19 @@ pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<L
     let has_project_rules = CODE_RULES.iter().any(|rule| {
         rule.requires_project_context() && !config.disabled_rules.contains(&rule.name())
     });
-    let disk = DiskFileSource;
-    let working_dir = std::env::current_dir().ok();
-    let mut discovery = ProjectDiscovery::new(&config.project, working_dir);
+    let mut discovery = ProjectDiscovery::new(&DiskFileSource);
     let mut target_project_idx: Vec<Option<usize>> = Vec::with_capacity(targets.len());
     if has_project_rules {
         for target in &targets {
-            let index_pos =
-                discovery.insert_or_merge(&target.path, false, &disk, &config.project)?;
+            let index_pos = discovery.insert_or_merge(&target.path, &config.project)?;
             target_project_idx.push(Some(index_pos));
         }
     } else {
         target_project_idx.resize(targets.len(), None);
     }
+    let project_indices = discovery.into_indices();
     let project_contexts: Vec<ProjectContext<'_>> =
-        discovery.indices.iter().map(ProjectContext::new).collect();
+        project_indices.iter().map(ProjectContext::new).collect();
 
     let results: Vec<Result<Vec<Diagnostic>, UnreadableFile>> = targets
         .into_par_iter()
@@ -301,7 +336,7 @@ pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<L
             lint_single_file(
                 &target.path,
                 config,
-                proj_idx.and_then(|idx| discovery.indices.get(idx)),
+                proj_idx.and_then(|idx| project_indices.get(idx)),
                 proj_idx.and_then(|idx| project_contexts.get(idx)),
                 target.changed_lines.as_ref(),
             )
@@ -329,65 +364,38 @@ pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<L
 ///
 /// # Errors
 ///
-/// Returns an error if a specified path does not exist, an external `.omnicoach.toml` cannot be
-/// read or parsed, or a discovered project's architecture declaration conflicts or fails
-/// validation/I/O.
+/// Returns an error if a specified path does not exist, directory traversal fails, an external
+/// `.omnicoach.toml` cannot be read or parsed, or a discovered project's architecture declaration
+/// conflicts or fails validation/I/O.
 pub fn run_architecture_check(
     paths: &[PathBuf],
     project_config: &ProjectConfig,
 ) -> anyhow::Result<ArchitectureReport> {
-    let effective_paths = if paths.is_empty() {
-        vec![PathBuf::from(".")]
-    } else {
-        paths.to_vec()
-    };
-    for path in &effective_paths {
-        if !path.is_file() && !path.is_dir() {
-            anyhow::bail!("Path does not exist: {}", path.display());
-        }
-    }
-
-    let disk = DiskFileSource;
     let working_dir = std::env::current_dir().ok();
-    let mut discovery = ProjectDiscovery::new(project_config, working_dir.clone());
-    let reportable_roots =
-        discover_architecture_projects(&effective_paths, &disk, project_config, &mut discovery)?;
-
-    let mut configured_indices: Vec<usize> = Vec::new();
-    let mut unconfigured_roots: Vec<PathBuf> = Vec::new();
-    let (project_count, component_count) = {
-        let mut spec_counts: BTreeMap<SpecOrigin<'_>, usize> = BTreeMap::new();
-        for (index_pos, index) in discovery.indices.iter().enumerate() {
-            if let Some(ArchitectureSpecSummary {
-                origin,
-                component_count,
-            }) = index.architecture_spec_summary()?
-            {
-                configured_indices.push(index_pos);
-                spec_counts.insert(origin, component_count);
-            } else {
-                let root = &index.layout().project_root;
-                if reportable_roots.contains(root) {
-                    unconfigured_roots.push(root.clone());
-                }
-            }
-        }
-        (spec_counts.len(), spec_counts.values().sum())
+    let default_config;
+    let repository_config = if project_config.scope == ProjectConfigScope::Global {
+        default_config = ProjectConfig::default();
+        &default_config
+    } else {
+        project_config
     };
-
-    let files_to_check =
-        collect_configured_architecture_files(&configured_indices, &disk, &mut discovery);
-
+    let ArchitectureTargets {
+        indices,
+        files,
+        project_count,
+        component_count,
+        unconfigured_roots,
+    } = discover_architecture_targets(paths, repository_config)?;
     let project_contexts: Vec<ProjectContext<'_>> =
-        discovery.indices.iter().map(ProjectContext::new).collect();
-    let results: Vec<Result<ArchitectureLaneOutcome, UnreadableFile>> = files_to_check
+        indices.iter().map(ProjectContext::new).collect();
+    let results: Vec<Result<FilteredDiagnostics, UnreadableFile>> = files
         .into_par_iter()
-        .map(|(file_path, index_pos)| {
+        .map(|target| {
             evaluate_architecture_file(
-                &file_path,
+                &target,
                 working_dir.as_deref(),
-                &discovery.indices[index_pos],
-                &project_contexts[index_pos],
+                &indices[target.index_position],
+                &project_contexts[target.index_position],
             )
         })
         .collect();
@@ -411,129 +419,7 @@ pub fn run_architecture_check(
     report
         .unreadable_files
         .sort_by(|left, right| left.path.cmp(&right.path));
-    report.unconfigured_roots.sort();
     Ok(report)
-}
-
-struct ProjectDiscovery<'s> {
-    indices: Vec<ProjectIndex<'s>>,
-    directory_to_root: HashMap<PathBuf, PathBuf>,
-    root_to_index: HashMap<PathBuf, usize>,
-    configured_roots: Vec<PathBuf>,
-    working_dir: Option<PathBuf>,
-}
-
-impl<'s> ProjectDiscovery<'s> {
-    fn new(config: &ProjectConfig, working_dir: Option<PathBuf>) -> Self {
-        Self {
-            indices: Vec::new(),
-            directory_to_root: HashMap::new(),
-            root_to_index: HashMap::new(),
-            configured_roots: config.configured_source_roots(),
-            working_dir,
-        }
-    }
-
-    fn insert_or_merge(
-        &mut self,
-        anchor: &Path,
-        is_directory: bool,
-        disk: &'s DiskFileSource,
-        config: &ProjectConfig,
-    ) -> Result<usize, ProjectTomlError> {
-        let cache_key = self.cache_key(anchor, is_directory);
-        if let Some(index_pos) = self
-            .directory_to_root
-            .get(&cache_key)
-            .and_then(|root| self.root_to_index.get(root))
-            .copied()
-        {
-            return Ok(index_pos);
-        }
-        let base_layout = ProjectLayout::discover(anchor, disk, &self.configured_roots);
-        let project_root = base_layout.project_root.clone();
-        let index_pos = if let Some(&existing_pos) = self.root_to_index.get(&project_root) {
-            self.indices[existing_pos].merge_discovered_layout(&base_layout);
-            existing_pos
-        } else {
-            let new_pos = self.indices.len();
-            self.indices.push(ProjectIndex::from_layout_and_config(
-                base_layout,
-                disk,
-                config,
-            )?);
-            self.root_to_index.insert(project_root.clone(), new_pos);
-            new_pos
-        };
-        self.directory_to_root.insert(cache_key, project_root);
-        Ok(index_pos)
-    }
-
-    fn insert_if_inherits(
-        &mut self,
-        file_path: &Path,
-        shared_root: &Path,
-        disk: &'s DiskFileSource,
-        config: &ProjectConfig,
-    ) -> Result<(), ProjectTomlError> {
-        let cache_key = self.cache_key(file_path, false);
-        if self
-            .directory_to_root
-            .get(&cache_key)
-            .is_some_and(|root| self.root_to_index.contains_key(root))
-        {
-            return Ok(());
-        }
-        let base_layout = ProjectLayout::discover(file_path, disk, &self.configured_roots);
-        let project_root = base_layout.project_root.clone();
-        if let Some(&existing_pos) = self.root_to_index.get(&project_root) {
-            self.indices[existing_pos].merge_discovered_layout(&base_layout);
-            self.directory_to_root.insert(cache_key, project_root);
-            return Ok(());
-        }
-        if !inherits_config_root(&project_root, shared_root, disk) {
-            return Ok(());
-        }
-        let new_pos = self.indices.len();
-        self.indices.push(ProjectIndex::from_layout_and_config(
-            base_layout,
-            disk,
-            config,
-        )?);
-        self.root_to_index.insert(project_root.clone(), new_pos);
-        self.directory_to_root.insert(cache_key, project_root);
-        Ok(())
-    }
-
-    fn owning_root_for_file(&mut self, file_path: &Path, disk: &'s DiskFileSource) -> PathBuf {
-        let cache_key = self.cache_key(file_path, false);
-        if let Some(root) = self.directory_to_root.get(&cache_key) {
-            return root.clone();
-        }
-        let base_layout = ProjectLayout::discover(file_path, disk, &self.configured_roots);
-        let project_root = base_layout.project_root.clone();
-        if let Some(&existing_pos) = self.root_to_index.get(&project_root) {
-            self.indices[existing_pos].merge_discovered_layout(&base_layout);
-        }
-        self.directory_to_root
-            .insert(cache_key, project_root.clone());
-        project_root
-    }
-
-    fn cache_key(&self, anchor: &Path, is_directory: bool) -> PathBuf {
-        let directory = if is_directory {
-            anchor
-        } else {
-            parent_or_dot(anchor)
-        };
-        resolve_against_cwd(directory, self.working_dir.as_deref())
-    }
-}
-
-fn parent_or_dot(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 struct ResolvedVirtualTarget {
@@ -580,139 +466,152 @@ fn has_applicable_code_project_rules(
     })
 }
 
-fn evaluate_virtual_architecture_lane(
-    resolved_target: &Path,
+enum VirtualIndices<'s> {
+    Empty,
+    Shared(Box<ProjectIndex<'s>>),
+    Separate {
+        code: Option<Box<ProjectIndex<'s>>>,
+        architecture: Option<Box<ProjectIndex<'s>>>,
+    },
+}
+
+impl<'s> VirtualIndices<'s> {
+    fn open(
+        resolved_target: &Path,
+        source: &'s dyn FileSource,
+        code_project: &ProjectConfig,
+        needs_code: bool,
+        needs_architecture: bool,
+    ) -> Result<Self, ProjectTomlError> {
+        if code_project.scope != ProjectConfigScope::Global {
+            let index = ProjectIndex::discover_with_config(resolved_target, source, code_project)?;
+            return Ok(Self::Shared(Box::new(index)));
+        }
+        let code = needs_code
+            .then(|| {
+                ProjectIndex::discover_with_config(resolved_target, source, code_project)
+                    .map(Box::new)
+            })
+            .transpose()?;
+        let architecture = needs_architecture
+            .then(|| {
+                ProjectIndex::discover_with_config(
+                    resolved_target,
+                    source,
+                    &ProjectConfig::default(),
+                )
+                .map(Box::new)
+            })
+            .transpose()?;
+        Ok(Self::Separate { code, architecture })
+    }
+
+    fn code(&self) -> Option<&ProjectIndex<'s>> {
+        match self {
+            Self::Empty => None,
+            Self::Shared(index) => Some(index),
+            Self::Separate { code, .. } => code.as_deref(),
+        }
+    }
+
+    fn architecture(&self) -> Option<&ProjectIndex<'s>> {
+        match self {
+            Self::Empty => None,
+            Self::Shared(index) => Some(index),
+            Self::Separate { architecture, .. } => architecture.as_deref(),
+        }
+    }
+
+    fn seed_from_parsed(&self, path: &Path, file: &ParsedFile) {
+        match self {
+            Self::Empty => {}
+            Self::Shared(index) => index.seed_from_parsed(path, file),
+            Self::Separate { code, architecture } => {
+                if let Some(index) = code {
+                    index.seed_from_parsed(path, file);
+                }
+                if let Some(index) = architecture {
+                    index.seed_from_parsed(path, file);
+                }
+            }
+        }
+    }
+}
+
+fn evaluate_virtual_architecture(
+    target_path: &Path,
     file: &ParsedFile,
     project_index: &ProjectIndex<'_>,
-    project_context: &ProjectContext<'_>,
     inline_test_ranges: &[Range<usize>],
     tracker: &mut SuppressionTracker,
-    only_rules: Option<&[RuleName]>,
+    rule_filter: Option<&[RuleName]>,
 ) -> Result<Vec<Diagnostic>, ArchitectureError> {
-    match project_index.architecture_spec_summary() {
-        Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(error),
-        Ok(Some(_)) => Ok(evaluate_architecture_lane(
-            resolved_target,
-            file,
-            project_context,
-            inline_test_ranges,
-            tracker,
-            only_rules,
-        )
-        .diagnostics),
-    }
+    project_index.has_architecture_spec().map(|has_spec| {
+        if has_spec {
+            let project_context = ProjectContext::new(project_index);
+            evaluate_architecture_lane(
+                target_path,
+                file,
+                &project_context,
+                inline_test_ranges,
+                tracker,
+                rule_filter,
+            )
+            .diagnostics
+        } else {
+            Vec::new()
+        }
+    })
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "ProjectDiscovery<'s> borrows the file source for lifetime 's"
-)]
-fn discover_architecture_projects<'s>(
-    effective_paths: &[PathBuf],
-    disk: &'s DiskFileSource,
-    project_config: &ProjectConfig,
-    discovery: &mut ProjectDiscovery<'s>,
-) -> anyhow::Result<HashSet<PathBuf>> {
-    let mut reportable_roots: HashSet<PathBuf> = HashSet::new();
-    for path in effective_paths {
-        let is_directory = path.is_dir();
-        let index_pos = discovery.insert_or_merge(path, is_directory, disk, project_config)?;
-        if !is_directory {
-            reportable_roots.insert(discovery.indices[index_pos].layout().project_root.clone());
-        } else if let Ok(files) = disk.walk_files(path) {
-            for file_path in files {
-                if Language::from_path(&file_path).is_some() {
-                    let file_index =
-                        discovery.insert_or_merge(&file_path, false, disk, project_config)?;
-                    reportable_roots
-                        .insert(discovery.indices[file_index].layout().project_root.clone());
-                }
-            }
+fn finalize_virtual_report(
+    display_path: &Path,
+    mut code: Vec<Diagnostic>,
+    mut architecture: Result<Vec<Diagnostic>, ArchitectureError>,
+    tracker: &SuppressionTracker,
+) -> VirtualFileReport {
+    if !code.is_empty()
+        && let Ok(ref architecture_diagnostics) = architecture
+    {
+        let disallowed_file_spans: HashSet<SourceSpan> = architecture_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.rule_name == FILE_LEVEL_ARCHITECTURE_SUPPRESSION.name)
+            .map(|diagnostic| diagnostic.location.span)
+            .collect();
+        if !disallowed_file_spans.is_empty() {
+            let only_disallowed =
+                tracker.unexplained_only_disallowed_file_spans(&ARCHITECTURE_RULE_NAMES);
+            code.retain(|diagnostic| {
+                !(diagnostic.rule_name == MISSING_SUPPRESSION_REASON.name
+                    && disallowed_file_spans.contains(&diagnostic.location.span)
+                    && only_disallowed.contains(&diagnostic.location.span))
+            });
         }
     }
-
-    let mut shared_toml_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for index in &discovery.indices {
-        if let Some(ArchitectureSpecSummary {
-            origin: SpecOrigin::Root(spec_root),
-            ..
-        }) = index.architecture_spec_summary()?
-            && spec_root != index.layout().project_root
-        {
-            shared_toml_roots.insert(spec_root.to_path_buf());
-        }
+    rewrite_diagnostic_paths(&mut code, display_path);
+    if let Ok(ref mut diagnostics) = architecture {
+        rewrite_diagnostic_paths(diagnostics, display_path);
     }
-    for shared_root in &shared_toml_roots {
-        if let Ok(files) = disk.walk_files(shared_root) {
-            for file_path in files {
-                if Language::from_path(&file_path).is_some() {
-                    discovery.insert_if_inherits(&file_path, shared_root, disk, project_config)?;
-                }
-            }
-        }
-    }
-    Ok(reportable_roots)
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "ProjectDiscovery<'s> borrows the file source for lifetime 's"
-)]
-fn collect_configured_architecture_files<'s>(
-    configured_indices: &[usize],
-    disk: &'s DiskFileSource,
-    discovery: &mut ProjectDiscovery<'s>,
-) -> Vec<(PathBuf, usize)> {
-    let mut files_to_check: Vec<(PathBuf, usize)> = Vec::new();
-    for &index_pos in configured_indices {
-        let root = discovery.indices[index_pos].layout().project_root.clone();
-        if let Ok(files) = disk.walk_files(&root) {
-            for file_path in files {
-                if Language::from_path(&file_path).is_none() {
-                    continue;
-                }
-                let owning_root = discovery.owning_root_for_file(&file_path, disk);
-                if owning_root == root
-                    && !discovery.indices[index_pos]
-                        .project_config()
-                        .is_test_path(&file_path)
-                {
-                    files_to_check.push((file_path, index_pos));
-                }
-            }
-        }
-    }
-    files_to_check
-}
-
-struct ArchitectureLaneOutcome {
-    diagnostics: Vec<Diagnostic>,
-    suppressed_count: usize,
+    VirtualFileReport { code, architecture }
 }
 
 fn evaluate_architecture_file(
-    file_path: &Path,
+    target: &ArchitectureSourceFile,
     working_dir: Option<&Path>,
     index: &ProjectIndex<'_>,
     context: &ProjectContext<'_>,
-) -> Result<ArchitectureLaneOutcome, UnreadableFile> {
+) -> Result<FilteredDiagnostics, UnreadableFile> {
+    let file_path = &target.path;
     let display_path = working_dir
         .and_then(|dir| file_path.strip_prefix(dir).ok())
         .unwrap_or(file_path);
-    let Some(lang) = Language::from_path(file_path) else {
-        return Ok(ArchitectureLaneOutcome {
-            diagnostics: Vec::new(),
-            suppressed_count: 0,
-        });
-    };
     let source_text = fs::read_to_string(file_path).map_err(|error| UnreadableFile {
         path: display_path.to_path_buf(),
         error,
     })?;
-    let file = ParsedFile::new(&source_text, lang);
+    let file = ParsedFile::new(&source_text, target.language);
     index.seed_from_parsed(file_path, &file);
-    let inline_test_ranges = rust_inline_test_ranges(lang, &file);
+    let inline_test_ranges = rust_inline_test_ranges(target.language, &file);
     let mut tracker = SuppressionTracker::from_file(&file, &source_text);
     let mut outcome = evaluate_architecture_lane(
         file_path,
@@ -726,14 +625,6 @@ fn evaluate_architecture_file(
     Ok(outcome)
 }
 
-fn rust_inline_test_ranges(lang: Language, file: &ParsedFile) -> &[Range<usize>] {
-    if lang == Language::Rust {
-        ast::rust::collect_inline_test_ranges(file)
-    } else {
-        &[]
-    }
-}
-
 fn evaluate_architecture_lane(
     path: &Path,
     file: &ParsedFile,
@@ -741,11 +632,14 @@ fn evaluate_architecture_lane(
     inline_test_ranges: &[Range<usize>],
     tracker: &mut SuppressionTracker,
     only_rules: Option<&[RuleName]>,
-) -> ArchitectureLaneOutcome {
+) -> FilteredDiagnostics {
     let lang = file.lang();
     let wants_unused = only_rules.is_none_or(|rules| rules.contains(&UNUSED_SUPPRESSION.name));
     let wants_audit = wants_unused
-        || only_rules.is_none_or(|rules| rules.contains(&MISSING_SUPPRESSION_REASON.name));
+        || only_rules.is_some_and(|rules| {
+            rules.contains(&MISSING_SUPPRESSION_REASON.name)
+                || rules.contains(&FILE_LEVEL_ARCHITECTURE_SUPPRESSION.name)
+        });
     let mut raw_diagnostics = Vec::new();
     let mut evaluated_rules = HashSet::new();
     for rule in ARCHITECTURE_RULES {
@@ -763,54 +657,42 @@ fn evaluate_architecture_lane(
             inline_test_ranges,
         ));
     }
-    let raw_count = raw_diagnostics.len();
-    let mut diagnostics = tracker.filter_diagnostics(raw_diagnostics);
-    let suppressed_count = raw_count - diagnostics.len();
-    if wants_audit {
-        diagnostics.extend(tracker.audit_for_rules(
-            path,
-            &ARCHITECTURE_RULE_NAMES,
-            &evaluated_rules,
-        ));
-    }
-    ArchitectureLaneOutcome {
-        diagnostics,
-        suppressed_count,
-    }
+    let audit = if wants_audit {
+        RuleAuditScope::Enforce {
+            audited_rules: &ARCHITECTURE_RULE_NAMES,
+            evaluated_rules: &evaluated_rules,
+        }
+    } else {
+        RuleAuditScope::Skip
+    };
+    tracker.filter_and_audit_architecture_rules(path, raw_diagnostics, audit)
 }
 
 fn restrict_code_config(
-    effective_config: &Config,
+    mut effective_config: Config,
     resolved_target: &Path,
     only_rules: Option<&[RuleName]>,
 ) -> Config {
     let Some(rules) = only_rules else {
-        return effective_config.clone();
+        return effective_config;
     };
-    let mut restricted = effective_config.clone();
-    restricted.disabled_rules.extend(
+    effective_config.disabled_rules.extend(
         SUPPRESSION_AUDITS
             .iter()
             .map(|audit| audit.name)
             .filter(|name| !rules.contains(name)),
     );
     let needs_all_code_rules = rules.contains(&UNUSED_SUPPRESSION.name)
-        && restricted.is_rule_enabled_for_path(UNUSED_SUPPRESSION.name, resolved_target);
+        && effective_config.is_rule_enabled_for_path(UNUSED_SUPPRESSION.name, resolved_target);
     if !needs_all_code_rules {
-        restricted.disabled_rules.extend(
+        effective_config.disabled_rules.extend(
             CODE_RULES
                 .iter()
                 .map(|rule| rule.name())
                 .filter(|name| !rules.contains(name)),
         );
     }
-    restricted
-}
-
-fn is_architecture_or_suppression_audit(rule_name: RuleName) -> bool {
-    ARCHITECTURE_RULE_NAMES.contains(rule_name.0)
-        || rule_name == MISSING_SUPPRESSION_REASON.name
-        || rule_name == UNUSED_SUPPRESSION.name
+    effective_config
 }
 
 /// A target file scheduled for static analysis.
@@ -972,10 +854,10 @@ fn lint_file_with_index(
     }
     let mut tracker = SuppressionTracker::from_file(&file, content);
 
-    let inline_test_ranges = if !is_test && lang == Language::Rust {
-        ast::rust::collect_inline_test_ranges(&file)
+    let inline_test_ranges = if is_test {
+        &[]
     } else {
-        &[][..]
+        rust_inline_test_ranges(lang, &file)
     };
     evaluate_code_lane(
         path,
@@ -986,6 +868,14 @@ fn lint_file_with_index(
         project,
         &mut tracker,
     )
+}
+
+fn rust_inline_test_ranges(lang: Language, file: &ParsedFile) -> &[Range<usize>] {
+    if lang == Language::Rust {
+        ast::rust::collect_inline_test_ranges(file)
+    } else {
+        &[]
+    }
 }
 
 fn evaluate_code_lane(
@@ -1116,6 +1006,7 @@ fn filter_diagnostics_by_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_lint::project::ProjectLayout;
     use crate::code_lint::rules;
     use crate::diagnostic::RuleName;
     use crate::rule_declaration::RuleOverrides;
@@ -1723,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lint_virtual_file_evaluates_project_rule_over_disk_project() {
+    fn test_evaluate_virtual_file_evaluates_project_rule_over_disk_project() {
         let temp = tempfile::tempdir().expect("tempdir");
         let service_path = write_protocol_project(temp.path());
         fs::write(&service_path, "# disk version is empty\n").expect("overwrite service");
@@ -1956,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lint_virtual_file_honors_per_file_ignores_for_absolute_target_path() {
+    fn test_evaluate_virtual_file_honors_per_file_ignores_for_absolute_target_path() {
         let temp = tempfile::tempdir().expect("tempdir");
         let service_path = write_protocol_project(temp.path());
         let virtual_content = fs::read_to_string(&service_path).expect("read service.py");

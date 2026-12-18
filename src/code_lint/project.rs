@@ -10,8 +10,9 @@ mod rust;
 #[cfg(test)]
 pub(super) use self::context::discover_project_sources_in;
 pub(super) use self::context::{
-    ArchitectureSpecSummary, DiscoveredProjectSources, SpecOrigin, derive_project_title,
-    discover_project_sources, inherits_config_root, resolve_effective_paths,
+    ArchitectureSourceFile, ArchitectureTargets, DiscoveredProjectSources, ProjectDiscovery,
+    derive_project_title, discover_architecture_targets, discover_project_sources,
+    resolve_effective_paths,
 };
 #[cfg(test)]
 pub(super) use self::foundation::CrossModuleRefFact;

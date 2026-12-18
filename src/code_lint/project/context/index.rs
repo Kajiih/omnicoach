@@ -10,6 +10,7 @@ use crate::code_lint::project::foundation::{
 use crate::code_lint::project::python::PythonIndex;
 use crate::code_lint::project::rust::RustIndex;
 use crate::diagnostic::Language;
+use crate::paths::path_is_within;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
@@ -17,17 +18,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Identity of the architecture declaration governing a [`ProjectIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::code_lint) enum SpecOrigin<'a> {
+pub(super) enum SpecOrigin<'a> {
     /// Supplied via an explicit [`ProjectConfigScope::Explicit`] TOML configuration.
     Explicit,
-    /// Discovered from macro declarations at this crate root or a discovered `.omnicoach.toml` in
-    /// this directory.
-    Root(&'a Path),
+    /// Discovered from in-source Rust `define_architecture!` macros at this crate root.
+    Macro(&'a Path),
+    /// Discovered from a repository `.omnicoach.toml` in this directory.
+    DiscoveredToml(&'a Path),
 }
 
 /// Borrowed identity and component count of a resolved project architecture specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::code_lint) struct ArchitectureSpecSummary<'a> {
+pub(super) struct ArchitectureSpecSummary<'a> {
     /// Origin used to deduplicate shared TOML specifications across sub-packages.
     pub origin: SpecOrigin<'a>,
     /// Number of declared top-level components in the specification.
@@ -89,15 +91,16 @@ impl<'s> ProjectIndex<'s> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProjectTomlError`] if an external `.omnicoach.toml` fails TOML deserialization
-    /// or `[architecture]` validation.
+    /// Returns [`ProjectTomlError`] if an external `.omnicoach.toml` cannot be read, fails TOML
+    /// deserialization, or fails `[architecture]` validation.
     pub(crate) fn discover_with_config(
         anchor: &Path,
         source: &'s dyn FileSource,
         config: &ProjectConfig,
     ) -> Result<Self, ProjectTomlError> {
-        let configured_roots = config.configured_source_roots();
-        let base_layout = ProjectLayout::discover(anchor, source, &configured_roots);
+        // Discover without passing the caller's `source-roots` so nested or unrelated projects
+        // that omit `source-roots` keep inferred roots instead of inheriting the caller's.
+        let base_layout = ProjectLayout::discover(anchor, source, &[]);
         Self::from_layout_and_config(base_layout, source, config)
     }
 
@@ -107,29 +110,39 @@ impl<'s> ProjectIndex<'s> {
     ///
     /// # Errors
     ///
-    /// Returns [`ProjectTomlError`] if an external `.omnicoach.toml` fails TOML deserialization
-    /// or `[architecture]` validation.
-    pub(in crate::code_lint) fn from_layout_and_config(
+    /// Returns [`ProjectTomlError`] if an external `.omnicoach.toml` cannot be read, fails TOML
+    /// deserialization, or fails `[architecture]` validation.
+    pub(super) fn from_layout_and_config(
         base_layout: ProjectLayout,
         source: &'s dyn FileSource,
         config: &ProjectConfig,
     ) -> Result<Self, ProjectTomlError> {
         let is_explicit = config.scope == ProjectConfigScope::Explicit;
-        let external_config_file = find_external_config_file(&base_layout.project_root, source);
+        let external_config_lookup = if is_explicit {
+            ExternalConfigLookup::NotFound
+        } else {
+            find_external_config_file(&base_layout.project_root, source)
+        };
         let applies_to_project = is_explicit
             || config.root_dir.as_deref().map_or_else(
                 || {
                     config.architecture.is_some()
                         || !config.context.source_roots.is_empty()
-                        || external_config_file.is_none()
+                        || !matches!(external_config_lookup, ExternalConfigLookup::Found(_))
                 },
                 |config_root| {
                     let resolved_config_root = base_layout.resolve_query_path(config_root);
                     base_layout.project_root == resolved_config_root
-                        || (base_layout.project_root.starts_with(&resolved_config_root)
-                            && external_config_file.as_ref().is_none_or(|external_path| {
-                                external_path.parent() == Some(resolved_config_root.as_path())
-                            }))
+                        || (path_is_within(&base_layout.project_root, &resolved_config_root)
+                            && match &external_config_lookup {
+                                ExternalConfigLookup::Found(external_path) => {
+                                    external_path.parent() == Some(resolved_config_root.as_path())
+                                }
+                                ExternalConfigLookup::VcsBoundary(boundary) => {
+                                    path_is_within(&resolved_config_root, boundary)
+                                }
+                                ExternalConfigLookup::NotFound => true,
+                            })
                 },
             );
         if applies_to_project {
@@ -139,7 +152,7 @@ impl<'s> ProjectIndex<'s> {
                 |root| base_layout.resolve_query_path(root),
             );
             let anchored_root =
-                if is_explicit && !base_layout.project_root.starts_with(&resolved_root) {
+                if is_explicit && !path_is_within(&base_layout.project_root, &resolved_root) {
                     base_layout.project_root.clone()
                 } else {
                     resolved_root
@@ -149,21 +162,13 @@ impl<'s> ProjectIndex<'s> {
             let layout = base_layout.with_configured_roots(&configured_roots);
             return Ok(Self::new(layout, source).with_project_config(effective_config));
         }
-        let Some(external_config_path) = external_config_file else {
-            let default_config = ProjectConfig {
-                root_dir: Some(base_layout.project_root.clone()),
-                ..ProjectConfig::default()
-            };
-            return Ok(Self::new(base_layout, source).with_project_config(default_config));
+        let ExternalConfigLookup::Found(external_config_path) = external_config_lookup else {
+            return Ok(Self::new(base_layout, source));
         };
         let content = match source.read_to_string(&external_config_path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let default_config = ProjectConfig {
-                    root_dir: Some(base_layout.project_root.clone()),
-                    ..ProjectConfig::default()
-                };
-                return Ok(Self::new(base_layout, source).with_project_config(default_config));
+                return Ok(Self::new(base_layout, source));
             }
             Err(error) => {
                 return Err(ProjectTomlError::Io {
@@ -184,19 +189,19 @@ impl<'s> ProjectIndex<'s> {
 
     /// Project layout used by this index.
     #[must_use]
-    pub(in crate::code_lint) const fn layout(&self) -> &ProjectLayout {
+    pub(super) const fn layout(&self) -> &ProjectLayout {
         &self.layout
     }
 
     /// Rule-registry-independent project configuration resolved for this index.
     #[must_use]
-    pub(in crate::code_lint) const fn project_config(&self) -> &ProjectConfig {
+    pub(super) const fn project_config(&self) -> &ProjectConfig {
         &self.project_config
     }
 
     /// Merges additional inferred source roots from `other` discovered inside the same
     /// `project_root` when source roots were not explicitly configured.
-    pub(in crate::code_lint) fn merge_discovered_layout(&mut self, other: &ProjectLayout) {
+    pub(super) fn merge_discovered_layout(&mut self, other: &ProjectLayout) {
         if !self.project_config.has_configured_source_roots() {
             self.python.merge_source_roots(&other.python.source_roots);
             self.layout.python.clone_from(self.python.layout());
@@ -248,8 +253,8 @@ impl<'s> ProjectIndex<'s> {
     /// # Errors
     ///
     /// Returns [`ArchitectureError`] if both `.omnicoach.toml` `[[architecture.components]]` and
-    /// Rust `define_architecture!` exist, if `define_architecture!` fails to parse, or if DAG
-    /// validation fails.
+    /// Rust `define_architecture!` exist, if `define_architecture!` fails to parse, if a
+    /// declaration or Rust source file cannot be read, or if DAG validation fails.
     pub(super) fn try_architecture_spec(
         &self,
     ) -> Result<Option<&ArchitectureSpec>, ArchitectureError> {
@@ -272,27 +277,77 @@ impl<'s> ProjectIndex<'s> {
             .map_err(Clone::clone)
     }
 
+    /// Cheap pre-parse check for whether `path` with `lang` could be governed by an architecture
+    /// specification in this project, skipping test files, Rust files outside the primary source
+    /// root, and non-Rust files when no non-empty TOML `[architecture]` block is configured.
+    #[must_use]
+    pub(in crate::code_lint) fn may_apply_architecture_to_file(
+        &self,
+        path: &Path,
+        lang: Language,
+    ) -> bool {
+        let full_path = self.layout.resolve_query_path(path);
+        let has_toml_components = self
+            .project_config
+            .architecture
+            .as_ref()
+            .is_some_and(|config| !config.components.is_empty());
+        self.is_architecture_source_file(&full_path, lang, !has_toml_components)
+    }
+
+    /// Returns whether this project declares an active architecture specification.
+    ///
+    /// Callers evaluating a single file should check [`Self::may_apply_architecture_to_file`]
+    /// first to avoid scanning `src/` for files outside the architecture scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchitectureError`] if architecture declarations conflict or fail validation/I/O.
+    pub(in crate::code_lint) fn has_architecture_spec(&self) -> Result<bool, ArchitectureError> {
+        self.try_architecture_spec().map(|spec| spec.is_some())
+    }
+
+    /// Returns whether `full_path` (already resolved against [`Self::layout`]) is a production
+    /// file in the language- and source-root scope governed by an architecture specification.
+    #[must_use]
+    pub(super) fn is_architecture_source_file(
+        &self,
+        full_path: &Path,
+        lang: Language,
+        is_macro: bool,
+    ) -> bool {
+        if is_macro && lang != Language::Rust {
+            return false;
+        }
+        !(self.project_config.is_test_path(full_path)
+            || self.layout.is_outside_primary_source_root(
+                &self.layout.project_root,
+                full_path,
+                lang,
+            ))
+    }
+
     /// Returns the borrowed origin and component count of this project's resolved
     /// [`ArchitectureSpec`], or `None` when the project declares no architecture.
     ///
-    /// Macro-declared specifications always report [`SpecOrigin::Root`] at `layout.project_root`
+    /// Macro-declared specifications always report [`SpecOrigin::Macro`] at `layout.project_root`
     /// even when an explicit `--config` without `[architecture]` is passed.
     ///
     /// # Errors
     ///
     /// Returns [`ArchitectureError`] if architecture declarations conflict or fail validation/I/O.
-    pub(in crate::code_lint) fn architecture_spec_summary(
+    pub(super) fn architecture_spec_summary(
         &self,
     ) -> Result<Option<ArchitectureSpecSummary<'_>>, ArchitectureError> {
         let Some(spec) = self.try_architecture_spec()? else {
             return Ok(None);
         };
         let origin = if spec.from_macro_declarations {
-            SpecOrigin::Root(&self.layout.project_root)
+            SpecOrigin::Macro(&self.layout.project_root)
         } else if self.project_config.scope == ProjectConfigScope::Explicit {
             SpecOrigin::Explicit
         } else {
-            SpecOrigin::Root(
+            SpecOrigin::DiscoveredToml(
                 self.project_config
                     .root_dir
                     .as_deref()
@@ -364,13 +419,16 @@ impl<'s> ProjectIndex<'s> {
 /// Synthetic in-memory configurations without a backing `.omnicoach.toml` file in `source`
 /// intentionally return `false`.
 #[must_use]
-pub(in crate::code_lint) fn inherits_config_root(
+pub(super) fn inherits_config_root(
     project_root: &Path,
     config_root: &Path,
     source: &dyn FileSource,
 ) -> bool {
     let expected = config_root.join(CONFIG_FILE_NAME);
-    find_external_config_file(project_root, source).as_deref() == Some(expected.as_path())
+    matches!(
+        find_external_config_file(project_root, source),
+        ExternalConfigLookup::Found(path) if path == expected
+    )
 }
 
 fn resolve_workspace_architecture_spec(
@@ -390,19 +448,26 @@ fn resolve_workspace_architecture_spec(
     }
 }
 
-fn find_external_config_file(start_dir: &Path, source: &dyn FileSource) -> Option<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalConfigLookup {
+    Found(PathBuf),
+    VcsBoundary(PathBuf),
+    NotFound,
+}
+
+fn find_external_config_file(start_dir: &Path, source: &dyn FileSource) -> ExternalConfigLookup {
     let mut current = Some(start_dir);
     while let Some(directory) = current {
         let candidate = directory.join(CONFIG_FILE_NAME);
         if source.is_file(&candidate) {
-            return Some(candidate);
+            return ExternalConfigLookup::Found(candidate);
         }
         if is_vcs_boundary(directory, source) {
-            break;
+            return ExternalConfigLookup::VcsBoundary(directory.to_path_buf());
         }
         current = directory.parent();
     }
-    None
+    ExternalConfigLookup::NotFound
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -888,7 +953,7 @@ mod tests {
 
         assert_eq!(
             find_external_config_file(&outer.join("worktree/pkg"), &source),
-            None
+            ExternalConfigLookup::VcsBoundary(outer.join("worktree"))
         );
     }
 
@@ -1017,5 +1082,130 @@ mod tests {
 
         assert_eq!(error, expected);
         assert_eq!(index.architecture_error(), Some(&expected));
+    }
+
+    #[test]
+    fn explicit_config_overrides_closer_omnicoach_toml() {
+        let root = Path::new(MemoryFileSource::VIRTUAL_ROOT);
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("pyproject.toml", "[project]\nname = \"root\"\n"),
+                ("packages/sub/pyproject.toml", "[project]\nname = \"sub\"\n"),
+                (
+                    "packages/sub/.omnicoach.toml",
+                    indoc::indoc! {r#"
+                        [[architecture.components]]
+                        name = "SubOnly"
+                        roots = ["sub"]
+                    "#},
+                ),
+            ],
+        );
+        let mut explicit = ProjectConfig::from_toml_str(indoc::indoc! {r#"
+            [[architecture.components]]
+            name = "RootOverride"
+            roots = ["sub"]
+        "#})
+        .unwrap();
+        explicit.root_dir = Some(root.to_path_buf());
+        explicit.scope = ProjectConfigScope::Explicit;
+
+        let index =
+            ProjectIndex::discover_with_config(&root.join("packages/sub"), &source, &explicit)
+                .expect("explicit config should ignore closer file");
+        let spec = index.architecture_spec().expect("active spec");
+        assert_eq!(spec.components.len(), 1);
+        assert_eq!(spec.components[0].name, "RootOverride");
+        assert_eq!(index.project_config().root_dir.as_deref(), Some(root),);
+    }
+
+    #[test]
+    fn unreadable_external_omnicoach_toml_returns_project_toml_io_error() {
+        use crate::code_lint::project::foundation::DiskFileSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let nested = temp.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let config_path = nested.join(".omnicoach.toml");
+        std::fs::write(&config_path, [0xff_u8, 0xfe_u8]).unwrap();
+        let outer = ProjectConfig {
+            root_dir: Some(temp.path().to_path_buf()),
+            ..ProjectConfig::default()
+        };
+
+        let error = ProjectIndex::discover_with_config(&nested, &DiskFileSource, &outer).err();
+        assert!(matches!(error, Some(ProjectTomlError::Io { path, .. }) if path == config_path));
+    }
+
+    #[test]
+    fn outer_discovered_config_does_not_cross_nested_vcs_boundary() {
+        let outer = Path::new("/outer");
+        let source = MemoryFileSource::from_relative_files(
+            outer,
+            &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                (
+                    ".omnicoach.toml",
+                    indoc::indoc! {r#"
+                        [[architecture.components]]
+                        name = "Outer"
+                        roots = ["outer_pkg"]
+                    "#},
+                ),
+                ("sub/.git/HEAD", "ref: refs/heads/main\n"),
+                ("sub/app.py", "value = 1\n"),
+                ("same_repo/app.py", "value = 1\n"),
+            ],
+        );
+        let mut outer_config = ProjectConfig::from_toml_str(indoc::indoc! {r#"
+            [[architecture.components]]
+            name = "Outer"
+            roots = ["outer_pkg"]
+        "#})
+        .unwrap();
+        outer_config.root_dir = Some(outer.to_path_buf());
+
+        let nested_repo_index =
+            ProjectIndex::discover_with_config(&outer.join("sub"), &source, &outer_config).unwrap();
+        let same_repo_index =
+            ProjectIndex::discover_with_config(&outer.join("same_repo"), &source, &outer_config)
+                .unwrap();
+
+        assert!(nested_repo_index.architecture_spec().is_none());
+        assert!(same_repo_index.architecture_spec().is_some());
+    }
+
+    #[test]
+    fn has_architecture_for_file_skips_outside_primary_root_and_non_rust_on_macro_crate() {
+        let root = Path::new(MemoryFileSource::VIRTUAL_ROOT);
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+                ("src/lib.rs", "pub mod architecture;\n"),
+                (
+                    "src/architecture.rs",
+                    indoc::indoc! {r"
+                        architecture_component!(Architecture);
+                        define_architecture! {
+                            Architecture => [],
+                        }
+                    "},
+                ),
+                ("build.rs", "fn main() {}\n"),
+                ("scripts/helper.py", "value = 1\n"),
+            ],
+        );
+        let index =
+            ProjectIndex::discover_with_config(root, &source, &ProjectConfig::default()).unwrap();
+
+        assert!(!index.may_apply_architecture_to_file(&root.join("build.rs"), Language::Rust));
+        assert!(
+            !index
+                .may_apply_architecture_to_file(&root.join("scripts/helper.py"), Language::Python)
+        );
+        assert!(index.may_apply_architecture_to_file(&root.join("src/lib.rs"), Language::Rust));
+        assert!(index.has_architecture_spec().unwrap());
     }
 }

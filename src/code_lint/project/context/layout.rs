@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct ProjectLayout {
     /// Nearest directory containing `.omnicoach.toml`, `pyproject.toml`, or `Cargo.toml`
     /// (falling back to the starting directory).
-    pub(in crate::code_lint) project_root: PathBuf,
+    pub(super) project_root: PathBuf,
     /// Python source-root layout and module-path resolver.
     pub(super) python: PythonLayout,
     /// Rust crate source-root layout and module-path resolver.

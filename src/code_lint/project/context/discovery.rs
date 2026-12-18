@@ -1,15 +1,18 @@
 //! Project source discovery and multi-file `ProjectFacts` dispatch.
 
-use super::index::ProjectIndex;
+use super::index::{ArchitectureSpecSummary, ProjectIndex, SpecOrigin, inherits_config_root};
 use super::layout::ProjectLayout;
 use crate::code_lint::project::foundation::{
     ArchitectureError, DiskFileSource, FileSource, ProjectConfig, ProjectFacts, ProjectGraphScope,
-    ProjectSourceFile, normalize_relative_path,
+    ProjectSourceFile, ProjectTomlError, normalize_relative_path,
 };
 use crate::code_lint::project::python::collect_python_project_facts;
 use crate::code_lint::project::rust::collect_rust_project_facts;
 use crate::diagnostic::Language;
 use crate::paths::resolve_against_cwd;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Discovered source files paired with the shared [`ProjectIndex`] governing their repository.
@@ -129,23 +132,422 @@ pub(in crate::code_lint) fn discover_project_sources_in<'s>(
 pub(in crate::code_lint) fn resolve_effective_paths(
     paths: &[PathBuf],
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let effective = if paths.is_empty() {
-        vec![PathBuf::from(".")]
-    } else {
-        paths.to_vec()
-    };
-    for path in &effective {
-        if !DiskFileSource.is_file(path) && !DiskFileSource.is_dir(path) {
-            anyhow::bail!("Path does not exist: {}", path.display());
+    resolve_effective_paths_in(paths, &DiskFileSource)
+}
+
+/// Memoized per-directory project discovery shared across multi-file `code` and `arch` runs.
+///
+/// Always discovers base layouts without the caller's `source-roots` so nested or unrelated
+/// projects omitting `source-roots` keep inferred roots; [`ProjectIndex::from_layout_and_config`]
+/// applies configured `source-roots` only when the governing config specifies them.
+pub(in crate::code_lint) struct ProjectDiscovery<'s> {
+    source: &'s dyn FileSource,
+    working_dir: Option<PathBuf>,
+    indices: Vec<ProjectIndex<'s>>,
+    directory_to_root: HashMap<PathBuf, CachedDirectory>,
+    root_to_index: HashMap<PathBuf, usize>,
+}
+
+impl<'s> ProjectDiscovery<'s> {
+    /// Creates an empty discovery cache backed by `source`.
+    #[must_use]
+    pub(in crate::code_lint) fn new(source: &'s dyn FileSource) -> Self {
+        Self {
+            working_dir: source.current_dir(),
+            source,
+            indices: Vec::new(),
+            directory_to_root: HashMap::new(),
+            root_to_index: HashMap::new(),
         }
     }
-    Ok(effective)
+
+    /// Resolves `anchor`'s enclosing project, inserting a new [`ProjectIndex`] or merging the
+    /// newly discovered layout into the existing one, and returns its index in [`Self::indices`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectTomlError`] if an external `.omnicoach.toml` cannot be read or parsed.
+    pub(in crate::code_lint) fn insert_or_merge(
+        &mut self,
+        anchor: &Path,
+        config: &ProjectConfig,
+    ) -> Result<usize, ProjectTomlError> {
+        let is_directory = self.source.is_dir(anchor);
+        self.insert_or_merge_with_kind(anchor, is_directory, config)
+    }
+
+    /// Consumes the discovery cache and returns the resolved [`ProjectIndex`] entries in insertion
+    /// order.
+    #[must_use]
+    pub(in crate::code_lint) fn into_indices(self) -> Vec<ProjectIndex<'s>> {
+        self.indices
+    }
+
+    fn insert_or_merge_with_kind(
+        &mut self,
+        anchor: &Path,
+        is_directory: bool,
+        config: &ProjectConfig,
+    ) -> Result<usize, ProjectTomlError> {
+        let resolved = self.resolve_and_merge_root_with_layout(anchor, is_directory);
+        self.ensure_indexed(anchor, resolved, config)
+    }
+
+    fn insert_if_inherits(
+        &mut self,
+        file_path: &Path,
+        shared_root: &Path,
+        config: &ProjectConfig,
+        rejected_roots: &mut HashSet<PathBuf>,
+    ) -> Result<(), ProjectTomlError> {
+        let resolved = self.resolve_and_merge_root_with_layout(file_path, false);
+        if self.root_to_index.contains_key(&resolved.project_root)
+            || rejected_roots.contains(&resolved.project_root)
+        {
+            return Ok(());
+        }
+        if !inherits_config_root(&resolved.project_root, shared_root, self.source) {
+            rejected_roots.insert(resolved.project_root);
+            return Ok(());
+        }
+        let _ = self.ensure_indexed(file_path, resolved, config)?;
+        Ok(())
+    }
+
+    fn ensure_indexed(
+        &mut self,
+        anchor: &Path,
+        resolved: ResolvedRoot,
+        config: &ProjectConfig,
+    ) -> Result<usize, ProjectTomlError> {
+        if let Some(&existing_pos) = self.root_to_index.get(&resolved.project_root) {
+            return Ok(existing_pos);
+        }
+        let layout = resolved
+            .unindexed_layout
+            .unwrap_or_else(|| ProjectLayout::discover(anchor, self.source, &[]));
+        let new_pos = self.push_index(resolved.project_root.clone(), layout, config)?;
+        self.directory_to_root.insert(
+            resolved.cache_key,
+            CachedDirectory {
+                project_root: resolved.project_root,
+                merged: true,
+            },
+        );
+        Ok(new_pos)
+    }
+
+    fn resolve_and_merge_root_with_layout(
+        &mut self,
+        anchor: &Path,
+        is_directory: bool,
+    ) -> ResolvedRoot {
+        let directory = if is_directory {
+            anchor
+        } else {
+            anchor
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
+        let cache_key = resolve_against_cwd(directory, self.working_dir.as_deref());
+        if let Some(cached) = self.directory_to_root.get(&cache_key)
+            && (cached.merged || !self.root_to_index.contains_key(&cached.project_root))
+        {
+            return ResolvedRoot {
+                cache_key,
+                project_root: cached.project_root.clone(),
+                unindexed_layout: None,
+            };
+        }
+        let base_layout = ProjectLayout::discover(anchor, self.source, &[]);
+        let project_root = base_layout.project_root.clone();
+        let (merged, unindexed_layout) =
+            if let Some(&existing_pos) = self.root_to_index.get(&project_root) {
+                self.indices[existing_pos].merge_discovered_layout(&base_layout);
+                (true, None)
+            } else {
+                (false, Some(base_layout))
+            };
+        self.directory_to_root.insert(
+            cache_key.clone(),
+            CachedDirectory {
+                project_root: project_root.clone(),
+                merged,
+            },
+        );
+        ResolvedRoot {
+            cache_key,
+            project_root,
+            unindexed_layout,
+        }
+    }
+
+    fn push_index(
+        &mut self,
+        project_root: PathBuf,
+        layout: ProjectLayout,
+        config: &ProjectConfig,
+    ) -> Result<usize, ProjectTomlError> {
+        let new_pos = self.indices.len();
+        self.indices.push(ProjectIndex::from_layout_and_config(
+            layout,
+            self.source,
+            config,
+        )?);
+        self.root_to_index.insert(project_root, new_pos);
+        Ok(new_pos)
+    }
+}
+
+/// A single production source file scheduled for architectural conformance checking.
+#[derive(Debug, Clone)]
+pub(in crate::code_lint) struct ArchitectureSourceFile {
+    /// Source file path as returned by the underlying [`FileSource`].
+    pub path: PathBuf,
+    /// Detected source language.
+    pub language: Language,
+    /// Position of the owning [`ProjectIndex`] inside [`ArchitectureTargets::indices`].
+    pub index_position: usize,
+}
+
+/// All projects and disjoint production source files resolved for a whole-project `arch` check.
+pub(in crate::code_lint) struct ArchitectureTargets<'s> {
+    /// Frozen project indices (one per distinct discovered project root).
+    pub indices: Vec<ProjectIndex<'s>>,
+    /// Disjoint production source files owned by configured projects, with layouts already merged.
+    pub files: Vec<ArchitectureSourceFile>,
+    /// Number of distinct architecture specifications discovered (shared TOMLs counted once).
+    pub project_count: usize,
+    /// Sum of declared components across those distinct specifications.
+    pub component_count: usize,
+    /// Sorted roots directly owning at least one source file (or explicit file target) with no
+    /// architecture specification.
+    pub unconfigured_roots: Vec<PathBuf>,
+}
+
+/// Resolves every project enclosing or nested beneath `paths` (defaulting to `"."` when empty),
+/// expands sibling sub-packages inheriting any discovered `.omnicoach.toml`, and collects disjoint
+/// production source files using [`DiskFileSource`].
+///
+/// # Errors
+///
+/// Returns an error if a path does not exist, a directory traversal fails, an external
+/// `.omnicoach.toml` cannot be read or parsed, or an architecture declaration conflicts or fails
+/// validation/I/O.
+pub(in crate::code_lint) fn discover_architecture_targets(
+    paths: &[PathBuf],
+    config: &ProjectConfig,
+) -> anyhow::Result<ArchitectureTargets<'static>> {
+    discover_architecture_targets_in(paths, &DiskFileSource, config)
 }
 
 /// Derives a human-readable project title from `paths` (falling back to the current directory name).
 #[must_use]
 pub(in crate::code_lint) fn derive_project_title(paths: &[PathBuf]) -> String {
     derive_project_title_with_cwd(paths, DiskFileSource.current_dir().as_deref())
+}
+
+struct CachedDirectory {
+    project_root: PathBuf,
+    merged: bool,
+}
+
+struct ResolvedRoot {
+    cache_key: PathBuf,
+    project_root: PathBuf,
+    unindexed_layout: Option<ProjectLayout>,
+}
+
+fn discover_architecture_targets_in<'s>(
+    paths: &[PathBuf],
+    source: &'s dyn FileSource,
+    config: &ProjectConfig,
+) -> anyhow::Result<ArchitectureTargets<'s>> {
+    let effective_paths = resolve_effective_paths_in(paths, source)?;
+    let mut discovery = ProjectDiscovery::new(source);
+    let working_dir = discovery.working_dir.clone();
+    let mut walked_cache: HashMap<PathBuf, Vec<SourceEntry>> = HashMap::new();
+    let mut reportable_roots: HashSet<PathBuf> = HashSet::new();
+
+    for path in &effective_paths {
+        let is_directory = source.is_dir(path);
+        let index_pos = discovery.insert_or_merge_with_kind(path, is_directory, config)?;
+        if !is_directory {
+            reportable_roots.insert(discovery.indices[index_pos].layout().project_root.clone());
+            continue;
+        }
+        let entries =
+            walk_source_files_cached(path, source, working_dir.as_deref(), &mut walked_cache)?;
+        for entry in entries {
+            let file_index = discovery.insert_or_merge_with_kind(&entry.path, false, config)?;
+            reportable_roots.insert(discovery.indices[file_index].layout().project_root.clone());
+        }
+    }
+
+    let discovered_toml_roots: BTreeSet<PathBuf> =
+        collect_discovered_toml_roots(&discovery.indices)?;
+    for shared_root in &discovered_toml_roots {
+        let resolved_shared = resolve_against_cwd(shared_root, working_dir.as_deref());
+        if walked_cache.contains_key(&resolved_shared) {
+            continue;
+        }
+        let entries = walk_source_files_cached(
+            shared_root,
+            source,
+            working_dir.as_deref(),
+            &mut walked_cache,
+        )?;
+        let mut rejected_roots: HashSet<PathBuf> = HashSet::new();
+        for entry in entries {
+            discovery.insert_if_inherits(&entry.path, shared_root, config, &mut rejected_roots)?;
+        }
+    }
+
+    let mut configured_projects: Vec<ConfiguredProject> = Vec::new();
+    let mut unconfigured_roots: Vec<PathBuf> = Vec::new();
+    let (project_count, component_count) = {
+        let mut spec_counts: BTreeMap<SpecOrigin<'_>, usize> = BTreeMap::new();
+        for (index_position, index) in discovery.indices.iter().enumerate() {
+            if let Some(ArchitectureSpecSummary {
+                origin,
+                component_count,
+            }) = index.architecture_spec_summary()?
+            {
+                configured_projects.push(ConfiguredProject {
+                    index_position,
+                    is_macro: matches!(origin, SpecOrigin::Macro(_)),
+                });
+                spec_counts.insert(origin, component_count);
+            } else {
+                let root = &index.layout().project_root;
+                if reportable_roots.contains(root) {
+                    unconfigured_roots.push(root.clone());
+                }
+            }
+        }
+        (spec_counts.len(), spec_counts.values().sum())
+    };
+
+    let files = collect_configured_architecture_files(
+        &configured_projects,
+        source,
+        working_dir.as_deref(),
+        &mut discovery,
+        &mut walked_cache,
+    )?;
+    unconfigured_roots.sort();
+    Ok(ArchitectureTargets {
+        indices: discovery.into_indices(),
+        files,
+        project_count,
+        component_count,
+        unconfigured_roots,
+    })
+}
+
+fn resolve_effective_paths_in(
+    paths: &[PathBuf],
+    source: &dyn FileSource,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let effective = if paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        paths.to_vec()
+    };
+    for path in &effective {
+        if !source.is_file(path) && !source.is_dir(path) {
+            anyhow::bail!("Path does not exist: {}", path.display());
+        }
+    }
+    Ok(effective)
+}
+
+#[derive(Clone)]
+struct SourceEntry {
+    path: PathBuf,
+    language: Language,
+}
+
+struct ConfiguredProject {
+    index_position: usize,
+    is_macro: bool,
+}
+
+fn collect_discovered_toml_roots(
+    indices: &[ProjectIndex<'_>],
+) -> Result<BTreeSet<PathBuf>, ArchitectureError> {
+    let mut roots = BTreeSet::new();
+    for index in indices {
+        if let Some(ArchitectureSpecSummary {
+            origin: SpecOrigin::DiscoveredToml(spec_root),
+            ..
+        }) = index.architecture_spec_summary()?
+        {
+            roots.insert(spec_root.to_path_buf());
+        }
+    }
+    Ok(roots)
+}
+
+fn collect_configured_architecture_files(
+    configured_projects: &[ConfiguredProject],
+    source: &dyn FileSource,
+    working_dir: Option<&Path>,
+    discovery: &mut ProjectDiscovery<'_>,
+    walked_cache: &mut HashMap<PathBuf, Vec<SourceEntry>>,
+) -> io::Result<Vec<ArchitectureSourceFile>> {
+    let mut files = Vec::new();
+    for project in configured_projects {
+        let root = discovery.indices[project.index_position]
+            .layout()
+            .project_root
+            .clone();
+        let entries = walk_source_files_cached(&root, source, working_dir, walked_cache)?;
+        for entry in entries {
+            if project.is_macro && entry.language != Language::Rust {
+                continue;
+            }
+            let owning_root = discovery
+                .resolve_and_merge_root_with_layout(&entry.path, false)
+                .project_root;
+            let index = &discovery.indices[project.index_position];
+            let full_path = index.layout().resolve_query_path(&entry.path);
+            if owning_root == root
+                && index.is_architecture_source_file(&full_path, entry.language, project.is_macro)
+            {
+                files.push(ArchitectureSourceFile {
+                    path: entry.path.clone(),
+                    language: entry.language,
+                    index_position: project.index_position,
+                });
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn walk_source_files_cached<'c>(
+    directory: &Path,
+    source: &dyn FileSource,
+    working_dir: Option<&Path>,
+    cache: &'c mut HashMap<PathBuf, Vec<SourceEntry>>,
+) -> io::Result<&'c [SourceEntry]> {
+    let key = resolve_against_cwd(directory, working_dir);
+    match cache.entry(key) {
+        Entry::Occupied(entry) => Ok(entry.into_mut().as_slice()),
+        Entry::Vacant(entry) => {
+            let entries: Vec<SourceEntry> = source
+                .walk_files_strict(directory)?
+                .into_iter()
+                .filter_map(|path| {
+                    let language = Language::from_path(&path)?;
+                    Some(SourceEntry { path, language })
+                })
+                .collect();
+            Ok(entry.insert(entries).as_slice())
+        }
+    }
 }
 
 fn derive_project_title_with_cwd(paths: &[PathBuf], current_dir: Option<&Path>) -> String {
@@ -965,11 +1367,11 @@ mod tests {
     fn collect_rust_project_facts_preseeds_index_without_rereading_files() {
         struct CountingFileSource {
             inner: MemoryFileSource,
-            reads: std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+            reads: std::sync::Mutex<HashMap<PathBuf, usize>>,
         }
 
         impl FileSource for CountingFileSource {
-            fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
                 let result = self.inner.read_to_string(path);
                 if result.is_ok() {
                     *self
@@ -990,7 +1392,7 @@ mod tests {
                 self.inner.is_dir(path)
             }
 
-            fn read_dir(&self, directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+            fn read_dir(&self, directory: &Path) -> io::Result<Vec<PathBuf>> {
                 self.inner.read_dir(directory)
             }
 
@@ -1038,7 +1440,7 @@ mod tests {
                     ),
                 ],
             ),
-            reads: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reads: std::sync::Mutex::new(HashMap::new()),
         };
 
         let discovered = discover_project_sources_in(
@@ -1099,5 +1501,72 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn rejected_outer_shared_root_still_merges_inferred_python_source_roots_for_inner_root() {
+        let root = PathBuf::from(MemoryFileSource::VIRTUAL_ROOT);
+        let source = MemoryFileSource::from_relative_files(
+            &root,
+            &[
+                (
+                    ".omnicoach.toml",
+                    indoc::indoc! {r#"
+                        [[architecture.components]]
+                        name = "Root"
+                        roots = ["root_pkg"]
+                    "#},
+                ),
+                ("root_pkg/__init__.py", "value = 1\n"),
+                (
+                    "nested/.omnicoach.toml",
+                    indoc::indoc! {r#"
+                        [[architecture.components]]
+                        name = "Other"
+                        roots = ["other_pkg"]
+
+                        [[architecture.components]]
+                        name = "Alpha"
+                        roots = ["alpha_pkg"]
+
+                        [[architecture.components]]
+                        name = "Beta"
+                        roots = ["beta_pkg"]
+                    "#},
+                ),
+                (
+                    "nested/other/pyproject.toml",
+                    "[project]\nname = \"other\"\n",
+                ),
+                ("nested/other/src/other_pkg/__init__.py", "value = 1\n"),
+                ("nested/sub/pyproject.toml", "[project]\nname = \"sub\"\n"),
+                ("nested/sub/alpha/src/alpha_pkg/__init__.py", "value = 1\n"),
+                (
+                    "nested/sub/beta/src/beta_pkg/__init__.py",
+                    "from alpha_pkg import value\n",
+                ),
+            ],
+        );
+
+        let targets = discover_architecture_targets_in(
+            &[
+                root.join("root_pkg/__init__.py"),
+                root.join("nested/other/src/other_pkg/__init__.py"),
+            ],
+            &source,
+            &ProjectConfig::default(),
+        )
+        .expect("discover nested architecture targets");
+        let sub_root = root.join("nested/sub");
+        let sub_index = targets
+            .indices
+            .iter()
+            .find(|index| index.layout().project_root == sub_root)
+            .expect("nested/sub should be indexed under inner shared root");
+        let source_roots = &sub_index.layout().python.source_roots;
+
+        assert!(source_roots.contains(&root.join("nested/sub/alpha/src")));
+        assert!(source_roots.contains(&root.join("nested/sub/beta/src")));
+        assert_eq!(targets.project_count, 2);
     }
 }

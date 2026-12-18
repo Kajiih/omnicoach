@@ -72,18 +72,40 @@ fn isolated_xdg_config_home() -> &'static std::path::Path {
         .path()
 }
 
-fn run_cli(args: &[&str], current_dir: Option<&std::path::Path>) -> String {
-    let mut cmd = Command::cargo_bin(BIN_NAME).unwrap();
-    cmd.args(args);
-    cmd.env("XDG_CONFIG_HOME", isolated_xdg_config_home());
-    if let Some(dir) = current_dir {
-        cmd.current_dir(dir);
-    }
-    let output = cmd.output().unwrap();
-    let status = output.status;
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+struct CliOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
 
+fn run_cli_output_with_config_home(
+    args: &[&str],
+    current_dir: Option<&std::path::Path>,
+    config_home: &std::path::Path,
+) -> CliOutput {
+    let mut command = Command::cargo_bin(BIN_NAME).unwrap();
+    command.args(args).env("XDG_CONFIG_HOME", config_home);
+    if let Some(dir) = current_dir {
+        command.current_dir(dir);
+    }
+    let output = command.output().unwrap();
+    CliOutput {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        stderr: String::from_utf8(output.stderr)
+            .unwrap()
+            .replace("\r\n", "\n"),
+    }
+}
+
+fn run_cli_output(args: &[&str], current_dir: &std::path::Path) -> CliOutput {
+    run_cli_output_with_config_home(args, Some(current_dir), isolated_xdg_config_home())
+}
+
+fn run_cli(args: &[&str], current_dir: Option<&std::path::Path>) -> String {
+    let output = run_cli_output_with_config_home(args, current_dir, isolated_xdg_config_home());
     let combined = formatdoc! {"
         --- exit code ---
         {}
@@ -91,27 +113,28 @@ fn run_cli(args: &[&str], current_dir: Option<&std::path::Path>) -> String {
         {}
         --- stderr ---
         {}",
-        status.code().unwrap_or(-1),
-        stdout,
-        stderr
+        output.code,
+        output.stdout,
+        output.stderr
     };
 
-    // Normalize Windows CRLF line endings and .exe binary suffix in Usage output
-    combined.replace("\r\n", "\n").replace(
+    // Normalize .exe binary suffix in Usage output
+    combined.replace(
         &format!("{BIN_NAME}{}", std::env::consts::EXE_SUFFIX),
         BIN_NAME,
     )
 }
 
-fn run_hook_stdin(
+fn run_hook_stdin_with_config_home(
     event_arg: &str,
     stdin_payload: &str,
     current_dir: Option<&std::path::Path>,
+    config_home: &std::path::Path,
 ) -> String {
     let mut command = Command::cargo_bin(BIN_NAME).unwrap();
     command
         .args(["hook", "antigravity", event_arg])
-        .env("XDG_CONFIG_HOME", isolated_xdg_config_home())
+        .env("XDG_CONFIG_HOME", config_home)
         .write_stdin(stdin_payload);
     if let Some(dir) = current_dir {
         command.current_dir(dir);
@@ -123,6 +146,19 @@ fn run_hook_stdin(
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+fn run_hook_stdin(
+    event_arg: &str,
+    stdin_payload: &str,
+    current_dir: Option<&std::path::Path>,
+) -> String {
+    run_hook_stdin_with_config_home(
+        event_arg,
+        stdin_payload,
+        current_dir,
+        isolated_xdg_config_home(),
+    )
 }
 
 fn run_pre_tool_use_hook(
@@ -1620,30 +1656,6 @@ fn run_jj_in(directory: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-struct CliOutput {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_cli_output(args: &[&str], current_dir: &std::path::Path) -> CliOutput {
-    let mut command = Command::cargo_bin(BIN_NAME).unwrap();
-    command
-        .args(args)
-        .env("XDG_CONFIG_HOME", isolated_xdg_config_home())
-        .current_dir(current_dir);
-    let output = command.output().unwrap();
-    CliOutput {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8(output.stdout)
-            .unwrap()
-            .replace("\r\n", "\n"),
-        stderr: String::from_utf8(output.stderr)
-            .unwrap()
-            .replace("\r\n", "\n"),
-    }
-}
-
 fn write_fixture_files(root: &std::path::Path, files: &[(&str, &str)]) {
     for (relative_path, content) in files {
         let full_path = root.join(relative_path);
@@ -1708,7 +1720,7 @@ fn test_architecture_clean_macro_crate() {
     assert!(
         output
             .stdout
-            .contains("Architecture OK: 1 project(s) (3 components), 0 violations."),
+            .contains("Architecture OK: 1 project(s) (3 component(s)), 0 violations."),
         "{}",
         output.stdout
     );
@@ -1742,7 +1754,7 @@ fn test_architecture_single_file_arg_checks_whole_crate(#[case] target: &str) {
     assert!(
         output
             .stdout
-            .contains("Architecture FAILED: 1 project(s) (3 components), 1 violation(s)."),
+            .contains("Architecture FAILED: 1 project(s) (3 component(s)), 1 violation(s)."),
         "{}",
         output.stdout
     );
@@ -1793,11 +1805,11 @@ fn test_architecture_python_single_file_discovers_sibling_source_root() {
                     roots = ["beta_pkg"]
                 "#},
             ),
+            ("alpha/src/alpha_pkg/__init__.py", "value = 1\n"),
             (
-                "alpha/src/alpha_pkg/__init__.py",
-                "from beta_pkg import helper\n",
+                "beta/src/beta_pkg/__init__.py",
+                "from alpha_pkg import value\n",
             ),
-            ("beta/src/beta_pkg/__init__.py", "helper = 1\n"),
         ],
     );
 
@@ -1809,7 +1821,14 @@ fn test_architecture_python_single_file_discovers_sibling_source_root() {
         output.stdout
     );
     assert!(
-        output.stdout.contains("1 project(s) (2 components)"),
+        output
+            .stdout
+            .contains("Architecture FAILED: 1 project(s) (2 component(s)), 1 violation(s)."),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        !output.stdout.contains("unmapped-architecture-module"),
         "{}",
         output.stdout
     );
@@ -1863,7 +1882,7 @@ fn test_architecture_shared_toml_monorepo_expands_siblings_and_skips_closer_conf
     assert!(
         output
             .stdout
-            .contains("Architecture FAILED: 1 project(s) (2 components), 1 violation(s)."),
+            .contains("Architecture FAILED: 1 project(s) (2 component(s)), 1 violation(s)."),
         "{}",
         output.stdout
     );
@@ -1892,6 +1911,7 @@ fn test_architecture_explicit_config_in_sibling_directory_anchors_to_repo() {
             ("repo/beta.py", "value = 1\n"),
         ],
     );
+    fs::write(temp.path().join("cfg/sibling.py"), [0xff_u8, 0xfe_u8]).unwrap();
 
     let output = run_cli_output(
         &["--config", "../cfg/architecture.toml", "arch", "."],
@@ -1904,10 +1924,13 @@ fn test_architecture_explicit_config_in_sibling_directory_anchors_to_repo() {
         output.stdout
     );
     assert!(
-        output.stdout.contains("1 project(s) (2 components)"),
+        output
+            .stdout
+            .contains("Architecture FAILED: 1 project(s) (2 component(s)), 1 violation(s)."),
         "{}",
         output.stdout
     );
+    assert!(!output.stderr.contains("sibling.py"), "{}", output.stderr);
 }
 
 #[test]
@@ -1930,7 +1953,6 @@ fn test_architecture_explicit_repo_config_preserves_source_roots_and_counts_once
                     [[architecture.components]]
                     name = "PkgB"
                     roots = ["pkg_b"]
-                    depends-on = ["PkgA"]
                 "#},
             ),
             ("packages/a/pyproject.toml", "[project]\nname = \"a\"\n"),
@@ -1948,11 +1970,16 @@ fn test_architecture_explicit_repo_config_preserves_source_roots_and_counts_once
         &["--config", config_path.to_str().unwrap(), "arch", "."],
         &repo,
     );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains("undeclared-component-dependency"),
+        "{}",
+        output.stdout
+    );
     assert!(
         output
             .stdout
-            .contains("Architecture OK: 1 project(s) (2 components), 0 violations."),
+            .contains("Architecture FAILED: 1 project(s) (2 component(s)), 1 violation(s)."),
         "{}",
         output.stdout
     );
@@ -1988,7 +2015,7 @@ fn test_architecture_explicit_empty_config_counts_two_macro_crates() {
     assert!(
         output
             .stdout
-            .contains("Architecture OK: 2 project(s) (6 components), 0 violations."),
+            .contains("Architecture OK: 2 project(s) (6 component(s)), 0 violations."),
         "{}",
         output.stdout
     );
@@ -2023,12 +2050,9 @@ fn test_architecture_missing_declaration_exits_two() {
 }
 
 #[rstest::rstest]
-#[case::source_file("src/broken.rs", "Failed to read file")]
-#[case::architecture_file("src/architecture.rs", "architecture.rs")]
-fn test_architecture_unreadable_file_exits_two_without_ok(
-    #[case] relative_path: &str,
-    #[case] expected_stderr: &str,
-) {
+#[case::source_file("src/broken.rs")]
+#[case::architecture_file("src/architecture.rs")]
+fn test_architecture_unreadable_file_exits_two_without_ok(#[case] relative_path: &str) {
     let temp = tempfile::tempdir().unwrap();
     write_rust_architecture_crate(temp.path(), "sample");
     fs::write(temp.path().join(relative_path), [0xff_u8, 0xfe_u8]).unwrap();
@@ -2039,7 +2063,62 @@ fn test_architecture_unreadable_file_exits_two_without_ok(
         "stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
-    assert!(output.stderr.contains(expected_stderr), "{}", output.stderr);
+    assert!(output.stderr.contains(relative_path), "{}", output.stderr);
+    assert!(
+        output
+            .stderr
+            .to_ascii_lowercase()
+            .contains("failed to read"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        !output.stdout.contains("Architecture OK"),
+        "{}",
+        output.stdout
+    );
+}
+
+#[test]
+fn test_architecture_python_unreadable_file_exits_two_over_violation() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (
+                ".omnicoach.toml",
+                indoc! {r#"
+                    [[architecture.components]]
+                    name = "Alpha"
+                    roots = ["alpha"]
+
+                    [[architecture.components]]
+                    name = "Beta"
+                    roots = ["beta"]
+                "#},
+            ),
+            ("alpha.py", "import beta\n"),
+            ("beta.py", "value = 1\n"),
+        ],
+    );
+    fs::write(temp.path().join("broken.py"), [0xff_u8, 0xfe_u8]).unwrap();
+
+    let output = run_cli_output(&["arch"], temp.path());
+    assert_eq!(
+        output.code, 2,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output.stderr.contains("Failed to read file"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("undeclared-component-dependency"),
+        "{}",
+        output.stdout
+    );
     assert!(
         !output.stdout.contains("Architecture OK"),
         "{}",
@@ -2080,13 +2159,13 @@ fn test_architecture_mixed_workspace_lists_unconfigured_and_omits_virtual_root()
     assert!(
         output
             .stdout
-            .contains("Architecture OK: 1 project(s) (3 components), 0 violations."),
+            .contains("Architecture OK: 1 project(s) (3 component(s)), 0 violations."),
         "{}",
         output.stdout
     );
     assert!(
         output.stdout.contains(
-            "Note: 1 sibling/nested project root(s) have no architecture declaration: crates/plain"
+            "Note: 1 other project root(s) have no architecture declaration: crates/plain"
         ),
         "{}",
         output.stdout
@@ -2103,10 +2182,10 @@ fn test_architecture_ignores_config_ignore_and_per_file_ignores() {
             (
                 ".omnicoach.toml",
                 indoc! {r#"
-                    ignore = ["missing-suppression-reason", "unused-suppression"]
+                    ignore = ["missing-suppression-reason"]
 
                     [per-file-ignores]
-                    "src/core.rs" = ["opinionated"]
+                    "src/core.rs" = ["unused-suppression"]
                 "#},
             ),
             (
@@ -2139,15 +2218,19 @@ fn test_architecture_ignores_config_ignore_and_per_file_ignores() {
 }
 
 #[rstest::rstest]
-#[case::global_select(&["--select", "testing", "arch"])]
-#[case::global_ignore(&["--ignore", "opinionated", "arch"])]
-#[case::top_diff(&["--diff", "arch"])]
-#[case::top_diff_rev(&["--diff-rev", "@-", "arch"])]
-#[case::sub_diff(&["arch", "--diff"])]
-#[case::sub_select(&["arch", "--select", "testing"])]
-fn test_architecture_rejects_selection_and_diff_flags(#[case] args: &[&str]) {
+#[case::global_select(&["--select", "testing", "arch"], "does not accept")]
+#[case::global_ignore(&["--ignore", "opinionated", "arch"], "does not accept")]
+#[case::top_diff(&["--diff", "arch"], "does not accept")]
+#[case::top_diff_rev(&["--diff-rev", "@-", "arch"], "does not accept")]
+#[case::sub_diff(&["arch", "--diff"], "unexpected argument")]
+#[case::sub_diff_rev(&["arch", "--diff-rev", "@-"], "unexpected argument")]
+#[case::sub_select(&["arch", "--select", "testing"], "does not accept")]
+#[case::sub_ignore(&["arch", "--ignore", "opinionated"], "does not accept")]
+fn test_architecture_rejects_selection_and_diff_flags(
+    #[case] args: &[&str],
+    #[case] expected_stderr: &str,
+) {
     let temp = tempfile::tempdir().unwrap();
-    write_rust_architecture_crate(temp.path(), "sample");
 
     let output = run_cli_output(args, temp.path());
     assert_eq!(
@@ -2155,25 +2238,47 @@ fn test_architecture_rejects_selection_and_diff_flags(#[case] args: &[&str]) {
         "stdout: {}\nstderr: {}",
         output.stdout, output.stderr
     );
+    assert!(output.stderr.contains(expected_stderr), "{}", output.stderr);
 }
 
 #[rstest::rstest]
-#[case::select(r#"select = ["undeclared-component-dependency"]"#, "in `select`")]
-#[case::ignore(r#"ignore = ["undeclared-component-dependency"]"#, "in `ignore`")]
+#[case::select(
+    r#"select = ["undeclared-component-dependency"]"#,
+    "in `select`",
+    "omni:ignore [undeclared-component-dependency] -- <reason>",
+    "[rules.undeclared-component-dependency]"
+)]
+#[case::ignore(
+    r#"ignore = ["undeclared-component-dependency"]"#,
+    "in `ignore`",
+    "omni:ignore [undeclared-component-dependency] -- <reason>",
+    "[rules.undeclared-component-dependency]"
+)]
 #[case::per_file(
     "[per-file-ignores]\n\"src/**\" = [\"undeclared-component-dependency\"]\n",
-    "in `per-file-ignores.\"src/**\"`"
+    "in `per-file-ignores.\"src/**\"`",
+    "omni:ignore [undeclared-component-dependency] -- <reason>",
+    "[rules.undeclared-component-dependency]"
 )]
 #[case::rules_table(
     "[rules.undeclared-component-dependency]\nenforcement-mode = \"ban\"\n",
-    "in `[rules]`"
+    "in `[rules]`",
+    "omni:ignore [undeclared-component-dependency] -- <reason>",
+    "[rules.undeclared-component-dependency]"
+)]
+#[case::file_level_audit(
+    r#"ignore = ["file-level-architecture-suppression"]"#,
+    "is an architecture check, not a selectable code rule",
+    "cannot be disabled via config or inline directives",
+    "omni:ignore [file-level-architecture-suppression]"
 )]
 fn test_architecture_rejects_architecture_check_in_config(
     #[case] config_toml: &str,
     #[case] expected_location: &str,
+    #[case] expected_hint: &str,
+    #[case] forbidden_snippet: &str,
 ) {
     let temp = tempfile::tempdir().unwrap();
-    write_rust_architecture_crate(temp.path(), "sample");
     fs::write(temp.path().join(".omnicoach.toml"), config_toml).unwrap();
 
     let output = run_cli_output(&["arch"], temp.path());
@@ -2183,17 +2288,9 @@ fn test_architecture_rejects_architecture_check_in_config(
         "{}",
         output.stderr
     );
+    assert!(output.stderr.contains(expected_hint), "{}", output.stderr);
     assert!(
-        output
-            .stderr
-            .contains("is an architecture check, not a selectable code rule"),
-        "{}",
-        output.stderr
-    );
-    assert!(
-        !output
-            .stderr
-            .contains("[rules.undeclared-component-dependency]"),
+        !output.stderr.contains(forbidden_snippet),
         "{}",
         output.stderr
     );
@@ -2224,21 +2321,19 @@ fn test_deleted_architecture_topic_is_unknown_selector() {
     );
 }
 
-#[rstest::rstest]
-#[case::line_ignore("// omni:ignore [undeclared-component-dependency] -- deliberate bridge")]
-#[case::file_disable("// omni:disable-file [undeclared-component-dependency] -- deliberate bridge")]
-fn test_architecture_counts_reasoned_suppressions(#[case] directive: &str) {
+#[test]
+fn test_architecture_counts_reasoned_inline_suppression() {
     let temp = tempfile::tempdir().unwrap();
     write_rust_architecture_crate(temp.path(), "sample");
     fs::write(
         temp.path().join("src/core.rs"),
-        formatdoc! {r"
+        indoc! {r"
             omnicoach_arch::architecture_component!(Core);
-            {directive}
+            // omni:ignore [undeclared-component-dependency] -- deliberate bridge
             use crate::app::run;
-            pub fn compute() -> i32 {{
+            pub fn compute() -> i32 {
                 1
-            }}
+            }
         "},
     )
     .unwrap();
@@ -2250,52 +2345,101 @@ fn test_architecture_counts_reasoned_suppressions(#[case] directive: &str) {
         output.stdout, output.stderr
     );
     assert!(
-        output
-            .stdout
-            .contains("Architecture OK: 1 project(s) (3 components), 0 violations, 1 suppressed."),
+        output.stdout.contains(
+            "Architecture OK: 1 project(s) (3 component(s)), 0 violations, 1 suppressed."
+        ),
         "{}",
         output.stdout
     );
 }
 
 #[test]
-fn test_architecture_flags_unexplained_chained_python_directives_once() {
+fn test_architecture_rejects_file_level_suppression() {
     let temp = tempfile::tempdir().unwrap();
-    write_fixture_files(
-        temp.path(),
-        &[
-            (
-                ".omnicoach.toml",
-                indoc! {r#"
-                    [[architecture.components]]
-                    name = "Alpha"
-                    roots = ["alpha"]
+    write_rust_architecture_crate(temp.path(), "sample");
+    fs::write(
+        temp.path().join("src/core.rs"),
+        indoc! {r"
+            // omni:disable-file [undeclared-component-dependency] -- deliberate bridge
+            omnicoach_arch::architecture_component!(Core);
+            use crate::app::run;
+            pub fn compute() -> i32 {
+                1
+            }
+        "},
+    )
+    .unwrap();
 
-                    [[architecture.components]]
-                    name = "Beta"
-                    roots = ["beta"]
-                "#},
-            ),
-            (
-                "alpha.py",
-                indoc! {r"
-                    import beta  # omni:ignore [undeclared-component-dependency]  # omni:ignore [private-component-import]
-                "},
-            ),
-            ("beta.py", "value = 1\n"),
-        ],
-    );
-
-    let output = run_cli_output(&["arch", "--format", "json"], temp.path());
-    let diagnostics: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
-    let missing_reason_count = diagnostics
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|entry| entry["rule_name"] == "missing-suppression-reason")
-        .count();
+    let output = run_cli_output(&["arch"], temp.path());
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
-    assert_eq!(missing_reason_count, 1, "{}", output.stdout);
+    assert!(
+        output
+            .stdout
+            .contains("file-level-architecture-suppression"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("undeclared-component-dependency"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("Architecture FAILED: 1 project(s) (3 component(s)), 2 violation(s)."),
+        "{}",
+        output.stdout
+    );
+}
+
+#[test]
+fn test_code_still_honors_code_rule_in_mixed_file_level_suppression() {
+    let suppressed_temp = tempfile::tempdir().unwrap();
+    let unsuppressed_temp = tempfile::tempdir().unwrap();
+    let core_body = indoc! {r"
+        omnicoach_arch::architecture_component!(Core);
+        pub fn compute() -> i32 {
+            let k = 1;
+            k
+        }
+    "};
+    let suppressed_core = format!(
+        "// omni:disable-file [undeclared-component-dependency, single-letter-name] -- legacy\n\
+         {core_body}"
+    );
+    write_rust_architecture_crate(suppressed_temp.path(), "sample");
+    write_rust_architecture_crate(unsuppressed_temp.path(), "sample");
+    fs::write(suppressed_temp.path().join("src/core.rs"), suppressed_core).unwrap();
+    fs::write(unsuppressed_temp.path().join("src/core.rs"), core_body).unwrap();
+
+    let code_output = run_cli_output(&["code", "."], suppressed_temp.path());
+    let unsuppressed_code_output = run_cli_output(&["code", "."], unsuppressed_temp.path());
+    let architecture_output = run_cli_output(&["arch"], suppressed_temp.path());
+    assert_eq!(
+        code_output.code, 0,
+        "stdout: {}\nstderr: {}",
+        code_output.stdout, code_output.stderr
+    );
+    assert!(
+        unsuppressed_code_output
+            .stdout
+            .contains("single-letter-name"),
+        "{}",
+        unsuppressed_code_output.stdout
+    );
+    assert_eq!(
+        architecture_output.code, 1,
+        "stderr: {}",
+        architecture_output.stderr
+    );
+    assert!(
+        architecture_output
+            .stdout
+            .contains("file-level-architecture-suppression"),
+        "{}",
+        architecture_output.stdout
+    );
 }
 
 #[test]
@@ -2331,7 +2475,7 @@ fn test_architecture_skips_rust_only_suppression_in_python_and_ignores_noqa() {
     assert!(
         output
             .stdout
-            .contains("Architecture OK: 1 project(s) (1 components), 0 violations."),
+            .contains("Architecture OK: 1 project(s) (1 component(s)), 0 violations."),
         "{}",
         output.stdout
     );
@@ -2348,68 +2492,75 @@ fn test_architecture_json_clean_stdout_is_empty() {
 }
 
 #[test]
-fn test_architecture_json_violation_is_array() {
-    let temp = tempfile::tempdir().unwrap();
-    write_rust_architecture_crate(temp.path(), "sample");
-    fs::write(
-        temp.path().join("src/core.rs"),
-        indoc! {r"
-            omnicoach_arch::architecture_component!(Core);
-            pub fn compute() -> i32 {
-                crate::app::run()
-            }
-        "},
-    )
-    .unwrap();
-
-    let output = run_cli_output(&["arch", "--format", "json"], temp.path());
-    let parsed: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
-    assert_eq!(parsed.as_array().map(Vec::len), Some(1));
-}
-
-#[test]
 fn test_code_ignores_architecture_and_allows_architecture_suppression() {
     let temp = tempfile::tempdir().unwrap();
     write_rust_architecture_crate(temp.path(), "sample");
-    fs::write(
-        temp.path().join("src/core.rs"),
-        indoc! {r"
-            omnicoach_arch::architecture_component!(Core);
-            pub fn compute() -> i32 {
-                // omni:ignore [undeclared-component-dependency] -- deliberate bridge
-                crate::app::run()
-            }
-        "},
-    )
-    .unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (
+                "src/architecture.rs",
+                indoc! {r"
+                    omnicoach_arch::architecture_component!(Architecture);
+                    omnicoach_arch::define_architecture! {
+                        Architecture => [],
+                        Core => [],
+                        Ghost => [Core],
+                        App => [Core],
+                    }
+                "},
+            ),
+            (
+                "src/core.rs",
+                indoc! {r"
+                    omnicoach_arch::architecture_component!(Core);
+                    pub fn compute() -> i32 {
+                        // omni:ignore [undeclared-component-dependency] -- deliberate bridge
+                        crate::app::run()
+                    }
+                    pub fn compute_unsuppressed() -> i32 {
+                        crate::app::run()
+                    }
+                "},
+            ),
+        ],
+    );
 
-    let output = run_cli_output(&["code", "."], temp.path());
+    let code_output = run_cli_output(&["code", "."], temp.path());
+    let architecture_output = run_cli_output(&["arch"], temp.path());
     assert_eq!(
-        output.code, 0,
+        code_output.code, 0,
         "stdout: {}\nstderr: {}",
-        output.stdout, output.stderr
+        code_output.stdout, code_output.stderr
+    );
+    assert_eq!(
+        architecture_output.code, 1,
+        "stderr: {}",
+        architecture_output.stderr
     );
     assert!(
-        !output.stdout.contains("undeclared-component-dependency"),
+        architecture_output
+            .stdout
+            .contains("undeclared-component-dependency"),
         "{}",
-        output.stdout
+        architecture_output.stdout
     );
     assert!(
-        !output.stdout.contains("unknown-suppression-rule"),
+        architecture_output
+            .stdout
+            .contains("missing-architecture-root"),
         "{}",
-        output.stdout
+        architecture_output.stdout
     );
 }
 
-#[test]
-fn test_explain_architecture_check_omits_configuration_and_tags() {
+#[rstest::rstest]
+#[case::component_rule("undeclared-component-dependency")]
+#[case::file_level_audit("file-level-architecture-suppression")]
+fn test_explain_architecture_check_omits_configuration_and_tags(#[case] check_name: &str) {
     let temp = tempfile::tempdir().unwrap();
 
-    let output = run_cli_output(
-        &["--explain", "undeclared-component-dependency"],
-        temp.path(),
-    );
+    let output = run_cli_output(&["--explain", check_name], temp.path());
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert!(
         output
@@ -2424,4 +2575,256 @@ fn test_explain_architecture_check_omits_configuration_and_tags() {
         output.stdout
     );
     assert!(!output.stdout.contains("## Tags"), "{}", output.stdout);
+}
+
+#[test]
+fn test_architecture_nested_project_without_source_roots_is_not_poisoned_by_root() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (
+                ".omnicoach.toml",
+                indoc! {r#"
+                    [context]
+                    source-roots = ["packages/a/src"]
+
+                    [[architecture.components]]
+                    name = "PkgA"
+                    roots = ["pkg_a"]
+                "#},
+            ),
+            ("packages/a/pyproject.toml", "[project]\nname = \"a\"\n"),
+            ("packages/a/src/pkg_a/__init__.py", "value = 1\n"),
+            ("packages/c/pyproject.toml", "[project]\nname = \"c\"\n"),
+            (
+                "packages/c/.omnicoach.toml",
+                indoc! {r#"
+                    [[architecture.components]]
+                    name = "Alpha"
+                    roots = ["alpha"]
+
+                    [[architecture.components]]
+                    name = "Beta"
+                    roots = ["beta"]
+                "#},
+            ),
+            ("packages/c/src/alpha/__init__.py", "import beta\n"),
+            ("packages/c/src/beta/__init__.py", "value = 1\n"),
+        ],
+    );
+
+    let output = run_cli_output(&["arch"], temp.path());
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains("packages/c/src/alpha/__init__.py"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("undeclared-component-dependency"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("Architecture FAILED: 2 project(s) (3 component(s)), 1 violation(s)."),
+        "{}",
+        output.stdout
+    );
+}
+
+#[test]
+fn test_architecture_ignores_global_user_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_home = temp.path().join("xdg");
+    let configured = temp.path().join("configured");
+    let plain = temp.path().join("plain");
+    write_fixture_files(
+        &config_home,
+        &[(
+            "omnicoach/config.toml",
+            indoc! {r#"
+                select = ["architecture"]
+
+                [context]
+                test-patterns = ["**/*.rs"]
+            "#},
+        )],
+    );
+    write_rust_architecture_crate(&configured, "sample");
+    fs::write(
+        configured.join("src/core.rs"),
+        indoc! {r"
+            omnicoach_arch::architecture_component!(Core);
+            pub fn compute() -> i32 {
+                crate::app::run()
+            }
+        "},
+    )
+    .unwrap();
+    write_fixture_files(
+        &plain,
+        &[
+            (
+                "Cargo.toml",
+                indoc! {r#"
+                    [package]
+                    name = "plain"
+                    version = "0.1.0"
+                    edition = "2024"
+                "#},
+            ),
+            ("src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ],
+    );
+
+    let configured_output =
+        run_cli_output_with_config_home(&["arch"], Some(&configured), &config_home);
+    let plain_output = run_cli_output_with_config_home(&["arch"], Some(&plain), &config_home);
+    assert_eq!(
+        configured_output.code, 1,
+        "stdout: {}\nstderr: {}",
+        configured_output.stdout, configured_output.stderr
+    );
+    assert!(
+        configured_output
+            .stdout
+            .contains("undeclared-component-dependency"),
+        "{}",
+        configured_output.stdout
+    );
+    assert_eq!(plain_output.code, 2, "stdout: {}", plain_output.stdout);
+    assert!(
+        plain_output
+            .stderr
+            .contains("no architecture declaration found"),
+        "{}",
+        plain_output.stderr
+    );
+}
+
+#[test]
+fn test_architecture_root_single_file_expands_nested_subpackage_inheriting_toml() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (
+                ".omnicoach.toml",
+                indoc! {r#"
+                    [[architecture.components]]
+                    name = "Root"
+                    roots = ["root_pkg"]
+
+                    [[architecture.components]]
+                    name = "Sub"
+                    roots = ["sub_pkg"]
+                "#},
+            ),
+            ("pyproject.toml", "[project]\nname = \"root\"\n"),
+            ("root_pkg/__init__.py", "value = 1\n"),
+            ("packages/sub/pyproject.toml", "[project]\nname = \"sub\"\n"),
+            (
+                "packages/sub/src/sub_pkg/__init__.py",
+                "from root_pkg import value\n",
+            ),
+        ],
+    );
+
+    let output = run_cli_output(&["arch", "root_pkg/__init__.py"], temp.path());
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert!(
+        output
+            .stdout
+            .contains("packages/sub/src/sub_pkg/__init__.py"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("undeclared-component-dependency"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("Architecture FAILED: 1 project(s) (2 component(s)), 1 violation(s)."),
+        "{}",
+        output.stdout
+    );
+}
+
+#[test]
+fn test_architecture_unconfigured_working_dir_displays_dot() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            ("pyproject.toml", "[project]\nname = \"root\"\n"),
+            ("root.py", "value = 1\n"),
+        ],
+    );
+    write_rust_architecture_crate(&temp.path().join("crates/configured"), "configured");
+
+    let output = run_cli_output(&["arch"], temp.path());
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output
+            .stdout
+            .contains("Note: 1 other project root(s) have no architecture declaration: ."),
+        "{}",
+        output.stdout
+    );
+}
+
+#[test]
+fn test_hook_architecture_lane_ignores_global_user_context_and_architecture() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_home = temp.path().join("xdg");
+    let repo = temp.path().join("repo");
+    let artifact_dir = temp.path().join("artifacts");
+    fs::create_dir_all(&artifact_dir).unwrap();
+    write_fixture_files(
+        &config_home,
+        &[(
+            "omnicoach/config.toml",
+            indoc! {r#"
+                [context]
+                test-patterns = ["**/*.rs"]
+
+                [[architecture.components]]
+                name = "Global"
+                roots = ["global_pkg"]
+            "#},
+        )],
+    );
+    write_rust_architecture_crate(&repo, "sample");
+    let payload = serde_json::json!({
+        "workspacePaths": [&repo],
+        "artifactDirectoryPath": &artifact_dir,
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": repo.join("src/core.rs"),
+                "Content": indoc! {r"
+                    omnicoach_arch::architecture_component!(Core);
+                    pub fn compute() -> i32 {
+                        crate::app::run()
+                    }
+                "},
+            },
+        },
+    })
+    .to_string();
+
+    let pre_tool_stdout =
+        run_hook_stdin_with_config_home("pre-tool-use", &payload, Some(&repo), &config_home);
+    let pre_invocation_stdout = run_pre_invocation_hook(&repo, &artifact_dir);
+    assert_eq!(pre_tool_stdout.trim(), "");
+    assert!(
+        pre_invocation_stdout.contains("undeclared-component-dependency"),
+        "{pre_invocation_stdout}"
+    );
 }

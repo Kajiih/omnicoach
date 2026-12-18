@@ -14,7 +14,8 @@ use crate::diagnostic::{
     violation_template,
 };
 use crate::rule_declaration::{
-    Classification, Consensus, Declaration, ImpactedQuality, Reference, RuleDoc, RuleOptions, Topic,
+    Classification, Consensus, Declaration, DeclaredCheck, Example, ImpactedQuality, Reference,
+    RuleDoc, RuleOptions, Topic,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -202,6 +203,68 @@ const BLANKET_SUPPRESSION: Declaration = Declaration {
     },
 };
 
+const FILE_LEVEL_ARCHITECTURE_SUPPRESSION_TEMPLATE: ViolationTemplate = violation_template! {
+    summary: "File-level suppression directive cannot silence architecture check `{rule}`.",
+    rationale: "Disabling an architecture check for an entire file silently exempts future imports and boundary crossings added anywhere in that file without review at each site.",
+    suggestion: "Remove `{rule}` from `omni:disable-file` and suppress only the specific justified site with `omni:ignore [{rule}] -- <reason>`, or resolve the boundary violation.",
+};
+
+/// Flags `omni:disable-file` directives that target an architecture contract check.
+///
+/// Always enforced by `omnicoach arch` (not selectable via `select`/`ignore` and not suppressible
+/// inline).
+pub(crate) const FILE_LEVEL_ARCHITECTURE_SUPPRESSION: DeclaredCheck<&'static [Example]> =
+    DeclaredCheck {
+        name: RuleName("file-level-architecture-suppression"),
+        template: &FILE_LEVEL_ARCHITECTURE_SUPPRESSION_TEMPLATE,
+        languages: &[Language::Python, Language::Rust],
+        doc: RuleDoc {
+            summary: "Flags `omni:disable-file` directives targeting an architecture check.",
+            what_it_does: indoc::indoc! {r"
+            Flags every architecture check named inside an `omni:disable-file` (or
+            `omnicoach:disable-file`) directive in Python and Rust, and refuses to let that
+            directive silence architecture findings. Code rules listed in the same directive remain
+            unaffected when running `omnicoach code`."},
+            why_is_this_bad: indoc::indoc! {r"
+            An architecture check enforces a repository-wide boundary contract. Silencing it at
+            file scope hides every existing violation in the file and silently exempts future
+            imports or cross-component references added elsewhere in that file without a reviewable
+            exemption on the new line.
+
+            Use `omni:ignore [<check>] -- <reason>` directly on each justified site instead, or fix
+            the underlying dependency."},
+            when_to_allow: None,
+            known_problems: None,
+            references: &[],
+            examples: &[],
+        },
+    };
+
+/// Optional config-free audit step paired with
+/// [`SuppressionTracker::filter_and_audit_architecture_rules`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RuleAuditScope<'a> {
+    /// Skip suppression hygiene auditing (used when baseline filtering inspects only rule findings).
+    Skip,
+    /// Audit directives targeting `audited_rules`, checking unused suppressions for rules present
+    /// in both `audited_rules` and `evaluated_rules`.
+    Enforce {
+        /// Complete set of rule names governed by this lane.
+        audited_rules: &'a HashSet<&'static str>,
+        /// Subset of `audited_rules` that actually ran on the file.
+        evaluated_rules: &'a HashSet<&'static str>,
+    },
+}
+
+/// Retained diagnostics plus suppression count from
+/// [`SuppressionTracker::filter_and_audit_architecture_rules`].
+pub(super) struct FilteredDiagnostics {
+    /// Unsuppressed findings followed by any emitted suppression-audit diagnostics.
+    pub(super) diagnostics: Vec<Diagnostic>,
+    /// Number of raw findings silenced by active directives.
+    pub(super) suppressed_count: usize,
+}
+
 /// The suppression audits, evaluated by `SuppressionTracker::audit` rather than per file
 /// like code rules.
 pub const SUPPRESSION_AUDITS: &[Declaration] = &[
@@ -254,6 +317,7 @@ impl SuppressionTracker {
                 span: comment_node.span(),
                 end_line: comment_node.end_line(),
                 coord: comment_node.start_coordinate(),
+                has_unexplained_tool: false,
             };
             tracker.collect_comment(
                 file.lang(),
@@ -267,44 +331,48 @@ impl SuppressionTracker {
         tracker
     }
 
-    /// Filters diagnostics against active directives, marking matched rules as used.
+    /// Filters diagnostics against all active directives (including `omni:disable-file`), marking
+    /// matched rules as used.
     #[must_use]
     pub(super) fn filter_diagnostics(&mut self, diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-        if self.directives.is_empty() {
-            return diagnostics;
+        self.filter_with_mode(diagnostics, FileDisableMode::Allow)
+    }
+
+    /// Filters architecture diagnostics (ignoring `omni:disable-file`) and optionally audits
+    /// directives without consulting [`Config`], rejecting `omni:disable-file` on audited rules
+    /// with [`FILE_LEVEL_ARCHITECTURE_SUPPRESSION`].
+    #[must_use]
+    pub(super) fn filter_and_audit_architecture_rules(
+        &mut self,
+        path: &Path,
+        diagnostics: Vec<Diagnostic>,
+        audit: RuleAuditScope<'_>,
+    ) -> FilteredDiagnostics {
+        let raw_count = diagnostics.len();
+        let mut retained = self.filter_with_mode(diagnostics, FileDisableMode::Ignore);
+        let suppressed_count = raw_count - retained.len();
+        if let RuleAuditScope::Enforce {
+            audited_rules,
+            evaluated_rules,
+        } = audit
+        {
+            self.append_architecture_rule_audits(
+                path,
+                audited_rules,
+                evaluated_rules,
+                &mut retained,
+            );
         }
-
-        let mut retained = Vec::new();
-
-        for diagnostic in diagnostics {
-            let diagnostic_line = diagnostic.location.line;
-            let rule_name = diagnostic.rule_name.0;
-
-            let mut suppressed = false;
-
-            for directive in &mut self.directives {
-                if directive_matches_line(&directive.placement, diagnostic_line)
-                    && directive.target_rules.iter().any(|rule| rule == rule_name)
-                {
-                    suppressed = true;
-                    if let Some(count) = directive.matched_count.get_mut(rule_name) {
-                        *count += 1;
-                    }
-                }
-            }
-
-            if !suppressed {
-                retained.push(diagnostic);
-            }
+        FilteredDiagnostics {
+            diagnostics: retained,
+            suppressed_count,
         }
-
-        retained
     }
 
     /// Audits all parsed directives and emits suppression diagnostics according to configuration.
     ///
-    /// `suppressible_rules` holds the names of every registered non-suppression code rule, while
-    /// `evaluated_rules` holds the subset that actually ran on `path`; both are supplied by the
+    /// `suppressible_rules` holds the names of every registered suppressible code or architecture
+    /// rule, while `evaluated_rules` holds the subset that actually ran on `path`; both are supplied by the
     /// caller so this module stays independent of the rule registry.
     #[must_use]
     pub(super) fn audit(
@@ -334,22 +402,99 @@ impl SuppressionTracker {
         diagnostics
     }
 
-    /// Audits directives targeting any rule in `audited_rules` without consulting [`Config`].
-    ///
-    /// Emits `missing-suppression-reason` once per unique comment span when a directive targeting
-    /// `audited_rules` lacks a reason, and emits `unused-suppression` for each non-blanket target
-    /// in `evaluated_rules` that matched zero findings.
+    /// Returns unexplained comment spans whose every unexplained segment is a non-blanket
+    /// `omni:disable-file` targeting exclusively rules in `disallowed_rules` (no code rules or
+    /// third-party tool directives at the same span).
     #[must_use]
-    pub(super) fn audit_for_rules(
+    pub(super) fn unexplained_only_disallowed_file_spans(
+        &self,
+        disallowed_rules: &HashSet<&'static str>,
+    ) -> HashSet<SourceSpan> {
+        let mut spans = HashSet::new();
+        for site in &self.unexplained_directives {
+            if site.has_unexplained_tool {
+                continue;
+            }
+            let mut unexplained_at_span = self
+                .directives
+                .iter()
+                .filter(|directive| directive.span == site.span && !directive.has_reason)
+                .peekable();
+            if unexplained_at_span.peek().is_some()
+                && unexplained_at_span.all(|directive| {
+                    directive.placement == DirectivePlacement::File
+                        && !directive.is_blanket
+                        && directive
+                            .target_rules
+                            .iter()
+                            .all(|rule| disallowed_rules.contains(rule.as_str()))
+                })
+            {
+                spans.insert(site.span);
+            }
+        }
+        spans
+    }
+
+    fn filter_with_mode(
+        &mut self,
+        diagnostics: Vec<Diagnostic>,
+        file_disables: FileDisableMode,
+    ) -> Vec<Diagnostic> {
+        if self.directives.is_empty() {
+            return diagnostics;
+        }
+        let mut retained = Vec::new();
+        for diagnostic in diagnostics {
+            let diagnostic_line = diagnostic.location.line;
+            let rule_name = diagnostic.rule_name.0;
+            let mut suppressed = false;
+            for directive in &mut self.directives {
+                if file_disables == FileDisableMode::Ignore
+                    && directive.placement == DirectivePlacement::File
+                {
+                    continue;
+                }
+                if directive_matches_line(&directive.placement, diagnostic_line)
+                    && directive.target_rules.iter().any(|rule| rule == rule_name)
+                {
+                    suppressed = true;
+                    if let Some(count) = directive.matched_count.get_mut(rule_name) {
+                        *count += 1;
+                    }
+                }
+            }
+            if !suppressed {
+                retained.push(diagnostic);
+            }
+        }
+        retained
+    }
+
+    fn append_architecture_rule_audits(
         &self,
         path: &Path,
         audited_rules: &HashSet<&'static str>,
         evaluated_rules: &HashSet<&'static str>,
-    ) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         let mut seen_missing_spans = HashSet::new();
         for directive in &self.directives {
             let location = SourceLocation::file_span(path, directive.span, directive.coord);
+            if directive.placement == DirectivePlacement::File {
+                let mut seen_rules = HashSet::new();
+                for target_rule in &directive.target_rules {
+                    if audited_rules.contains(target_rule.as_str())
+                        && seen_rules.insert(target_rule.as_str())
+                    {
+                        diagnostics.push(FILE_LEVEL_ARCHITECTURE_SUPPRESSION.render_diagnostic(
+                            &[(RULE_PLACEHOLDER, target_rule)],
+                            location.clone(),
+                        ));
+                    }
+                }
+                continue;
+            }
             let targets_audited = directive
                 .target_rules
                 .iter()
@@ -359,23 +504,14 @@ impl SuppressionTracker {
                 diagnostics
                     .push(MISSING_SUPPRESSION_REASON.render_diagnostic(&[], location.clone()));
             }
-            if !directive.is_blanket {
-                for target_rule in &directive.target_rules {
-                    if evaluated_rules.contains(target_rule.as_str())
-                        && directive
-                            .matched_count
-                            .get(target_rule)
-                            .is_none_or(|&count| count == 0)
-                    {
-                        diagnostics.push(UNUSED_SUPPRESSION.render_diagnostic(
-                            &[(RULE_PLACEHOLDER, target_rule)],
-                            location.clone(),
-                        ));
-                    }
-                }
-            }
+            push_unused_suppressions(
+                directive,
+                Some(audited_rules),
+                evaluated_rules,
+                &location,
+                diagnostics,
+            );
         }
-        diagnostics
     }
 
     /// Collects all omni and third-party suppression directives from a single comment node.
@@ -400,6 +536,7 @@ impl SuppressionTracker {
             .last()
             .is_some_and(|last| segment_has_reason(last, language));
         let mut has_unexplained_segment = false;
+        let mut has_unexplained_tool = false;
         let mut prose_above: Option<bool> = None;
 
         for segment in &segments {
@@ -434,6 +571,7 @@ impl SuppressionTracker {
                 && !(has_dash_reason_anywhere(trimmed) || tail_has_reason)
             {
                 has_unexplained_segment = true;
+                has_unexplained_tool = true;
             }
         }
 
@@ -441,7 +579,10 @@ impl SuppressionTracker {
             && !*prose_above
                 .get_or_insert_with(|| comment_index.has_prose_explanation_above(site.coord.line))
         {
-            self.unexplained_directives.push(site);
+            self.unexplained_directives.push(DirectiveSite {
+                has_unexplained_tool,
+                ..site
+            });
         }
     }
 }
@@ -464,6 +605,8 @@ struct DirectiveSite {
     end_line: usize,
     /// The 1-indexed line and column where the comment starts.
     coord: LineColumn,
+    /// True when the comment contained at least one unexplained third-party tool directive.
+    has_unexplained_tool: bool,
 }
 
 fn segment_has_reason(segment: &str, language: Language) -> bool {
@@ -543,6 +686,12 @@ struct ParsedDirective {
     has_reason: bool,
     /// Counter of violations matched and suppressed for each target rule.
     matched_count: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDisableMode {
+    Allow,
+    Ignore,
 }
 
 /// The placement scope of a parsed suppression directive.
@@ -646,19 +795,32 @@ fn audit_single_directive(
         }
     }
 
-    if !directive.is_blanket && config.is_rule_enabled_for_path(UNUSED_SUPPRESSION.name, path) {
-        for target_rule in &directive.target_rules {
-            if evaluated_rules.contains(target_rule.as_str())
-                && directive
-                    .matched_count
-                    .get(target_rule)
-                    .is_none_or(|&count| count == 0)
-            {
-                diagnostics.push(
-                    UNUSED_SUPPRESSION
-                        .render_diagnostic(&[(RULE_PLACEHOLDER, target_rule)], location.clone()),
-                );
-            }
+    if config.is_rule_enabled_for_path(UNUSED_SUPPRESSION.name, path) {
+        push_unused_suppressions(directive, None, evaluated_rules, &location, diagnostics);
+    }
+}
+
+fn push_unused_suppressions(
+    directive: &ParsedDirective,
+    audited_rules: Option<&HashSet<&'static str>>,
+    evaluated_rules: &HashSet<&'static str>,
+    location: &SourceLocation,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut seen_rules = HashSet::new();
+    for target_rule in &directive.target_rules {
+        if audited_rules.is_none_or(|audited| audited.contains(target_rule.as_str()))
+            && evaluated_rules.contains(target_rule.as_str())
+            && seen_rules.insert(target_rule.as_str())
+            && directive
+                .matched_count
+                .get(target_rule)
+                .is_none_or(|&count| count == 0)
+        {
+            diagnostics.push(
+                UNUSED_SUPPRESSION
+                    .render_diagnostic(&[(RULE_PLACEHOLDER, target_rule)], location.clone()),
+            );
         }
     }
 }
@@ -1083,5 +1245,181 @@ mod tests {
         let tracker = SuppressionTracker::from_file(&file, content);
 
         assert_eq!(tracker.unexplained_directives.len(), expected_count);
+    }
+
+    #[test]
+    fn test_filter_diagnostics_policy_controls_file_disables() {
+        use crate::diagnostic::ViolationMessage;
+
+        let content =
+            "// omni:disable-file [undeclared-component-dependency] -- bridge\nfn f() {}\n";
+        let file = ParsedFile::new(content, Language::Rust);
+        let diagnostic = Diagnostic::new(
+            RuleName("undeclared-component-dependency"),
+            ViolationMessage::new("s", "r", "f"),
+            SourceLocation::file_span(
+                Path::new("src/core.rs"),
+                SourceSpan::new(65, 73),
+                LineColumn { line: 2, column: 1 },
+            ),
+        );
+
+        let mut allowing = SuppressionTracker::from_file(&file, content);
+        let allowed_remaining = allowing.filter_diagnostics(vec![diagnostic.clone()]);
+
+        let mut ignoring = SuppressionTracker::from_file(&file, content);
+        let ignored_outcome = ignoring.filter_and_audit_architecture_rules(
+            Path::new("src/core.rs"),
+            vec![diagnostic],
+            RuleAuditScope::Skip,
+        );
+
+        assert_eq!(allowed_remaining, Vec::<Diagnostic>::new());
+        assert_eq!(ignored_outcome.diagnostics.len(), 1);
+        assert_eq!(ignored_outcome.suppressed_count, 0);
+    }
+
+    #[rstest]
+    #[case::reasoned_file_disable(
+        "// omni:disable-file [undeclared-component-dependency] -- bridge\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::omnicoach_prefix_file_disable(
+        "// omnicoach:disable-file [undeclared-component-dependency] -- bridge\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::duplicate_file_disable_deduplicated(
+        "// omni:disable-file [undeclared-component-dependency, undeclared-component-dependency] -- bridge\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::duplicate_unused_ignore_deduplicated(
+        "// omni:ignore [undeclared-component-dependency, undeclared-component-dependency] -- stale\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[("unused-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::unexplained_file_disable_skips_missing_reason(
+        "// omni:disable-file [undeclared-component-dependency]\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::mixed_file_disable_flags_only_audited_rule(
+        "# omni:disable-file [single-letter-name, undeclared-component-dependency] -- bridge\n",
+        Language::Python,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("undeclared-component-dependency"))][..],
+    )]
+    #[case::rust_only_architecture_rule_still_flagged_in_python_file_disable(
+        "# omni:disable-file [missing-architecture-root] -- rust only\n",
+        Language::Python,
+        &["undeclared-component-dependency"][..],
+        &[("file-level-architecture-suppression", Some("missing-architecture-root"))][..],
+    )]
+    #[case::code_only_file_disable_ignored_by_architecture_audit(
+        "// omni:disable-file [single-letter-name] -- legacy\n",
+        Language::Rust,
+        &["undeclared-component-dependency"][..],
+        &[][..],
+    )]
+    #[case::reasoned_inline_accepted(
+        "# omni:ignore [undeclared-component-dependency] -- bridge\n",
+        Language::Python,
+        &[][..],
+        &[][..],
+    )]
+    #[case::prose_above_accepted(
+        "# Bridge to legacy adapter while migrating.\n# omni:ignore [undeclared-component-dependency]\n",
+        Language::Python,
+        &[][..],
+        &[][..],
+    )]
+    #[case::unexplained_non_audited_ignored(
+        "// omni:ignore [single-letter-name]\n",
+        Language::Rust,
+        &[][..],
+        &[][..],
+    )]
+    #[case::chained_python_unexplained_deduplicated_per_span(
+        "# omni:ignore [undeclared-component-dependency]  # omni:ignore [missing-architecture-root]\n",
+        Language::Python,
+        &[][..],
+        &[("missing-suppression-reason", None)][..],
+    )]
+    fn test_filter_and_audit_architecture_rules(
+        #[case] content: &str,
+        #[case] lang: Language,
+        #[case] evaluated_names: &[&'static str],
+        #[case] expected: &[(&str, Option<&str>)],
+    ) {
+        let file = ParsedFile::new(content, lang);
+        let mut tracker = SuppressionTracker::from_file(&file, content);
+        let audited = HashSet::from([
+            "undeclared-component-dependency",
+            "missing-architecture-root",
+        ]);
+        let evaluated: HashSet<&str> = evaluated_names.iter().copied().collect();
+
+        let emitted = tracker
+            .filter_and_audit_architecture_rules(
+                Path::new("src/core.rs"),
+                Vec::new(),
+                RuleAuditScope::Enforce {
+                    audited_rules: &audited,
+                    evaluated_rules: &evaluated,
+                },
+            )
+            .diagnostics;
+        let rules: Vec<&str> = emitted
+            .iter()
+            .map(|diagnostic| diagnostic.rule_name.0)
+            .collect();
+        let expected_rules: Vec<&str> = expected.iter().map(|(rule, _)| *rule).collect();
+        let summaries_match = emitted
+            .iter()
+            .zip(expected)
+            .all(|(diagnostic, (_, needle))| {
+                needle.is_none_or(|text| diagnostic.message.summary.contains(text))
+            });
+        assert_eq!(rules, expected_rules);
+        assert!(summaries_match, "{emitted:?}");
+    }
+
+    #[rstest]
+    #[case::ignores_other_unexplained_directive_on_different_line(
+        indoc::indoc! {r"
+            // omni:disable-file [undeclared-component-dependency]
+            // omni:ignore [single-letter-name]
+            fn f() {}
+        "},
+        Language::Rust,
+        1
+    )]
+    #[case::excludes_chained_unexplained_tool_directive(
+        "value = 1  # omni:disable-file [undeclared-component-dependency]  # noqa\n",
+        Language::Python,
+        0
+    )]
+    fn test_unexplained_only_disallowed_file_spans(
+        #[case] content: &str,
+        #[case] lang: Language,
+        #[case] expected_count: usize,
+    ) {
+        let file = ParsedFile::new(content, lang);
+        let tracker = SuppressionTracker::from_file(&file, content);
+        let disallowed = HashSet::from(["undeclared-component-dependency"]);
+
+        assert_eq!(
+            tracker
+                .unexplained_only_disallowed_file_spans(&disallowed)
+                .len(),
+            expected_count
+        );
     }
 }

@@ -26,7 +26,8 @@ use crate::rule_catalog::{
     DiscoveryArgs, architecture_report_footer, code_report_footer, command_report_footer,
 };
 use crate::rule_selection::{
-    ConfigOverrides, load_command_config, load_config, load_config_for_paths,
+    ConfigOverrides, load_architecture_config_for_paths, load_command_config, load_config,
+    load_config_for_paths,
 };
 
 /// Exit status returned when all checks succeed or a discovery/help flag is rendered.
@@ -142,6 +143,10 @@ enum HookAgent {
     },
 }
 
+/// Arguments for `omnicoach arch`.
+///
+/// Global `--select` and `--ignore` flags are rejected because `arch` always evaluates every
+/// architecture check across the full enclosing project.
 #[derive(Args, Debug)]
 struct ArchitectureArgs {
     /// Paths to verify (expands to each enclosing project)
@@ -278,13 +283,9 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
                      and does not accept `--select`, `--ignore`, `--diff`, or `--diff-rev`"
                 );
             }
-            let overrides = ConfigOverrides {
-                config_path: cli.config_overrides.config_path,
-                ..ConfigOverrides::default()
-            };
             let config = load(
-                |effective| load_config_for_paths(&args.paths, effective),
-                &overrides,
+                |effective| load_architecture_config_for_paths(&args.paths, effective),
+                &cli.config_overrides,
             )?;
             run_architecture(&args.paths, &config.project, cli.format)
         }
@@ -407,13 +408,11 @@ fn run_architecture(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Error: no architecture declaration found under {joined_paths} (expected \
+        anyhow::bail!(
+            "no architecture declaration found under {joined_paths} (expected \
              `src/architecture.rs` with `define_architecture!` or `[[architecture.components]]` \
              in `.omnicoach.toml`)"
         );
-        return Ok(EXIT_ERROR);
     }
 
     if !report.diagnostics.is_empty() {
@@ -427,10 +426,10 @@ fn run_architecture(
             format!(", {} suppressed", report.suppressed_count)
         };
         if !report.diagnostics.is_empty() {
-            let footer = architecture_report_footer(CLI_BIN_NAME);
+            let footer = architecture_report_footer(CLI_BIN_NAME, &report.diagnostics);
             write_stdout_line_ignoring_broken_pipe(&footer)?;
             let summary = format!(
-                "Architecture FAILED: {} project(s) ({} components), {} violation(s){suppressed_suffix}.",
+                "Architecture FAILED: {} project(s) ({} component(s)), {} violation(s){suppressed_suffix}.",
                 report.project_count,
                 report.component_count,
                 report.diagnostics.len(),
@@ -438,7 +437,7 @@ fn run_architecture(
             write_stdout_line_ignoring_broken_pipe(&summary)?;
         } else if report.unreadable_files.is_empty() {
             let summary = format!(
-                "Architecture OK: {} project(s) ({} components), 0 violations{suppressed_suffix}.",
+                "Architecture OK: {} project(s) ({} component(s)), 0 violations{suppressed_suffix}.",
                 report.project_count, report.component_count,
             );
             write_stdout_line_ignoring_broken_pipe(&summary)?;
@@ -452,15 +451,20 @@ fn run_architecture(
                     working_dir
                         .as_deref()
                         .and_then(|dir| root.strip_prefix(dir).ok())
-                        .filter(|relative| !relative.as_os_str().is_empty())
-                        .unwrap_or(root.as_path())
+                        .map_or(root.as_path(), |relative| {
+                            if relative.as_os_str().is_empty() {
+                                Path::new(".")
+                            } else {
+                                relative
+                            }
+                        })
                         .to_string_lossy()
                         .into_owned()
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
             let note = format!(
-                "Note: {} sibling/nested project root(s) have no architecture declaration: {roots}",
+                "Note: {} other project root(s) have no architecture declaration: {roots}",
                 report.unconfigured_roots.len(),
             );
             write_stdout_line_ignoring_broken_pipe(&note)?;

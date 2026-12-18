@@ -2,8 +2,9 @@
 //!
 //! Antigravity's `PreToolUse` hook returns a permission decision (`deny`, `force_ask`,
 //! `auto_approve`, or empty stdout for no objection) and cannot attach non-blocking text on a file
-//! edit. Code lint warnings on a file edit are therefore queued in the conversation's artifact
-//! directory and injected as an ephemeral message on the next `PreInvocation`.
+//! edit. Code lint and architecture contract warnings on a file edit are therefore queued in the
+//! conversation's artifact directory and injected as an ephemeral message on the next
+//! `PreInvocation`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,7 @@ use super::event::{FileEdit, PreToolDecision, PreToolUseEvent, TextReplacement, 
 use super::runner::evaluate_pre_tool_use;
 use super::warning_queue::{QueuedWarning, WarningKind, WarningQueue};
 use crate::command_lint::contract::SandboxMode;
-use crate::rule_catalog::{architecture_report_footer, code_report_footer_for_rules};
+use crate::rule_catalog::{architecture_report_footer_for_rules, code_report_footer_for_rules};
 
 /// Subdirectory of the conversation's artifact directory that Antigravity reserves for session
 /// scratch files (used for both the deferred warning queue and `PreToolUseEvent::scratch_dir`).
@@ -134,18 +135,23 @@ fn serialize_pre_invocation(
     if warnings.is_empty() {
         return Ok(String::new());
     }
-    let architecture_warnings: Vec<&QueuedWarning> = warnings
-        .iter()
-        .filter(|warning| warning.kind == WarningKind::Architecture)
-        .collect();
-    let code_warnings: Vec<&QueuedWarning> = warnings
-        .iter()
-        .filter(|warning| warning.kind == WarningKind::Code)
-        .collect();
+    let mut architecture_warnings = Vec::new();
+    let mut code_warnings = Vec::new();
+    for warning in warnings {
+        match warning.kind {
+            WarningKind::Architecture => architecture_warnings.push(warning),
+            WarningKind::Code => code_warnings.push(warning),
+        }
+    }
     let mut sections = Vec::new();
     if !architecture_warnings.is_empty() {
         let formatted = join_warning_messages(&architecture_warnings);
-        let footer = architecture_report_footer("omnicoach");
+        let footer = architecture_report_footer_for_rules(
+            "omnicoach",
+            architecture_warnings
+                .iter()
+                .map(|warning| warning.rule_name.as_str()),
+        );
         sections.push(indoc::formatdoc! {"
             [omnicoach] Proposed file modification(s) triggered architecture contract check(s) (evaluated pre-edit; paired edits in the same turn may resolve transient findings — run `omnicoach arch` to verify):
 
@@ -1038,8 +1044,27 @@ mod tests {
             .expect("sections separated by divider");
 
         assert_eq!(steps.len(), 1);
-        assert!(architecture_section.contains("architecture contract check(s)"));
+        assert!(architecture_section.contains("Forbidden."));
         assert!(!architecture_section.contains("per-file-ignores"));
-        assert!(code_section.contains("code lint warnings"));
+        assert!(code_section.contains("Abbreviated."));
+    }
+
+    #[test]
+    fn serialize_pre_invocation_architecture_audit_only_omits_divider_and_ignore_note() {
+        let audit = QueuedWarning {
+            kind: WarningKind::Architecture,
+            rule_name: "file-level-architecture-suppression".to_owned(),
+            message: "src/core.rs:1:1: [file-level-architecture-suppression] Disallowed."
+                .to_owned(),
+        };
+        let serialized = serialize_pre_invocation(&[audit]).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid json");
+        let message = parsed["injectSteps"][0]["ephemeralMessage"]
+            .as_str()
+            .expect("message");
+
+        assert!(message.contains("Disallowed."));
+        assert!(!message.contains("\n\n---\n\n"));
+        assert!(!message.contains("Deliberate exceptions require"));
     }
 }

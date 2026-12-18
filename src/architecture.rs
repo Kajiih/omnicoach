@@ -9,19 +9,23 @@
 //! `docs/dev/decisions/006_architectural_dag_and_conformance.md`. `omnicoach arch` (and
 //! `tests/architecture_conformance.rs` for repository-specific invariants such as `PascalCase`
 //! naming, language isolation, and workspace export liveness) enforces:
-//! - **Naming**: a component is named after its module path (`code_lint::ast` →
-//!   `CodeLintAst`), and every source file declares its component.
+//! - **Naming & completeness**: a component is named after its module path (`code_lint::ast` →
+//!   `CodeLintAst`), every declared component has at least one `architecture_component!` root
+//!   (`missing-architecture-root`), and every source file declares its component.
 //! - **Reachability**: a module only imports from components its component depends on.
 //! - **Sibling isolation**: rule files inherit their parent's component and never import
 //!   from sibling rules; shared logic moves down to `code_lint::semantic` or `code_lint::ast`.
 //! - **Single public path**: every item has one canonical path. Cross-component imports use
-//!   `crate::`; `super::` / `self::` stay within a component subtree. A visible re-export is
-//!   allowed only from a private direct child (`mod child; pub use self::child::Item;`), and a
-//!   `macro_rules!` macro declares its path with `pub(crate) use name;` next to its definition
-//!   (`#[macro_export]` only in `src/lib.rs`).
+//!   `crate::`; `super::` / `self::` stay within a component subtree. A visible re-export
+//!   (`reexported-public-item`, enforced by `omnicoach code`) is allowed only from a private direct
+//!   child (`mod child; pub use self::child::Item;`), and a `macro_rules!` macro declares its path
+//!   with `pub(crate) use name;` next to its definition (`#[macro_export]` only in `src/lib.rs`).
 //! - **Encapsulation**: only `paths`, `diagnostic`, `rule_declaration`, `rule_selection`,
 //!   `code_lint::ast`, `code_lint::project`, and `command_lint::command` use component-owned
 //!   external crates (`owns_external`).
+//! - **Scoped suppressions**: `omnicoach arch` rejects file-level `omni:disable-file` directives
+//!   targeting architecture checks (`file-level-architecture-suppression`); exceptions require a
+//!   reasoned inline or declaration-level `omni:ignore`.
 
 omnicoach_arch::architecture_component!(Architecture);
 
@@ -133,7 +137,7 @@ omnicoach_arch::define_architecture! {
     /// Taxonomy queries, config selector resolution and rule option validation (`rule_selection`).
     RuleSelection       => [Diff, Paths, RuleDeclaration, CodeLintRules, CodeLintSuppression, CommandLintRules, Config] (owns_external: ["tagonomy"]),
     /// Rule list and single-rule Markdown rendering for discovery commands (`rule_catalog`).
-    RuleCatalog         => [RuleSelection, RuleDeclaration, CodeLintRules],
+    RuleCatalog         => [RuleSelection, RuleDeclaration],
 
     // --- Agent Lifecycle Hooks (`hook`) ---
     /// Agent-neutral tool-call evaluation, opt-in approval automation, per-agent protocol adapters, deferred warning queue, and in-memory virtual file patching (`hook`).
