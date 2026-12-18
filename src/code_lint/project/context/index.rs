@@ -123,41 +123,33 @@ impl<'s> ProjectIndex<'s> {
         } else {
             find_external_config_file(&base_layout.project_root, source)
         };
+        let aligned_config_root = config.root_dir.as_deref().and_then(|config_root| {
+            let resolved_config_root = base_layout.resolve_query_path(config_root);
+            align_enclosing_root(&base_layout.project_root, &resolved_config_root, source)
+        });
         let applies_to_project = is_explicit
-            || config.root_dir.as_deref().map_or_else(
-                || {
-                    config.architecture.is_some()
-                        || !config.context.source_roots.is_empty()
-                        || !matches!(external_config_lookup, ExternalConfigLookup::Found(_))
-                },
-                |config_root| {
-                    let resolved_config_root = base_layout.resolve_query_path(config_root);
-                    base_layout.project_root == resolved_config_root
-                        || (path_is_within(&base_layout.project_root, &resolved_config_root)
-                            && match &external_config_lookup {
-                                ExternalConfigLookup::Found(external_path) => {
-                                    external_path.parent() == Some(resolved_config_root.as_path())
-                                }
-                                ExternalConfigLookup::VcsBoundary(boundary) => {
-                                    path_is_within(&resolved_config_root, boundary)
-                                }
-                                ExternalConfigLookup::NotFound => true,
-                            })
-                },
-            );
+            || if config.root_dir.is_none() {
+                config.architecture.is_some()
+                    || !config.context.source_roots.is_empty()
+                    || !matches!(external_config_lookup, ExternalConfigLookup::Found(_))
+            } else {
+                aligned_config_root.as_deref().is_some_and(|aligned_root| {
+                    base_layout.project_root == aligned_root
+                        || match &external_config_lookup {
+                            ExternalConfigLookup::Found(external_path) => {
+                                external_path.parent() == Some(aligned_root)
+                            }
+                            ExternalConfigLookup::VcsBoundary(boundary) => {
+                                path_is_within(aligned_root, boundary)
+                            }
+                            ExternalConfigLookup::NotFound => true,
+                        }
+                })
+            };
         if applies_to_project {
             let mut effective_config = config.clone();
-            let resolved_root = effective_config.root_dir.as_deref().map_or_else(
-                || base_layout.project_root.clone(),
-                |root| base_layout.resolve_query_path(root),
-            );
-            let anchored_root =
-                if is_explicit && !path_is_within(&base_layout.project_root, &resolved_root) {
-                    base_layout.project_root.clone()
-                } else {
-                    resolved_root
-                };
-            effective_config.root_dir = Some(anchored_root);
+            effective_config.root_dir =
+                Some(aligned_config_root.unwrap_or_else(|| base_layout.project_root.clone()));
             let configured_roots = effective_config.configured_source_roots();
             let layout = base_layout.with_configured_roots(&configured_roots);
             return Ok(Self::new(layout, source).with_project_config(effective_config));
@@ -453,6 +445,28 @@ enum ExternalConfigLookup {
     Found(PathBuf),
     VcsBoundary(PathBuf),
     NotFound,
+}
+
+/// Returns `config_root` rewritten in `project_root`'s lexical prefix when `config_root`
+/// equals or encloses `project_root`, either lexically or across a symlink alias such as macOS
+/// `/var` → `/private/var`.
+fn align_enclosing_root(
+    project_root: &Path,
+    config_root: &Path,
+    source: &dyn FileSource,
+) -> Option<PathBuf> {
+    if path_is_within(project_root, config_root) {
+        return Some(config_root.to_path_buf());
+    }
+    let canonical_project = source.canonical_path(project_root)?;
+    let canonical_config = source.canonical_path(config_root)?;
+    if !canonical_project.starts_with(&canonical_config) {
+        return None;
+    }
+    project_root
+        .ancestors()
+        .find(|ancestor| source.canonical_path(ancestor).as_deref() == Some(&canonical_config))
+        .map(Path::to_path_buf)
 }
 
 fn find_external_config_file(start_dir: &Path, source: &dyn FileSource) -> ExternalConfigLookup {
@@ -1207,5 +1221,55 @@ mod tests {
         );
         assert!(index.may_apply_architecture_to_file(&root.join("src/lib.rs"), Language::Rust));
         assert!(index.has_architecture_spec().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_config_via_symlink_alias_preserves_enclosing_source_roots() {
+        use crate::code_lint::project::foundation::DiskFileSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_repo = temp.path().join("real");
+        let link_repo = temp.path().join("link");
+        let sub_dir = real_repo.join("packages/b");
+        std::fs::create_dir_all(sub_dir.join("src/pkg_b")).unwrap();
+        std::fs::write(sub_dir.join("pyproject.toml"), "[project]\nname = \"b\"\n").unwrap();
+        std::fs::write(sub_dir.join("src/pkg_b/__init__.py"), "value = 1\n").unwrap();
+        std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+
+        let mut link_config =
+            ProjectConfig::from_toml_str("[context]\nsource-roots = [\"packages/b/src\"]\n")
+                .unwrap();
+        link_config.root_dir = Some(link_repo.clone());
+        link_config.scope = ProjectConfigScope::Explicit;
+
+        let mut real_config = link_config.clone();
+        real_config.root_dir = Some(real_repo.clone());
+
+        let from_real =
+            ProjectIndex::discover_with_config(&sub_dir, &DiskFileSource, &link_config).unwrap();
+        let from_link = ProjectIndex::discover_with_config(
+            &link_repo.join("packages/b"),
+            &DiskFileSource,
+            &real_config,
+        )
+        .unwrap();
+
+        assert_eq!(
+            from_real.project_config().root_dir.as_deref(),
+            Some(real_repo.as_path())
+        );
+        assert_eq!(
+            from_real.layout().python.source_roots,
+            vec![real_repo.join("packages/b/src")]
+        );
+        assert_eq!(
+            from_link.project_config().root_dir.as_deref(),
+            Some(link_repo.as_path())
+        );
+        assert_eq!(
+            from_link.layout().python.source_roots,
+            vec![link_repo.join("packages/b/src")]
+        );
     }
 }

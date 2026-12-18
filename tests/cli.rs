@@ -1970,7 +1970,11 @@ fn test_architecture_explicit_repo_config_preserves_source_roots_and_counts_once
         &["--config", config_path.to_str().unwrap(), "arch", "."],
         &repo,
     );
-    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.code, 1,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
     assert!(
         output.stdout.contains("undeclared-component-dependency"),
         "{}",

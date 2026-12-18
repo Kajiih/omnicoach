@@ -53,6 +53,12 @@ pub trait FileSource: Send + Sync {
 
     /// Returns the working directory used to resolve relative paths against this source, if any.
     fn current_dir(&self) -> Option<PathBuf>;
+
+    /// Returns the canonicalized filesystem path for `path` when the backing source supports
+    /// symlink resolution, or `None` for purely virtual sources or missing paths.
+    fn canonical_path(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Real OS filesystem implementation of [`FileSource`].
@@ -91,6 +97,10 @@ impl FileSource for DiskFileSource {
 
     fn current_dir(&self) -> Option<PathBuf> {
         std::env::current_dir().ok()
+    }
+
+    fn canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        fs::canonicalize(path).ok()
     }
 }
 
@@ -300,6 +310,10 @@ impl<B: FileSource> FileSource for OverlayFileSource<B> {
 
     fn current_dir(&self) -> Option<PathBuf> {
         self.base.current_dir()
+    }
+
+    fn canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        self.base.canonical_path(&self.resolve_path(path))
     }
 }
 
