@@ -15,7 +15,7 @@ use crate::code_lint::graph::{
 };
 use crate::code_lint::project::ProjectConfig;
 use crate::code_lint::runner::{
-    LintOptions, UnreadableFile, run_architecture_check, run_code_lint,
+    ArchitectureReport, LintOptions, UnreadableFile, run_architecture_check, run_code_lint,
 };
 use crate::command_lint::contract::{CommandContext, SandboxMode};
 use crate::command_lint::runner::run_command_lint;
@@ -30,7 +30,8 @@ use crate::rule_selection::{
     load_config_for_paths,
 };
 
-/// Exit status returned when all checks succeed or a discovery/help flag is rendered.
+/// Exit status returned when all checks succeed, `arch --if-configured` finds no declared
+/// architecture, or a discovery/help flag is rendered.
 pub const EXIT_SUCCESS: u8 = 0;
 
 /// Exit status returned when one or more lint violations are reported.
@@ -152,6 +153,10 @@ struct ArchitectureArgs {
     /// Paths to verify (expands to each enclosing project)
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
+
+    /// Skip and exit 0 with a note in plain output when no architecture declaration is found (conflicts with `--config`)
+    #[arg(long)]
+    if_configured: bool,
 }
 
 #[derive(Args, Debug)]
@@ -283,11 +288,26 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
                      and does not accept `--select`, `--ignore`, `--diff`, or `--diff-rev`"
                 );
             }
+            // Enforced here rather than via `clap`'s `conflicts_with` because `--config` is a
+            // global arg on `CliArgs` and `clap` validates subcommands before propagating parent
+            // globals (`omnicoach --config <path> arch --if-configured` would bypass it).
+            let empty_policy = match (
+                cli.config_overrides.config_path.is_some(),
+                args.if_configured,
+            ) {
+                (true, true) => {
+                    anyhow::bail!(
+                        "`omnicoach arch` does not accept `--if-configured` together with `--config`"
+                    );
+                }
+                (false, true) => EmptyArchitecturePolicy::Skip,
+                (_, false) => EmptyArchitecturePolicy::FailClosed,
+            };
             let config = load(
                 |effective| load_architecture_config_for_paths(&args.paths, effective),
                 &cli.config_overrides,
             )?;
-            run_architecture(&args.paths, &config.project, cli.format)
+            run_architecture(&args.paths, &config.project, cli.format, empty_policy)
         }
         DomainCommand::Hook(args) => {
             match args.agent {
@@ -396,23 +416,21 @@ fn run_hook_io<R: io::Read, W: io::Write, E: std::fmt::Display>(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyArchitecturePolicy {
+    FailClosed,
+    Skip,
+}
+
 fn run_architecture(
     paths: &[PathBuf],
     project_config: &ProjectConfig,
     format: OutputFormat,
+    empty_policy: EmptyArchitecturePolicy,
 ) -> anyhow::Result<u8> {
     let report = run_architecture_check(paths, project_config)?;
     if report.project_count == 0 {
-        let joined_paths = paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        anyhow::bail!(
-            "no architecture declaration found under {joined_paths} (expected \
-             `src/architecture.rs` with `define_architecture!` or `[[architecture.components]]` \
-             in `.omnicoach.toml`)"
-        );
+        return handle_empty_architecture(paths, &report, format, empty_policy);
     }
 
     if !report.diagnostics.is_empty() {
@@ -443,26 +461,7 @@ fn run_architecture(
             write_stdout_line_ignoring_broken_pipe(&summary)?;
         }
         if !report.unconfigured_roots.is_empty() {
-            let working_dir = std::env::current_dir().ok();
-            let roots = report
-                .unconfigured_roots
-                .iter()
-                .map(|root| {
-                    working_dir
-                        .as_deref()
-                        .and_then(|dir| root.strip_prefix(dir).ok())
-                        .map_or(root.as_path(), |relative| {
-                            if relative.as_os_str().is_empty() {
-                                Path::new(".")
-                            } else {
-                                relative
-                            }
-                        })
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
+            let roots = format_unconfigured_roots(&report.unconfigured_roots);
             let note = format!(
                 "Note: {} other project root(s) have no architecture declaration: {roots}",
                 report.unconfigured_roots.len(),
@@ -474,6 +473,71 @@ fn run_architecture(
         !report.unreadable_files.is_empty(),
         !report.diagnostics.is_empty(),
     ))
+}
+
+fn handle_empty_architecture(
+    paths: &[PathBuf],
+    report: &ArchitectureReport,
+    format: OutputFormat,
+    policy: EmptyArchitecturePolicy,
+) -> anyhow::Result<u8> {
+    match policy {
+        EmptyArchitecturePolicy::FailClosed => {
+            let joined_paths = format_paths(paths);
+            anyhow::bail!(
+                "no architecture declaration found under {joined_paths} (expected \
+                 `src/architecture.rs` with `define_architecture!` or `[[architecture.components]]` \
+                 in `.omnicoach.toml`)"
+            );
+        }
+        EmptyArchitecturePolicy::Skip => {
+            if format == OutputFormat::Plain {
+                let note = if report.unconfigured_roots.is_empty() {
+                    let joined_paths = format_paths(paths);
+                    format!(
+                        "Note: no architecture declaration found under {joined_paths}; skipping."
+                    )
+                } else {
+                    let roots = format_unconfigured_roots(&report.unconfigured_roots);
+                    format!(
+                        "Note: no architecture declaration found (unconfigured project root(s): {roots}); skipping."
+                    )
+                };
+                write_stdout_line_ignoring_broken_pipe(&note)?;
+            }
+            Ok(EXIT_SUCCESS)
+        }
+    }
+}
+
+fn format_unconfigured_roots(unconfigured_roots: &[PathBuf]) -> String {
+    let working_dir = std::env::current_dir().ok();
+    unconfigured_roots
+        .iter()
+        .map(|root| {
+            working_dir
+                .as_deref()
+                .and_then(|dir| root.strip_prefix(dir).ok())
+                .map_or(root.as_path(), |relative| {
+                    if relative.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        relative
+                    }
+                })
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn run_code(options: &LintOptions, config: &Config, format: OutputFormat) -> anyhow::Result<u8> {

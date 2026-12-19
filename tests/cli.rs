@@ -2166,6 +2166,247 @@ fn test_architecture_missing_declaration_exits_two() {
 }
 
 #[rstest::rstest]
+#[case::plain_root(
+    &["arch", "--if-configured"],
+    &["src/lib.rs"],
+    "Note: no architecture declaration found (unconfigured project root(s): .); skipping.\n"
+)]
+#[case::plain_multiple_crates(
+    &["arch", "--if-configured"],
+    &["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs"],
+    "Note: no architecture declaration found (unconfigured project root(s): crates/alpha, crates/beta); skipping.\n"
+)]
+#[case::json_root(&["arch", "--if-configured", "--format", "json"], &["src/lib.rs"], "")]
+fn test_architecture_if_configured_skips_unconfigured_crate(
+    #[case] args: &[&str],
+    #[case] source_paths: &[&str],
+    #[case] expected_stdout: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let files: Vec<(String, &'static str)> = source_paths
+        .iter()
+        .flat_map(|source_path| {
+            let manifest_path = std::path::Path::new(source_path)
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("Cargo.toml")
+                .to_string_lossy()
+                .into_owned();
+            [
+                (
+                    manifest_path,
+                    indoc! {r#"
+                        [package]
+                        name = "plain"
+                        version = "0.1.0"
+                        edition = "2024"
+                    "#},
+                ),
+                ((*source_path).to_string(), "pub fn value() -> i32 { 1 }\n"),
+            ]
+        })
+        .collect();
+    let file_refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), *body))
+        .collect();
+    write_fixture_files(temp.path(), &file_refs);
+
+    let output = run_cli_output(args, temp.path());
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, expected_stdout);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+}
+
+#[test]
+fn test_architecture_if_configured_formats_root_outside_cwd() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            ("workspace/.keep", ""),
+            (
+                "sibling/Cargo.toml",
+                indoc! {r#"
+                    [package]
+                    name = "sibling"
+                    version = "0.1.0"
+                    edition = "2024"
+                "#},
+            ),
+            ("sibling/src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ],
+    );
+    let canonical_sibling = fs::canonicalize(temp.path().join("sibling")).unwrap();
+
+    let output = run_cli_output(
+        &["arch", "--if-configured", "../sibling"],
+        &temp.path().join("workspace"),
+    );
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Note: no architecture declaration found (unconfigured project root(s): {}); skipping.\n",
+            canonical_sibling.display()
+        )
+    );
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+}
+
+#[rstest::rstest]
+#[case::plain(
+    &["arch", "--if-configured", "docs", "notes"],
+    "Note: no architecture declaration found under docs, notes; skipping.\n"
+)]
+#[case::json(&["arch", "--if-configured", "--format", "json", "docs"], "")]
+fn test_architecture_if_configured_skips_directory_without_sources(
+    #[case] args: &[&str],
+    #[case] expected_stdout: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            ("docs/guide.md", "# Guide\n"),
+            ("notes/todo.md", "# Notes\n"),
+        ],
+    );
+
+    let output = run_cli_output(args, temp.path());
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, expected_stdout);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+}
+
+#[test]
+fn test_architecture_if_configured_skips_code_only_config() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (".omnicoach.toml", "select = [\"naming\"]\n"),
+            ("src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ],
+    );
+
+    let output = run_cli_output(&["arch", "--if-configured"], temp.path());
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "Note: no architecture declaration found (unconfigured project root(s): .); skipping.\n"
+    );
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+}
+
+#[rstest::rstest]
+#[case::clean(
+    indoc! {r"
+        omnicoach_arch::architecture_component!(Core);
+        pub fn compute() -> i32 {
+            1
+        }
+    "},
+    0,
+    &["Architecture OK: 1 project(s)"]
+)]
+#[case::violation(
+    indoc! {r"
+        omnicoach_arch::architecture_component!(Core);
+        pub fn compute() -> i32 {
+            crate::app::run()
+        }
+    "},
+    1,
+    &["undeclared-component-dependency", "Architecture FAILED: 1 project(s) (3 component(s)), 1 violation(s)."]
+)]
+fn test_architecture_if_configured_enforces_configured_crate(
+    #[case] core_source: &str,
+    #[case] expected_code: i32,
+    #[case] expected_fragments: &[&str],
+) {
+    let temp = tempfile::tempdir().unwrap();
+    write_rust_architecture_crate(temp.path(), "sample");
+    write_fixture_files(temp.path(), &[("src/core.rs", core_source)]);
+
+    let output = run_cli_output(&["arch", "--if-configured"], temp.path());
+    assert_eq!(output.code, expected_code, "stderr: {}", output.stderr);
+    assert!(
+        expected_fragments
+            .iter()
+            .all(|fragment| output.stdout.contains(fragment)),
+        "expected {expected_fragments:?} in:\n{}",
+        output.stdout
+    );
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+}
+
+#[test]
+fn test_architecture_if_configured_missing_path_exits_two() {
+    let temp = tempfile::tempdir().unwrap();
+
+    let output = run_cli_output(&["arch", "--if-configured", "missing-dir"], temp.path());
+    assert_eq!(
+        output.code, 2,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output.stderr.contains("Path does not exist"),
+        "{}",
+        output.stderr
+    );
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+}
+
+#[rstest::rstest]
+#[case::malformed_toml(".omnicoach.toml", b"[invalid".as_slice(), "Failed to load configuration")]
+#[case::invalid_macro(
+    "src/architecture.rs",
+    b"omnicoach_arch::define_architecture! { ??? }\n".as_slice(),
+    "invalid `define_architecture!` declaration"
+)]
+#[case::unreadable_architecture_file(
+    "src/architecture.rs",
+    b"\xff\xfe".as_slice(),
+    "failed to read"
+)]
+fn test_architecture_if_configured_preserves_error_exit_codes(
+    #[case] relative_path: &str,
+    #[case] bytes: &[u8],
+    #[case] expected_stderr: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(
+        temp.path(),
+        &[
+            (
+                "Cargo.toml",
+                indoc! {r#"
+                    [package]
+                    name = "broken"
+                    version = "0.1.0"
+                    edition = "2024"
+                "#},
+            ),
+            ("src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ],
+    );
+    fs::write(temp.path().join(relative_path), bytes).unwrap();
+
+    let output = run_cli_output(&["arch", "--if-configured"], temp.path());
+    assert_eq!(
+        output.code, 2,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(output.stderr.contains(expected_stderr), "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+}
+
+#[rstest::rstest]
 #[case::source_file("src/broken.rs")]
 #[case::architecture_file("src/architecture.rs")]
 fn test_architecture_unreadable_file_exits_two_without_ok(#[case] relative_path: &str) {
@@ -2342,11 +2583,28 @@ fn test_architecture_ignores_config_ignore_and_per_file_ignores() {
 #[case::sub_diff_rev(&["arch", "--diff-rev", "@-"], "unexpected argument")]
 #[case::sub_select(&["arch", "--select", "testing"], "does not accept")]
 #[case::sub_ignore(&["arch", "--ignore", "opinionated"], "does not accept")]
-fn test_architecture_rejects_selection_and_diff_flags(
+#[case::global_config_with_if_configured(
+    &["--config", "missing.toml", "arch", "--if-configured"],
+    "does not accept `--if-configured` together with `--config`"
+)]
+#[case::sub_config_before_if_configured(
+    &["arch", "--config", "missing.toml", "--if-configured"],
+    "does not accept `--if-configured` together with `--config`"
+)]
+#[case::sub_config_after_if_configured(
+    &["arch", "--if-configured", "--config", "missing.toml"],
+    "does not accept `--if-configured` together with `--config`"
+)]
+#[case::global_existing_config_with_if_configured(
+    &["--config", "existing.toml", "arch", "--if-configured"],
+    "does not accept `--if-configured` together with `--config`"
+)]
+fn test_architecture_rejects_incompatible_flags(
     #[case] args: &[&str],
     #[case] expected_stderr: &str,
 ) {
     let temp = tempfile::tempdir().unwrap();
+    write_fixture_files(temp.path(), &[("existing.toml", "select = [\"naming\"]\n")]);
 
     let output = run_cli_output(args, temp.path());
     assert_eq!(
@@ -2355,6 +2613,7 @@ fn test_architecture_rejects_selection_and_diff_flags(
         output.stdout, output.stderr
     );
     assert!(output.stderr.contains(expected_stderr), "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
 }
 
 #[rstest::rstest]
