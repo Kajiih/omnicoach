@@ -1,9 +1,12 @@
 //! Include/exclude tag rules where narrower tags override broader ones.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use fixedbitset::{Block, FixedBitSet};
+use thiserror::Error;
 
+use crate::errors::Errors;
 use crate::expr::Expr;
 use crate::tag_set::TagSet;
 use crate::vocabulary::{TagId, Vocabulary};
@@ -19,10 +22,41 @@ pub enum Verdict {
 
 /// A tag given both [`Verdict::Include`] and [`Verdict::Exclude`], which [`TagSelection::new`]
 /// and [`TagSelection::override_with`] reject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Error)]
+#[error("conflicting include and exclude directives for tag #{}", self.tag.index())]
 pub struct TagConflict {
     /// The conflicting tag.
     pub tag: TagId,
+}
+
+impl TagConflict {
+    /// Returns a [`fmt::Display`] adapter formatting this conflict with the tag's canonical label
+    /// from `vocabulary`.
+    #[must_use]
+    pub const fn display(self, vocabulary: &Vocabulary) -> TagConflictDisplay<'_> {
+        TagConflictDisplay {
+            conflict: self,
+            vocabulary,
+        }
+    }
+}
+
+/// Vocabulary-backed [`fmt::Display`] adapter for a [`TagConflict`], returned by
+/// [`TagConflict::display`].
+#[derive(Debug, Clone, Copy)]
+pub struct TagConflictDisplay<'a> {
+    conflict: TagConflict,
+    vocabulary: &'a Vocabulary,
+}
+
+impl fmt::Display for TagConflictDisplay<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "`{}` cannot be both included and excluded",
+            self.vocabulary.tag(self.conflict.tag).label
+        )
+    }
 }
 
 /// A [`TagSelection`]'s verdict on a [`TagSet`], and why.
@@ -78,7 +112,7 @@ impl<'a> TagSelection<'a> {
         vocabulary: &'a Vocabulary,
         default: Verdict,
         directives: impl IntoIterator<Item = (TagId, Verdict)>,
-    ) -> Result<Self, Vec<TagConflict>> {
+    ) -> Result<Self, Errors<TagConflict>> {
         let tag_count = vocabulary.tags().len();
         let mut included = FixedBitSet::with_capacity(tag_count);
         let mut excluded = FixedBitSet::with_capacity(tag_count);
@@ -105,10 +139,12 @@ impl<'a> TagSelection<'a> {
                 excluded,
             })
         } else {
-            Err(conflicting
-                .into_iter()
-                .map(|tag| TagConflict { tag })
-                .collect())
+            Err(Errors::new(
+                conflicting
+                    .into_iter()
+                    .map(|tag| TagConflict { tag })
+                    .collect(),
+            ))
         }
     }
 
@@ -127,7 +163,7 @@ impl<'a> TagSelection<'a> {
     pub fn override_with(
         &self,
         directives: impl IntoIterator<Item = (TagId, Verdict)>,
-    ) -> Result<Self, Vec<TagConflict>> {
+    ) -> Result<Self, Errors<TagConflict>> {
         let layer = Self::new(self.vocabulary, self.default, directives)?;
         Ok(self.merge_layer(&layer))
     }
@@ -616,7 +652,21 @@ mod tests {
         .unwrap_err();
         let mut expected = vec![TagConflict { tag: os }, TagConflict { tag: linux }];
         expected.sort_by_key(|conflict| conflict.tag);
-        assert_eq!(conflicts, expected);
+        assert_eq!(conflicts.as_slice(), expected.as_slice());
+        assert_eq!(
+            conflicts[0].display(&vocab).to_string(),
+            format!(
+                "`{}` cannot be both included and excluded",
+                vocab.tag(conflicts[0].tag).label
+            )
+        );
+        assert_eq!(
+            conflicts[0].to_string(),
+            format!(
+                "conflicting include and exclude directives for tag #{}",
+                conflicts[0].tag.index()
+            )
+        );
     }
 
     #[rstest]
@@ -710,7 +760,7 @@ mod tests {
             .unwrap_err();
         let mut expected = vec![TagConflict { tag: os }, TagConflict { tag: linux }];
         expected.sort_by_key(|conflict| conflict.tag);
-        assert_eq!(conflicts, expected);
+        assert_eq!(conflicts.as_slice(), expected.as_slice());
     }
 
     #[rstest]

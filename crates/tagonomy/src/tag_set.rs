@@ -3,6 +3,7 @@
 use fixedbitset::FixedBitSet;
 use thiserror::Error;
 
+use crate::errors::Errors;
 use crate::tag::Tag;
 use crate::vocabulary::{TagId, Vocabulary};
 
@@ -86,7 +87,7 @@ impl TagSet {
     pub fn new(
         vocabulary: &Vocabulary,
         tags: impl IntoIterator<Item = Tag>,
-    ) -> Result<Self, Vec<TagSetError>> {
+    ) -> Result<Self, Errors<TagSetError>> {
         let mut errors = Vec::new();
         let mut explicit = Vec::new();
         let mut repeated = FixedBitSet::with_capacity(vocabulary.tags().len());
@@ -141,7 +142,7 @@ impl TagSet {
                 effective,
             })
         } else {
-            Err(errors)
+            Err(Errors::new(errors))
         }
     }
 

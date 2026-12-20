@@ -1,8 +1,10 @@
 //! Include/exclude rules over a [`Catalog`] combining exact item overrides with tag rules.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use crate::catalog::{Catalog, ItemId, Selector};
+use crate::errors::Errors;
 use crate::tag_selection::{TagReason, TagSelection, Verdict};
 use crate::vocabulary::TagId;
 
@@ -12,6 +14,62 @@ use crate::vocabulary::TagId;
 pub struct Conflict {
     /// The conflicting selector.
     pub selector: Selector,
+}
+
+impl Conflict {
+    /// Returns a [`fmt::Display`] adapter formatting this conflict with the selector's canonical
+    /// name or tag label from `catalog`.
+    #[must_use]
+    pub const fn display<T>(self, catalog: &Catalog<T>) -> ConflictDisplay<'_, T> {
+        ConflictDisplay {
+            conflict: self,
+            catalog,
+        }
+    }
+}
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.selector {
+            Selector::Item(item) => write!(
+                formatter,
+                "conflicting include and exclude directives for item #{}",
+                item.index()
+            ),
+            Selector::Tag(tag) => write!(
+                formatter,
+                "conflicting include and exclude directives for tag #{}",
+                tag.index()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+/// Catalog-backed [`fmt::Display`] adapter for a [`Conflict`], returned by [`Conflict::display`].
+#[derive(Debug)]
+pub struct ConflictDisplay<'a, T = ()> {
+    conflict: Conflict,
+    catalog: &'a Catalog<T>,
+}
+
+impl<T> Clone for ConflictDisplay<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for ConflictDisplay<'_, T> {}
+
+impl<T> fmt::Display for ConflictDisplay<'_, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self.conflict.selector {
+            Selector::Item(item) => self.catalog.name(item),
+            Selector::Tag(tag) => self.catalog.vocabulary().tag(tag).label,
+        };
+        write!(formatter, "`{label}` cannot be both included and excluded")
+    }
 }
 
 /// A [`Selection`]'s verdict on a catalog item, and why.
@@ -79,7 +137,7 @@ impl<'a, T> Selection<'a, T> {
         catalog: &'a Catalog<T>,
         default: Verdict,
         directives: impl IntoIterator<Item = (Selector, Verdict)>,
-    ) -> Result<Self, Vec<Conflict>> {
+    ) -> Result<Self, Errors<Conflict>> {
         let mut items = BTreeMap::new();
         let mut tag_directives = Vec::new();
         let mut conflicting = BTreeSet::new();
@@ -115,10 +173,12 @@ impl<'a, T> Selection<'a, T> {
                 items,
                 tags: built,
             }),
-            _ => Err(conflicting
-                .into_iter()
-                .map(|selector| Conflict { selector })
-                .collect()),
+            _ => Err(Errors::new(
+                conflicting
+                    .into_iter()
+                    .map(|selector| Conflict { selector })
+                    .collect(),
+            )),
         }
     }
 
@@ -137,7 +197,7 @@ impl<'a, T> Selection<'a, T> {
     pub fn override_with(
         &self,
         directives: impl IntoIterator<Item = (Selector, Verdict)>,
-    ) -> Result<Self, Vec<Conflict>> {
+    ) -> Result<Self, Errors<Conflict>> {
         let layer = Self::new(self.catalog, self.tags.default_verdict(), directives)?;
         let mut items = self.items.clone();
         items.extend(layer.items);
@@ -539,7 +599,7 @@ mod tests {
             ])
             .unwrap_err();
         assert_eq!(
-            conflicts,
+            conflicts.as_slice(),
             [
                 Conflict { selector: rule },
                 Conflict { selector: child },
@@ -561,13 +621,39 @@ mod tests {
             (child, Verdict::Exclude),
             (rule, Verdict::Exclude),
         ];
+        let conflicts = Selection::new(&catalog, Verdict::Include, conflicting).unwrap_err();
         assert_eq!(
-            Selection::new(&catalog, Verdict::Include, conflicting).unwrap_err(),
+            conflicts.as_slice(),
             [
                 Conflict { selector: rule },
                 Conflict { selector: child },
                 Conflict { selector: other },
             ]
+        );
+    }
+
+    #[test]
+    fn conflict_display_formats_raw_ids_and_catalog_labels() {
+        let catalog = one_rule_catalog(&[CHILD, OTHER, OPINIONATED]);
+        let [rule, child] = ["rule", "child"].map(|label| catalog.resolve(label).unwrap());
+        let item_conflict = Conflict { selector: rule };
+        let tag_conflict = Conflict { selector: child };
+
+        assert_eq!(
+            item_conflict.to_string(),
+            "conflicting include and exclude directives for item #0"
+        );
+        assert_eq!(
+            tag_conflict.to_string(),
+            "conflicting include and exclude directives for tag #0"
+        );
+        assert_eq!(
+            item_conflict.display(&catalog).to_string(),
+            "`rule` cannot be both included and excluded"
+        );
+        assert_eq!(
+            tag_conflict.display(&catalog).to_string(),
+            "`child` cannot be both included and excluded"
         );
     }
 

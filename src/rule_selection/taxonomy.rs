@@ -359,7 +359,7 @@ fn rule_item(
 }
 
 /// Formats `errors` as display strings.
-fn format_errors(errors: Vec<impl ToString>) -> Vec<String> {
+fn format_errors(errors: impl IntoIterator<Item = impl ToString>) -> Vec<String> {
     errors.into_iter().map(|error| error.to_string()).collect()
 }
 

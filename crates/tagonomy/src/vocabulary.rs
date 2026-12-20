@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use fixedbitset::FixedBitSet;
 use thiserror::Error;
 
+use crate::errors::Errors;
 use crate::tag::{Tag, TagGroup};
 
 /// Compact handle for a tag inside a [`Vocabulary`].
@@ -103,7 +104,7 @@ impl Vocabulary {
     ///
     /// Returns every [`VocabularyError`] in a deterministic order. Duplicate labels are reported
     /// first on their own, since implication checks require unique labels.
-    pub fn new(tags: impl IntoIterator<Item = Tag>) -> Result<Self, Vec<VocabularyError>> {
+    pub fn new(tags: impl IntoIterator<Item = Tag>) -> Result<Self, Errors<VocabularyError>> {
         let mut interner = Interner::default();
         let given: Vec<TagId> = tags
             .into_iter()
@@ -145,10 +146,12 @@ impl Vocabulary {
                 .filter(|&label| groups.iter().any(|group| loosely_equal(label, group.name))),
         );
         if !duplicates.is_empty() {
-            return Err(duplicates
-                .into_iter()
-                .map(|label| VocabularyError::DuplicateLabel { label })
-                .collect());
+            return Err(Errors::new(
+                duplicates
+                    .into_iter()
+                    .map(|label| VocabularyError::DuplicateLabel { label })
+                    .collect(),
+            ));
         }
         let children = compute_children(&parents);
         let closures = compute_closures(&parents, &children);
@@ -166,7 +169,7 @@ impl Vocabulary {
         if unsatisfiable.is_empty() {
             Ok(vocabulary)
         } else {
-            Err(unsatisfiable)
+            Err(Errors::new(unsatisfiable))
         }
     }
 

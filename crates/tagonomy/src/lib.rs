@@ -103,6 +103,7 @@
 //! ```
 
 mod catalog;
+mod errors;
 mod expr;
 mod selection;
 mod tag;
@@ -111,12 +112,15 @@ mod tag_set;
 mod vocabulary;
 
 pub use self::catalog::{Catalog, CatalogError, Item, ItemId, LabelError, Selector};
+pub use self::errors::Errors;
 pub use self::expr::{
     ContradictionKind, Expr, ExprDisplay, ExprParseError, ExprParseErrorKind, ExprWarning,
     TautologyKind,
 };
-pub use self::selection::{Conflict, Decision, Reason, Selection};
+pub use self::selection::{Conflict, ConflictDisplay, Decision, Reason, Selection};
 pub use self::tag::{Cardinality, Tag, TagGroup};
-pub use self::tag_selection::{TagConflict, TagDecision, TagReason, TagSelection, Verdict};
+pub use self::tag_selection::{
+    TagConflict, TagConflictDisplay, TagDecision, TagReason, TagSelection, Verdict,
+};
 pub use self::tag_set::{TagSet, TagSetError};
 pub use self::vocabulary::{TagId, TagLookupError, Vocabulary, VocabularyError};

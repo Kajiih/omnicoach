@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
+use crate::errors::Errors;
 use crate::tag::{Tag, TagGroup};
 use crate::tag_set::{TagSet, TagSetError};
 use crate::vocabulary::{TagId, TagLookupError, Vocabulary};
@@ -14,6 +15,13 @@ use crate::vocabulary::{TagId, TagLookupError, Vocabulary};
 /// catalog). Passing it to a different catalog can panic or return the wrong item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItemId(usize);
+
+impl ItemId {
+    /// The id's position.
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
+}
 
 /// An item to catalog: a unique name, its explicit tags, and its domain payload.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -120,7 +128,7 @@ impl<T> Catalog<T> {
     pub fn new(
         vocabulary: Vocabulary,
         items: impl IntoIterator<Item = Item<T>>,
-    ) -> Result<Self, Vec<CatalogError>> {
+    ) -> Result<Self, Errors<CatalogError>> {
         Self::new_with(vocabulary, items, |_, _, value| value)
     }
 
@@ -138,7 +146,7 @@ impl<T> Catalog<T> {
         vocabulary: Vocabulary,
         items: impl IntoIterator<Item = Item<S>>,
         mut build: impl FnMut(ItemId, &TagSet, S) -> T,
-    ) -> Result<Self, Vec<CatalogError>> {
+    ) -> Result<Self, Errors<CatalogError>> {
         let mut errors = Vec::new();
         let mut names = BTreeMap::new();
         let mut reported_collisions = BTreeSet::new();
@@ -167,7 +175,7 @@ impl<T> Catalog<T> {
             }
         }
         if !errors.is_empty() {
-            return Err(errors);
+            return Err(Errors::new(errors));
         }
 
         let mut entries = Vec::with_capacity(validated.len());
@@ -310,7 +318,9 @@ mod tests {
         Item::named(name, tags)
     }
 
-    fn build_catalog(items: impl IntoIterator<Item = Item>) -> Result<Catalog, Vec<CatalogError>> {
+    fn build_catalog(
+        items: impl IntoIterator<Item = Item>,
+    ) -> Result<Catalog, Errors<CatalogError>> {
         let vocabulary =
             Vocabulary::new([JJ, TESTING, OPINIONATED, UNOPINIONATED, TESTS_ONLY]).unwrap();
         Catalog::new(vocabulary, items)
