@@ -83,6 +83,7 @@ pub enum TagLookupError {
 pub struct Vocabulary {
     tags: Vec<Tag>,
     parents: Vec<Vec<TagId>>,
+    children: Vec<Vec<TagId>>,
     /// For each tag, the set of tags it implies (including itself).
     closures: Vec<FixedBitSet>,
     /// For each tag, the strictly narrower tags that imply it.
@@ -149,11 +150,13 @@ impl Vocabulary {
                 .map(|label| VocabularyError::DuplicateLabel { label })
                 .collect());
         }
-        let closures = compute_closures(&parents);
+        let children = compute_children(&parents);
+        let closures = compute_closures(&parents, &children);
         let strict_narrower = compute_strict_narrower(&closures);
         let vocabulary = Self {
             tags,
             parents,
+            children,
             closures,
             strict_narrower,
             labels,
@@ -238,6 +241,49 @@ impl Vocabulary {
     #[must_use]
     pub fn implies(&self, narrower: TagId, broader: TagId) -> bool {
         self.closures[narrower.0].contains(broader.0)
+    }
+
+    /// The broader tags `id` directly declares in `implies`, in declaration order (deduplicated).
+    ///
+    /// Reflects declared edges rather than a transitively reduced cover, and includes cross-group
+    /// implications.
+    #[must_use]
+    pub fn direct_parents(&self, id: TagId) -> &[TagId] {
+        &self.parents[id.0]
+    }
+
+    /// The narrower tags that directly declare `id` in `implies`, in vocabulary order.
+    ///
+    /// Reflects declared edges rather than a transitively reduced cover, and includes cross-group
+    /// implications.
+    #[must_use]
+    pub fn direct_children(&self, id: TagId) -> &[TagId] {
+        &self.children[id.0]
+    }
+
+    /// Every strictly broader tag that `id` implies (excluding `id` itself), in vocabulary order.
+    pub fn ancestors(&self, id: TagId) -> impl Iterator<Item = TagId> + '_ {
+        self.closures[id.0]
+            .ones()
+            .filter(move |&other| other != id.0)
+            .map(TagId)
+    }
+
+    /// Every strictly narrower tag that implies `id` (excluding `id` itself), in vocabulary order.
+    pub fn descendants(&self, id: TagId) -> impl Iterator<Item = TagId> + '_ {
+        self.strict_narrower[id.0].ones().map(TagId)
+    }
+
+    /// Whether `id` implies no broader tags.
+    #[must_use]
+    pub fn is_root(&self, id: TagId) -> bool {
+        self.parents[id.0].is_empty()
+    }
+
+    /// Whether no narrower tag implies `id`.
+    #[must_use]
+    pub fn is_leaf(&self, id: TagId) -> bool {
+        self.children[id.0].is_empty()
     }
 
     /// A shortest implication chain from `narrower` up to `broader`, listed from `broader`
@@ -374,15 +420,16 @@ impl Interner {
     /// Records the tags `id` directly implies, adding and linking those not added yet.
     fn link(&mut self, id: TagId) {
         let implies = self.tags[id.0].implies;
-        let parents = implies
-            .iter()
-            .map(|&parent| {
-                if let Some(added) = self.add(parent) {
-                    self.link(added);
-                }
-                self.labels[parent.label]
-            })
-            .collect();
+        let mut parents = Vec::with_capacity(implies.len());
+        for &parent in implies {
+            if let Some(added) = self.add(parent) {
+                self.link(added);
+            }
+            let parent_id = self.labels[parent.label];
+            if !parents.contains(&parent_id) {
+                parents.push(parent_id);
+            }
+        }
         self.parents[id.0] = parents;
     }
 
@@ -419,41 +466,43 @@ fn loosely_equal(left: &str, right: &str) -> bool {
     left.bytes().map(normalize).eq(right.bytes().map(normalize))
 }
 
-/// Computes, for each tag, the set of tags it implies (including itself).
-fn compute_closures(parents: &[Vec<TagId>]) -> Vec<FixedBitSet> {
-    let len = parents.len();
-    let mut visited = FixedBitSet::with_capacity(len);
-    let mut parents_first = Vec::with_capacity(len);
-    for index in 0..len {
-        visit_post_order(index, parents, &mut visited, &mut parents_first);
+/// For each tag, the narrower tags that directly declare it in `implies`, in vocabulary order.
+fn compute_children(parents: &[Vec<TagId>]) -> Vec<Vec<TagId>> {
+    let mut children = vec![Vec::new(); parents.len()];
+    for (child, direct_parents) in parents.iter().enumerate() {
+        for &parent in direct_parents {
+            children[parent.0].push(TagId(child));
+        }
     }
-    let mut closures = vec![FixedBitSet::with_capacity(len); len];
-    for index in parents_first {
+    children
+}
+
+/// Computes, for each tag, the set of tags it implies (including itself) in iterative
+/// parents-first topological order.
+fn compute_closures(parents: &[Vec<TagId>], children: &[Vec<TagId>]) -> Vec<FixedBitSet> {
+    let len = parents.len();
+    let mut remaining_parents: Vec<usize> = parents.iter().map(Vec::len).collect();
+    let mut ready: VecDeque<usize> = remaining_parents
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &count)| (count == 0).then_some(index))
+        .collect();
+    let mut closures = vec![FixedBitSet::new(); len];
+    while let Some(index) = ready.pop_front() {
         let mut closure = FixedBitSet::with_capacity(len);
         closure.insert(index);
-        for parent in &parents[index] {
+        for &parent in &parents[index] {
             closure.union_with(&closures[parent.0]);
         }
         closures[index] = closure;
+        for &child in &children[index] {
+            remaining_parents[child.0] -= 1;
+            if remaining_parents[child.0] == 0 {
+                ready.push_back(child.0);
+            }
+        }
     }
     closures
-}
-
-/// Appends `index` to `order` after every tag it implies.
-fn visit_post_order(
-    index: usize,
-    parents: &[Vec<TagId>],
-    visited: &mut FixedBitSet,
-    order: &mut Vec<usize>,
-) {
-    if visited.contains(index) {
-        return;
-    }
-    visited.insert(index);
-    for parent in &parents[index] {
-        visit_post_order(parent.0, parents, visited, order);
-    }
-    order.push(index);
 }
 
 /// For each tag, the strictly narrower tags that imply it.
@@ -635,6 +684,88 @@ mod tests {
         let unix = built.id("unix").unwrap();
         let narrower = labels(&built, built.strict_narrower(unix).ones().map(TagId::new));
         assert_eq!(narrower, ["ebpf", "linux"]);
+    }
+
+    #[rstest]
+    #[case::root_with_cross_group_descendants("unix", &[], &["linux"])]
+    #[case::middle_node_with_direct_and_transitive_children("linux", &["unix"], &["diamond", "ebpf"])]
+    #[case::cross_group_multi_parent("ebpf", &["linux", "kernel"], &["diamond"])]
+    #[case::leaf_with_redundant_direct_parent("diamond", &["ebpf", "linux"], &[])]
+    #[case::isolated_tag("root", &[], &[])]
+    fn direct_parents_and_children_expose_declared_cross_group_edges(
+        #[case] target: &str,
+        #[case] expected_parents: &[&str],
+        #[case] expected_children: &[&str],
+    ) {
+        let built = vocabulary(&[DIAMOND, ROOT]);
+        let id = built.id(target).unwrap();
+
+        assert_eq!(
+            labels(&built, built.direct_parents(id).iter().copied()),
+            expected_parents
+        );
+        assert_eq!(
+            labels(&built, built.direct_children(id).iter().copied()),
+            expected_children
+        );
+    }
+
+    #[rstest]
+    #[case::root("unix", &[], &["diamond", "ebpf", "linux"])]
+    #[case::middle("linux", &["unix"], &["diamond", "ebpf"])]
+    #[case::multi_parent("ebpf", &["linux", "unix", "kernel"], &["diamond"])]
+    #[case::leaf("diamond", &["ebpf", "linux", "unix", "kernel"], &[])]
+    #[case::isolated("root", &[], &[])]
+    fn ancestors_and_descendants_exclude_self_and_span_groups(
+        #[case] target: &str,
+        #[case] expected_ancestors: &[&str],
+        #[case] expected_descendants: &[&str],
+    ) {
+        let built = vocabulary(&[DIAMOND, ROOT]);
+        let id = built.id(target).unwrap();
+
+        assert_eq!(labels(&built, built.ancestors(id)), expected_ancestors);
+        assert_eq!(labels(&built, built.descendants(id)), expected_descendants);
+    }
+
+    #[rstest]
+    #[case::root_only("unix", true, false)]
+    #[case::middle("linux", false, false)]
+    #[case::leaf_only("diamond", false, true)]
+    #[case::isolated_both("root", true, true)]
+    fn root_and_leaf_predicates_classify_dag_endpoints(
+        #[case] target: &str,
+        #[case] expected_root: bool,
+        #[case] expected_leaf: bool,
+    ) {
+        let built = vocabulary(&[DIAMOND, ROOT]);
+        let id = built.id(target).unwrap();
+
+        assert_eq!(built.is_root(id), expected_root);
+        assert_eq!(built.is_leaf(id), expected_leaf);
+    }
+
+    #[test]
+    fn duplicate_direct_parents_are_deduplicated_and_diamond_closures_wait_for_all_parents() {
+        const DUPLICATE_PARENT: Tag = Tag {
+            label: "dup-parent",
+            implies: &[VCS, KERNEL, VCS],
+            ..ROOT
+        };
+        let built = vocabulary(&[KERNEL, UNIX, DIAMOND, DUPLICATE_PARENT]);
+        let [dup, vcs, ebpf, unix] =
+            ["dup-parent", "vcs", "ebpf", "unix"].map(|label| built.id(label).unwrap());
+
+        assert_eq!(
+            labels(&built, built.direct_parents(dup).iter().copied()),
+            ["vcs", "kernel"]
+        );
+        assert_eq!(
+            labels(&built, built.direct_children(vcs).iter().copied()),
+            ["dup-parent"]
+        );
+        assert_eq!(labels(&built, built.ancestors(dup)), ["kernel", "vcs"]);
+        assert!(built.implies(ebpf, unix));
     }
 
     #[test]
