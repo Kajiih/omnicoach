@@ -143,7 +143,7 @@ pub use self::catalog::{Catalog, CatalogError, Item, ItemId, LabelError, Selecto
 pub use self::errors::Errors;
 pub use self::expr::{
     ContradictionKind, Expr, ExprDisplay, ExprParseError, ExprParseErrorKind, ExprWarning,
-    TautologyKind,
+    ExprWarningDisplay, TagRef, TautologyKind,
 };
 pub use self::selection::{Conflict, ConflictDisplay, Decision, Reason, Selection};
 pub use self::tag::{Cardinality, Tag, TagGroup};

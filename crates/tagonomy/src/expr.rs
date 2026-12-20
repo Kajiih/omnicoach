@@ -350,6 +350,37 @@ pub enum ExprParseErrorKind {
     },
 }
 
+/// Reference to a tag inside an [`ExprWarning`], distinguishing effective matching (`tag`) from
+/// explicit direct-only matching (`=tag`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TagRef {
+    /// The referenced tag.
+    pub tag: TagId,
+    /// Whether the reference requires direct assignment (`=tag`) rather than matching via
+    /// implication (`tag`).
+    pub explicit: bool,
+}
+
+impl TagRef {
+    /// An effective tag reference (`tag`).
+    #[must_use]
+    pub const fn effective(tag: TagId) -> Self {
+        Self {
+            tag,
+            explicit: false,
+        }
+    }
+
+    /// An explicit direct-only tag reference (`=tag`).
+    #[must_use]
+    pub const fn explicit(tag: TagId) -> Self {
+        Self {
+            tag,
+            explicit: true,
+        }
+    }
+}
+
 /// A query-hygiene warning reported by [`Expr::lint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExprWarning {
@@ -360,13 +391,164 @@ pub enum ExprWarning {
     /// `os | !ebpf` or `!fast | !slow`).
     Tautology(TautologyKind),
     /// A tag in an `AND` or `OR` clause is already covered by another tag in the same clause (for
-    /// example, `os` in `linux & os`, or `linux` in `os | linux`).
+    /// example, `os` in `linux & os`, `linux` in `os | linux`, or `!=os` in `!os & !=os`).
     Redundant {
-        /// The redundant tag.
-        redundant: TagId,
-        /// The other tag in the clause that already covers it.
-        covered_by: TagId,
+        /// The redundant tag reference.
+        redundant: TagRef,
+        /// The other tag reference in the clause that already covers it.
+        covered_by: TagRef,
+        /// Whether both references are negated in the normalized clause (for example, `true` for
+        /// `!unix & !linux` and `!unix | !=unix`, `false` for `unix & linux` and `unix | linux`).
+        negated: bool,
     },
+}
+
+impl ExprWarning {
+    /// Returns a [`fmt::Display`] adapter formatting this warning with canonical tag labels from
+    /// `vocabulary`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when formatted if any [`TagId`] in `self` belongs to a different [`Vocabulary`].
+    #[must_use]
+    pub const fn display(self, vocabulary: &Vocabulary) -> ExprWarningDisplay<'_> {
+        ExprWarningDisplay {
+            warning: self,
+            vocabulary,
+        }
+    }
+}
+
+/// Vocabulary-backed [`fmt::Display`] adapter for an [`ExprWarning`], returned by
+/// [`ExprWarning::display`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExprWarningDisplay<'a> {
+    warning: ExprWarning,
+    vocabulary: &'a Vocabulary,
+}
+
+impl fmt::Display for ExprWarningDisplay<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lit = |tag_ref, negated| LiteralDisplay {
+            tag_ref,
+            negated,
+            vocabulary: self.vocabulary,
+        };
+        match self.warning {
+            ExprWarning::Contradiction(ContradictionKind::ConstantNone) => {
+                formatter.write_str("expression never matches (<none>)")
+            }
+            ExprWarning::Contradiction(ContradictionKind::ImpliesNegated { positive, negated }) => {
+                let pos = lit(positive, false);
+                let neg = lit(negated, true);
+                if positive == negated {
+                    write!(formatter, "`{pos}` and `{neg}` cannot both hold")
+                } else {
+                    let neg_plain = lit(negated, false);
+                    write!(
+                        formatter,
+                        "`{pos}` implies `{neg_plain}`, so `{pos}` and `{neg}` cannot both hold"
+                    )
+                }
+            }
+            ExprWarning::Contradiction(ContradictionKind::Antichain {
+                narrower,
+                explicit_broader,
+            }) => {
+                let narrow = lit(narrower, false);
+                let broader = self.vocabulary.info(explicit_broader).label;
+                write!(
+                    formatter,
+                    "`{narrow}` implies `{broader}`, so `{narrow}` and `={broader}` cannot both \
+                     hold"
+                )
+            }
+            ExprWarning::Contradiction(ContradictionKind::ExclusiveGroup {
+                group,
+                conflicting: [first, second],
+            }) => write!(
+                formatter,
+                "`{}` and `{}` cannot both hold in exclusive group `{}`",
+                self.vocabulary.info(first).label,
+                self.vocabulary.info(second).label,
+                group.name()
+            ),
+            ExprWarning::Tautology(TautologyKind::ConstantAll) => {
+                formatter.write_str("expression always matches (<all>)")
+            }
+            ExprWarning::Tautology(TautologyKind::ImpliesNegated { positive, negated }) => {
+                let pos = lit(positive, false);
+                let neg = lit(negated, true);
+                if positive == negated {
+                    write!(formatter, "`{pos}` or `{neg}` always holds")
+                } else {
+                    let neg_plain = lit(negated, false);
+                    write!(
+                        formatter,
+                        "`{neg_plain}` implies `{pos}`, so `{pos}` or `{neg}` always holds"
+                    )
+                }
+            }
+            ExprWarning::Tautology(TautologyKind::Antichain {
+                narrower,
+                explicit_broader,
+            }) => {
+                let narrow = lit(narrower, false);
+                let neg_narrow = lit(narrower, true);
+                let broader = self.vocabulary.info(explicit_broader).label;
+                write!(
+                    formatter,
+                    "`{narrow}` implies `{broader}`, so `{neg_narrow}` or `!={broader}` always \
+                     holds"
+                )
+            }
+            ExprWarning::Tautology(TautologyKind::ExclusiveGroup {
+                group,
+                conflicting: [first, second],
+            }) => write!(
+                formatter,
+                "`!{}` or `!{}` always holds because exclusive group `{}` forbids both",
+                self.vocabulary.info(first).label,
+                self.vocabulary.info(second).label,
+                group.name()
+            ),
+            ExprWarning::Redundant {
+                redundant,
+                covered_by,
+                negated,
+            } => {
+                let red = lit(redundant, negated);
+                if redundant == covered_by {
+                    write!(formatter, "`{red}` is repeated")
+                } else {
+                    let cov = lit(covered_by, negated);
+                    write!(
+                        formatter,
+                        "`{red}` is redundant because `{cov}` already covers it"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Formats one literal (`label`, `=label`, `!label`, or `!=label`) without intermediate allocation.
+struct LiteralDisplay<'a> {
+    tag_ref: TagRef,
+    negated: bool,
+    vocabulary: &'a Vocabulary,
+}
+
+impl fmt::Display for LiteralDisplay<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.negated {
+            formatter.write_str("!")?;
+        }
+        if self.tag_ref.explicit {
+            formatter.write_str("=")?;
+        }
+        formatter.write_str(self.vocabulary.info(self.tag_ref.tag).label)
+    }
 }
 
 /// Why an `AND` clause in an [`Expr`] can never match any valid [`TagSet`].
@@ -377,17 +559,17 @@ pub enum ContradictionKind {
     /// A required tag implies a negated tag in the same `AND` clause (for example, `ebpf & !os` or
     /// `linux & !linux`).
     ImpliesNegated {
-        /// The required tag.
-        positive: TagId,
-        /// The negated implied tag.
-        negated: TagId,
+        /// The required tag reference.
+        positive: TagRef,
+        /// The negated implied tag reference.
+        negated: TagRef,
     },
-    /// Requiring both a narrower tag (`ebpf`) and an explicit broader tag (`ExplicitTag(os)`) can
+    /// Requiring both a narrower tag (`ebpf` or `=ebpf`) and an explicit broader tag (`=os`) can
     /// never match, because [`TagSet`] rejects listing a broader tag alongside a narrower one that
     /// already implies it.
     Antichain {
-        /// The strictly narrower tag.
-        narrower: TagId,
+        /// The strictly narrower tag reference.
+        narrower: TagRef,
         /// The broader tag required explicitly.
         explicit_broader: TagId,
     },
@@ -432,16 +614,16 @@ pub enum TautologyKind {
     /// example, `os | !ebpf` or `linux | !linux`): every item either has `ebpf` (and therefore
     /// `os`) or does not.
     ImpliesNegated {
-        /// The required broader tag.
-        positive: TagId,
-        /// The negated narrower tag.
-        negated: TagId,
+        /// The required broader tag reference.
+        positive: TagRef,
+        /// The negated narrower tag reference.
+        negated: TagRef,
     },
-    /// `!ebpf | !ExplicitTag(os)` matches every valid [`TagSet`], because no valid set can list
-    /// both a narrower tag and an explicit broader tag it already implies.
+    /// `!ebpf | !=os` matches every valid [`TagSet`], because no valid set can list both a
+    /// narrower tag and an explicit broader tag it already implies.
     Antichain {
-        /// The strictly narrower tag.
-        narrower: TagId,
+        /// The strictly narrower tag reference.
+        narrower: TagRef,
         /// The broader tag negated explicitly.
         explicit_broader: TagId,
     },
@@ -796,7 +978,16 @@ fn lint_clause(
         ClauseMode::Disjunction => {
             warnings.extend(clause_warnings.into_iter().map(|warning| match warning {
                 ExprWarning::Contradiction(kind) => ExprWarning::Tautology(kind.into_tautology()),
-                other => other,
+                ExprWarning::Redundant {
+                    redundant,
+                    covered_by,
+                    negated,
+                } => ExprWarning::Redundant {
+                    redundant,
+                    covered_by,
+                    negated: !negated,
+                },
+                ExprWarning::Tautology(kind) => ExprWarning::Tautology(kind),
             }));
         }
     }
@@ -817,6 +1008,13 @@ impl Literal {
                 Polarity::Negative => Polarity::Positive,
             },
             ..self
+        }
+    }
+
+    const fn tag_ref(self) -> TagRef {
+        TagRef {
+            tag: self.tag,
+            explicit: matches!(self.scope, Scope::Explicit),
         }
     }
 }
@@ -878,8 +1076,8 @@ fn analyze_conjunction(
                 {
                     warnings.push(ExprWarning::Contradiction(
                         ContradictionKind::ImpliesNegated {
-                            positive: first.tag,
-                            negated: second.tag,
+                            positive: first.tag_ref(),
+                            negated: second.tag_ref(),
                         },
                     ));
                 }
@@ -888,8 +1086,8 @@ fn analyze_conjunction(
                 {
                     warnings.push(ExprWarning::Contradiction(
                         ContradictionKind::ImpliesNegated {
-                            positive: first.tag,
-                            negated: second.tag,
+                            positive: first.tag_ref(),
+                            negated: second.tag_ref(),
                         },
                     ));
                 }
@@ -897,7 +1095,7 @@ fn analyze_conjunction(
                     if first.tag != second.tag && vocabulary.implies(first.tag, second.tag) =>
                 {
                     warnings.push(ExprWarning::Contradiction(ContradictionKind::Antichain {
-                        narrower: first.tag,
+                        narrower: first.tag_ref(),
                         explicit_broader: second.tag,
                     }));
                 }
@@ -930,10 +1128,13 @@ fn collect_redundancies(
     warnings: &mut Vec<ExprWarning>,
 ) {
     for (position, &candidate) in literals.iter().enumerate() {
+        let negated = candidate.polarity == Polarity::Negative;
         if literals[..position].contains(&candidate) {
+            let tag_ref = candidate.tag_ref();
             warnings.push(ExprWarning::Redundant {
-                redundant: candidate.tag,
-                covered_by: candidate.tag,
+                redundant: tag_ref,
+                covered_by: tag_ref,
+                negated,
             });
             continue;
         }
@@ -945,12 +1146,13 @@ fn collect_redundancies(
                 Polarity::Positive => positive_implies(vocabulary, other, candidate),
                 Polarity::Negative => positive_implies(vocabulary, candidate, other),
             };
-            covered.then_some(other.tag)
+            covered.then(|| other.tag_ref())
         });
         if let Some(covered_by) = subsuming {
             warnings.push(ExprWarning::Redundant {
-                redundant: candidate.tag,
+                redundant: candidate.tag_ref(),
                 covered_by,
+                negated,
             });
         }
     }
@@ -1184,8 +1386,8 @@ mod tests {
             Expr::parse(&vocab, "ebpf & !unix").unwrap().lint(&vocab),
             [ExprWarning::Contradiction(
                 ContradictionKind::ImpliesNegated {
-                    positive: ebpf,
-                    negated: unix,
+                    positive: TagRef::effective(ebpf),
+                    negated: TagRef::effective(unix),
                 }
             )]
         );
@@ -1195,8 +1397,8 @@ mod tests {
                 .lint(&vocab),
             [ExprWarning::Contradiction(
                 ContradictionKind::ImpliesNegated {
-                    positive: linux,
-                    negated: linux,
+                    positive: TagRef::effective(linux),
+                    negated: TagRef::effective(linux),
                 }
             )]
         );
@@ -1230,23 +1432,23 @@ mod tests {
             Expr::parse(&vocab, "!(unix | !ebpf)").unwrap().lint(&vocab),
             [ExprWarning::Contradiction(
                 ContradictionKind::ImpliesNegated {
-                    positive: ebpf,
-                    negated: unix,
+                    positive: TagRef::effective(ebpf),
+                    negated: TagRef::effective(unix),
                 }
             )]
         );
         assert_eq!(
             Expr::parse(&vocab, "unix | !ebpf").unwrap().lint(&vocab),
             [ExprWarning::Tautology(TautologyKind::ImpliesNegated {
-                positive: unix,
-                negated: ebpf,
+                positive: TagRef::effective(unix),
+                negated: TagRef::effective(ebpf),
             })]
         );
         assert_eq!(
             Expr::parse(&vocab, "linux | !linux").unwrap().lint(&vocab),
             [ExprWarning::Tautology(TautologyKind::ImpliesNegated {
-                positive: linux,
-                negated: linux,
+                positive: TagRef::effective(linux),
+                negated: TagRef::effective(linux),
             })]
         );
         assert_eq!(
@@ -1316,14 +1518,14 @@ mod tests {
         assert_eq!(
             (Expr::Tag(ebpf) & Expr::ExplicitTag(unix)).lint(&vocab),
             [ExprWarning::Contradiction(ContradictionKind::Antichain {
-                narrower: ebpf,
+                narrower: TagRef::effective(ebpf),
                 explicit_broader: unix,
             })]
         );
         assert_eq!(
             (!Expr::Tag(ebpf) | !Expr::ExplicitTag(unix)).lint(&vocab),
             [ExprWarning::Tautology(TautologyKind::Antichain {
-                narrower: ebpf,
+                narrower: TagRef::effective(ebpf),
                 explicit_broader: unix,
             })]
         );
@@ -1341,24 +1543,24 @@ mod tests {
         assert_eq!(
             (Expr::Tag(unix) | !Expr::ExplicitTag(ebpf)).lint(&vocab),
             [ExprWarning::Tautology(TautologyKind::ImpliesNegated {
-                positive: unix,
-                negated: ebpf,
+                positive: TagRef::effective(unix),
+                negated: TagRef::explicit(ebpf),
             })]
         );
         assert_eq!(
             (Expr::ExplicitTag(unix) & !Expr::ExplicitTag(unix)).lint(&vocab),
             [ExprWarning::Contradiction(
                 ContradictionKind::ImpliesNegated {
-                    positive: unix,
-                    negated: unix,
+                    positive: TagRef::explicit(unix),
+                    negated: TagRef::explicit(unix),
                 }
             )]
         );
         assert_eq!(
             (Expr::ExplicitTag(unix) | !Expr::ExplicitTag(unix)).lint(&vocab),
             [ExprWarning::Tautology(TautologyKind::ImpliesNegated {
-                positive: unix,
-                negated: unix,
+                positive: TagRef::explicit(unix),
+                negated: TagRef::explicit(unix),
             })]
         );
         assert_eq!(
@@ -1368,28 +1570,131 @@ mod tests {
     }
 
     #[rstest]
-    #[case::and_ancestor_subsumed("unix & linux & ebpf", &[("unix", "linux"), ("linux", "ebpf")])]
-    #[case::and_negated_child_subsumed("!unix & !linux", &[("linux", "unix")])]
-    #[case::or_child_subsumed("unix | linux", &[("linux", "unix")])]
-    #[case::or_negated_ancestor_subsumed("!unix | !linux", &[("unix", "linux")])]
-    #[case::triple_duplicate_emits_once_per_extra("linux & linux & linux", &[("linux", "linux"), ("linux", "linux")])]
-    fn lint_emits_at_most_one_redundancy_per_operand(
+    #[case::and_ancestor_subsumed(
+        "unix & linux & ebpf",
+        &[
+            "`unix` is redundant because `linux` already covers it",
+            "`linux` is redundant because `ebpf` already covers it",
+        ]
+    )]
+    #[case::and_negated_child_subsumed(
+        "!unix & !linux",
+        &["`!linux` is redundant because `!unix` already covers it"]
+    )]
+    #[case::and_explicit_covers_effective(
+        "=unix & unix",
+        &["`unix` is redundant because `=unix` already covers it"]
+    )]
+    #[case::and_negated_effective_covers_negated_explicit(
+        "!unix & !=unix",
+        &["`!=unix` is redundant because `!unix` already covers it"]
+    )]
+    #[case::or_child_subsumed(
+        "unix | linux",
+        &["`linux` is redundant because `unix` already covers it"]
+    )]
+    #[case::or_explicit_covered_by_effective(
+        "unix | =unix",
+        &["`=unix` is redundant because `unix` already covers it"]
+    )]
+    #[case::or_negated_ancestor_subsumed(
+        "!unix | !linux",
+        &["`!unix` is redundant because `!linux` already covers it"]
+    )]
+    #[case::or_negated_effective_covered_by_negated_explicit(
+        "!unix | !=unix",
+        &["`!unix` is redundant because `!=unix` already covers it"]
+    )]
+    #[case::triple_duplicate_emits_once_per_extra(
+        "linux & linux & linux",
+        &["`linux` is repeated", "`linux` is repeated"]
+    )]
+    #[case::disjunction_negated_explicit_duplicate(
+        "!=unix | !=unix",
+        &["`!=unix` is repeated"]
+    )]
+    fn lint_redundancy_reports_exact_polarity_explicitness_and_display(
         #[case] query: &str,
-        #[case] expected: &[(&str, &str)],
+        #[case] expected: &[&str],
     ) {
         let vocab = vocabulary();
-        let warnings = Expr::parse(&vocab, query).unwrap().lint(&vocab);
-        let pairs: Vec<(&str, &str)> = warnings
+        let messages: Vec<String> = Expr::parse(&vocab, query)
+            .unwrap()
+            .lint(&vocab)
             .into_iter()
-            .map(|warning| match warning {
-                ExprWarning::Redundant {
-                    redundant,
-                    covered_by,
-                } => (vocab.info(redundant).label, vocab.info(covered_by).label),
-                other => panic!("expected Redundant, got {other:?}"),
-            })
+            .map(|warning| warning.display(&vocab).to_string())
             .collect();
-        assert_eq!(pairs, expected);
+        assert_eq!(messages, expected);
+    }
+
+    #[rstest]
+    #[case::constant_none(
+        |_: &Vocabulary| Expr::None,
+        &["expression never matches (<none>)"]
+    )]
+    #[case::constant_all(
+        |_: &Vocabulary| Expr::All,
+        &["expression always matches (<all>)"]
+    )]
+    #[case::contradiction_same_explicit(
+        |vocab: &Vocabulary| Expr::parse(vocab, "=unix & !=unix").unwrap(),
+        &["`=unix` and `!=unix` cannot both hold"]
+    )]
+    #[case::contradiction_explicit_implies_negated(
+        |vocab: &Vocabulary| Expr::parse(vocab, "=ebpf & !unix").unwrap(),
+        &["`=ebpf` implies `unix`, so `=ebpf` and `!unix` cannot both hold"]
+    )]
+    #[case::contradiction_antichain_explicit_narrower(
+        |vocab: &Vocabulary| Expr::parse(vocab, "=ebpf & =unix").unwrap(),
+        &["`=ebpf` implies `unix`, so `=ebpf` and `=unix` cannot both hold"]
+    )]
+    #[case::contradiction_exclusive_group(
+        |vocab: &Vocabulary| Expr::parse(vocab, "fast & slow").unwrap(),
+        &["`fast` and `slow` cannot both hold in exclusive group `Speed`"]
+    )]
+    #[case::tautology_same_explicit(
+        |vocab: &Vocabulary| Expr::parse(vocab, "=unix | !=unix").unwrap(),
+        &["`=unix` or `!=unix` always holds"]
+    )]
+    #[case::tautology_explicit_implies_positive(
+        |vocab: &Vocabulary| Expr::parse(vocab, "unix | !=ebpf").unwrap(),
+        &["`=ebpf` implies `unix`, so `unix` or `!=ebpf` always holds"]
+    )]
+    #[case::tautology_antichain(
+        |vocab: &Vocabulary| Expr::parse(vocab, "!=ebpf | !=unix").unwrap(),
+        &["`=ebpf` implies `unix`, so `!=ebpf` or `!=unix` always holds"]
+    )]
+    #[case::tautology_exclusive_group(
+        |vocab: &Vocabulary| Expr::parse(vocab, "!(fast & slow)").unwrap(),
+        &["`!fast` or `!slow` always holds because exclusive group `Speed` forbids both"]
+    )]
+    fn warning_display_formats_every_contradiction_and_tautology_kind(
+        #[case] build: fn(&Vocabulary) -> Expr,
+        #[case] expected: &[&str],
+    ) {
+        let vocab = vocabulary();
+        let messages: Vec<String> = build(&vocab)
+            .lint(&vocab)
+            .into_iter()
+            .map(|warning| warning.display(&vocab).to_string())
+            .collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn warning_display_borrows_only_vocabulary_not_the_warning_value() {
+        let vocab = vocabulary();
+        let display = Expr::parse(&vocab, "fast & slow")
+            .unwrap()
+            .lint(&vocab)
+            .into_iter()
+            .next()
+            .map(|warning| warning.display(&vocab))
+            .unwrap();
+        assert_eq!(
+            display.to_string(),
+            "`fast` and `slow` cannot both hold in exclusive group `Speed`"
+        );
     }
 
     #[rstest]

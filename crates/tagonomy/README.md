@@ -4,10 +4,10 @@ Structured tag vocabularies, validated item tag sets, named item catalogs, boole
 
 ## What It Gives You
 
-- **Compile-time tag vocabularies (`Tag`, `TagGroup`, `Vocabulary`)**: Define tags as plain `const` values organized into groups (`TagGroup`) with rules for how many tags an item may carry (`Any`, `AtMostOne`, `AtLeastOne`, `ExactlyOne`). Tags can imply one or more broader tags (for example, `ebpf` implies both `linux` and `kernel`, and `linux` implies `os`), accept aliases (`bpf` → `ebpf`), carry descriptions and scope notes, and expose direct/transitive hierarchy traversal (`direct_parents`, `direct_children`, `ancestors`, `descendants`, `is_root`, `is_leaf`). Circular `implies` links fail to compile (`E0391`).
-- **Validated item tags (`TagSet`) & optional named registries (`Catalog<T>`)**: Validate one item's tags into a `TagSet` without inventing unique item names. `TagSet` rejects duplicates, redundant parent tags (listing `[ebpf, linux]` errors because `ebpf` already implies `linux`), missing required groups, and conflicting exclusive tags (`[fast, slow]`), while precomputing implied tags so `tags.carries(os)` is a fast constant-time check. When items *do* have unique names that users can type alongside tags (such as lint rules), index them in a `Catalog<T>` (`Catalog::new_with` validates all items first and passes each item's `ItemId` to your builder so your value can store its own ID).
-- **Boolean filter queries (`Expr`)**: Parse user queries like `"(linux | kernel) & !slow"` or `"=os & !slow"` (supporting leading `=` direct-only matching, `!`/`not`, `&`/`&&`/`and`, `|`/`||`/`or` with zero parser dependencies), format expressions back with `Expr::display(&vocab)`, match them against any `TagSet`, and run `Expr::lint` to catch queries that can never match (`ebpf & !os`, `fast & slow`), always match (`os | !ebpf`, `!fast | !slow`), or repeat an implied tag (`linux & os`).
-- **Include/exclude overrides (`TagSelection`, `Selection`)**: Resolve config-style include/exclude lists where exact item names beat tags, narrower tags override broader ones (excluding `os` while including `linux` keeps `linux` and `ebpf`), and `Exclude` wins ties across independent branches. Layer CLI or profile overrides on top with `override_with(...)`, inspect `decide(...)` + `Vocabulary::chain_through(...)` to tell users *why* an item was included or excluded, find no-op config entries with `ineffective()`, or convert a `TagSelection` into an equivalent `Expr` (`to_expr()`) to combine config defaults with a CLI filter.
+- **Hybrid sealed + open tag vocabularies (`Tag`, `TagGroup`, `Vocabulary`, `VocabularyBuilder`, `OpenTagSpec`)**: Define core facet tags as plain `const` values organized into groups (`TagGroup`) with cardinality rules (`Any`, `AtMostOne`, `AtLeastOne`, `ExactlyOne`). Tags can imply broader tags (for example, `ebpf` implies both `linux` and `kernel`, and `linux` implies `os`), accept aliases (`bpf` → `ebpf`), carry descriptions and scope notes, and expose direct/transitive hierarchy traversal (`direct_parents`, `direct_children`, `ancestors`, `descendants`, `is_root`, `is_leaf`). Sealed groups stay compile-time acyclic (`rustc E0391`); explicitly opened groups (`VocabularyBuilder::open_group`, `Vocabulary::extend`) accept runtime `OpenTagSpec`s with iterative cycle reporting and unified unsatisfiability checks.
+- **Validated item tags (`TagSet`) & optional named registries (`Catalog<T>`)**: Validate one item's tags into a `TagSet` (`TagSet::new`, `TagSet::from_ids`, or antichain-pruning `TagSet::normalize_ids`) without inventing unique item names. `TagSet` rejects duplicates, redundant parent tags, missing required groups, and conflicting exclusive tags, while precomputing implied tags for constant-time `tags.carries(os)` checks. Owner-bound 8-byte `TagId`s (`index()`, `vocabulary_id()`) let consumers key external maps or tables without generics on `Vocabulary`. When items *do* have unique names that users can type alongside tags (such as lint rules), index them in a `Catalog<T>` (`Catalog::new_with` passes each item's `ItemId` to your builder after validating all items).
+- **Boolean filter queries (`Expr`)**: Parse user queries like `"(linux | kernel) & !slow"` or `"=os & !slow"` (supporting leading `=` direct-only matching, `!`/`not`, `&`/`&&`/`and`, `|`/`||`/`or` with zero parser dependencies), format expressions and lint warnings back with `Expr::display(&vocab)` and `ExprWarning::display(&vocab)`, match against any `TagSet`, and run `Expr::lint` to catch contradictions (`ebpf & !os`, `fast & slow`), tautologies (`os | !ebpf`, `!fast | !slow`), and redundancies (`linux & os`, `!os & !=os`).
+- **Include/exclude overrides (`TagSelection`, `Selection`)**: Resolve config-style include/exclude lists where exact item names beat tags, narrower tags override broader ones, and `Exclude` wins ties across independent branches. Layer CLI or profile overrides on top with `override_with(...)`, format conflicts with `.display(&vocab)` / `.display(&catalog)`, inspect `decide(...)` + `Vocabulary::chain_through(...)`, find no-op config entries with `ineffective()`, or lower a `TagSelection` into an equivalent collapsed `Expr` (`to_expr()`). All multi-error constructors return `?`-friendly `Errors<E>`.
 
 ## Examples
 
@@ -48,12 +48,45 @@ assert!(!query.matches(&probe));
 assert!(query.matches(&syscall));
 
 // Static query linting catches impossible, always-true, and redundant queries:
-assert!(!Expr::parse(&vocab, "bpf & !os").unwrap().lint(&vocab).is_empty());
+let warnings = Expr::parse(&vocab, "bpf & !os").unwrap().lint(&vocab);
+assert_eq!(
+    warnings[0].display(&vocab).to_string(),
+    "`ebpf` implies `os`, so `ebpf` and `!os` cannot both hold"
+);
 assert!(!Expr::parse(&vocab, "fast & slow").unwrap().lint(&vocab).is_empty());
 assert!(!Expr::parse(&vocab, "linux & os").unwrap().lint(&vocab).is_empty());
 ```
 
-### 2. Include/Exclude Rules (`TagSelection`) Combined with a CLI `Expr`
+### 2. Hybrid Sealed + Open Vocabularies (`VocabularyBuilder`, `OpenTagSpec`, `TagSet::normalize_ids`)
+
+Keep core facets compiled and sealed by default, while opening specific groups for runtime user-defined tags that share the same DAG and queries:
+
+```rust
+use tagonomy::{Cardinality, OpenTagSpec, Tag, TagGroup, TagSet, VocabularyBuilder};
+
+const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::Any);
+const ENTITIES: TagGroup = TagGroup::new("Entities", Cardinality::Any);
+const ANIME: Tag = Tag::new(&TOPIC, "anime", "Animated series and films.");
+
+let vocab = VocabularyBuilder::from_sealed([ANIME])
+    .open_group(&ENTITIES)
+    .add_tags([
+        OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_parents(["work-a"]),
+        OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_parents(["anime"]),
+    ])
+    .build()
+    .unwrap();
+
+let anime = vocab.id("anime").unwrap();
+let character = vocab.id("character-a").unwrap();
+
+// `normalize_ids` deduplicates repeats and prunes redundant ancestors (`anime`):
+let normalized = TagSet::normalize_ids(&vocab, [anime, character, character]).unwrap();
+assert_eq!(normalized.tags.explicit(), [character]);
+assert!(normalized.tags.carries(anime));
+```
+
+### 3. Include/Exclude Rules (`TagSelection`) Combined with a CLI `Expr`
 
 ```rust
 use tagonomy::{Expr, TagSelection, Verdict};
@@ -80,7 +113,7 @@ assert!(!combined.matches(&probe));
 assert!(combined.matches(&syscall));
 ```
 
-### 3. Named Items with `Catalog` and `Selection`
+### 4. Named Items with `Catalog` and `Selection`
 
 When items also have unique names users can include or exclude directly (like lint rules or test cases), wrap them in a `Catalog` and resolve directives with `Selection`:
 
