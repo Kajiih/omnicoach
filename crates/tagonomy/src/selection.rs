@@ -71,7 +71,7 @@ impl<T> fmt::Display for ConflictDisplay<'_, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self.conflict.selector {
             Selector::Item(item) => self.catalog.name(item),
-            Selector::Tag(tag) => self.catalog.vocabulary().tag(tag).label(),
+            Selector::Tag(tag) => self.catalog.vocabulary().info(tag).label,
         };
         write!(formatter, "`{label}` cannot be both included and excluded")
     }
@@ -370,7 +370,7 @@ mod tests {
                 let labels: Vec<_> = vocabulary
                     .chain(source, tag)
                     .into_iter()
-                    .map(|id| vocabulary.tag(id).label())
+                    .map(|id| vocabulary.info(id).label)
                     .collect();
                 labels.join(" > ")
             }

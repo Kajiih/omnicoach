@@ -816,16 +816,16 @@ fn status<T>(catalog: &Catalog<T>, selection: &Selection<'_, T>, item: ItemId) -
         Reason::Default => None,
         Reason::Item => Some(Deciding {
             verdict: decision.verdict,
-            selector: catalog.name(item),
+            selector: catalog.name(item).to_owned(),
             branch: Vec::new(),
         }),
         Reason::Tag { tag, source } => Some(Deciding {
             verdict: decision.verdict,
-            selector: vocabulary.tag(tag).label(),
+            selector: vocabulary.info(tag).label.to_owned(),
             branch: vocabulary
                 .chain_through(source, tag)
                 .into_iter()
-                .map(|id| vocabulary.tag(id).label())
+                .map(|id| vocabulary.info(id).label.to_owned())
                 .collect(),
         }),
     };
@@ -841,10 +841,10 @@ struct Deciding {
     /// What the selector asks for.
     verdict: Verdict,
     /// The selector's canonical label.
-    selector: &'static str,
+    selector: String,
     /// The root-to-leaf path of the rule's tag the selector applies through; empty for a
     /// rule name.
-    branch: Vec<&'static str>,
+    branch: Vec<String>,
 }
 
 /// One warning per entry of the config file's `select` and `ignore` whose removal changes

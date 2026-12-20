@@ -136,7 +136,7 @@ if let Reason::Tag { tag, source } = tag_only.decide(probe).reason {
     let path: Vec<_> = vocab
         .chain_through(source, tag)
         .into_iter()
-        .map(|id| vocab.tag(id).label())
+        .map(|id| vocab.info(id).label)
         .collect();
     assert_eq!(path, ["os", "kernel", "ebpf"]);
 }

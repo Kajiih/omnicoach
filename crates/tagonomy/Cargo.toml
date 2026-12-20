@@ -2,7 +2,7 @@
 name = "tagonomy"
 version = "0.0.1"
 edition.workspace = true
-description = "Compile-time tag vocabularies, faceted tag sets, boolean queries, and specificity-ordered selection"
+description = "Compile-time and runtime tag vocabularies, faceted tag sets, boolean queries, and specificity-ordered selection"
 readme = "README.md"
 repository.workspace = true
 license.workspace = true

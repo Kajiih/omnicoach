@@ -324,8 +324,8 @@ impl<T> Catalog<T> {
         }
     }
 
-    /// Every label [`Self::resolve`] accepts: item names, tag labels, and active aliases.
-    pub fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
+    /// Every label [`Self::resolve`] accepts: item names, canonical tag labels, and aliases.
+    pub fn labels(&self) -> impl Iterator<Item = &str> + '_ {
         self.names.keys().copied().chain(self.vocabulary.labels())
     }
 
@@ -483,7 +483,7 @@ mod tests {
         let catalog = build_catalog([item("commit-check", &[JJ, UNOPINIONATED])]).unwrap();
         let unused: Vec<_> = catalog
             .unused_tags()
-            .map(|id| catalog.vocabulary().tag(id).label())
+            .map(|id| catalog.vocabulary().info(id).label)
             .collect();
         let labels: Vec<_> = catalog.labels().collect();
 

@@ -35,6 +35,34 @@
 //! assert_eq!(alias_query.lint(&vocabulary).len(), 1);
 //! ```
 //!
+//! # Hybrid Sealed + Open Vocabularies
+//!
+//! Keep core facets compiled and sealed by default, while opening specific groups for runtime
+//! tags via [`VocabularyBuilder`] and [`Vocabulary::extend`]:
+//!
+//! ```
+//! use tagonomy::{Cardinality, OpenTagSpec, Tag, TagGroup, TagSet, VocabularyBuilder};
+//!
+//! const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::Any);
+//! const ENTITIES: TagGroup = TagGroup::new("Entities", Cardinality::Any);
+//! const ANIME: Tag = Tag::new(&TOPIC, "anime", "Animated series and films.");
+//!
+//! let vocabulary = VocabularyBuilder::from_sealed([ANIME])
+//!     .open_group(&ENTITIES)
+//!     .add_tags([
+//!         OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_parents(["work-a"]),
+//!         OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_parents(["anime"]),
+//!     ])
+//!     .build()
+//!     .unwrap();
+//!
+//! let anime = vocabulary.id("anime").unwrap();
+//! let character = vocabulary.id("character-a").unwrap();
+//! let normalized = TagSet::normalize_ids(&vocabulary, [anime, character, character]).unwrap();
+//! assert_eq!(normalized.tags.explicit(), [character]);
+//! assert!(normalized.tags.carries(anime));
+//! ```
+//!
 //! # Named `Catalog` and `Selection`
 //!
 //! If items also have unique names that users can type alongside tags (such as lint rules or test
@@ -97,7 +125,7 @@
 //! let chain: Vec<_> = vocabulary
 //!     .chain_through(source, tag)
 //!     .into_iter()
-//!     .map(|id| vocabulary.tag(id).label())
+//!     .map(|id| vocabulary.info(id).label)
 //!     .collect();
 //! assert_eq!(chain, ["os", "kernel", "ebpf"]);
 //! ```
@@ -123,4 +151,7 @@ pub use self::tag_selection::{
     TagConflict, TagConflictDisplay, TagDecision, TagReason, TagSelection, Verdict,
 };
 pub use self::tag_set::{NormalizedTagSet, PrunedTag, TagSet, TagSetError};
-pub use self::vocabulary::{TagId, TagLookupError, Vocabulary, VocabularyError, VocabularyId};
+pub use self::vocabulary::{
+    GroupPolicy, OpenTagSpec, TagId, TagInfo, TagLookupError, Vocabulary, VocabularyBuilder,
+    VocabularyError, VocabularyId,
+};

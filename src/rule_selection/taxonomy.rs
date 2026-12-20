@@ -141,12 +141,12 @@ pub fn registered_topics() -> Vec<Topic> {
         vocabulary
             .root_chain(id)
             .into_iter()
-            .map(|step| vocabulary.tag(step).label())
+            .map(|step| vocabulary.info(step).label)
             .collect::<Vec<_>>()
     });
     topics
         .into_iter()
-        .map(|id| Topic::from_tag(*vocabulary.tag(id)))
+        .filter_map(|id| vocabulary.static_tag(id).copied().map(Topic::from_tag))
         .collect()
 }
 
@@ -198,10 +198,10 @@ pub fn find_architecture_check(label: &str) -> Option<ArchitectureCheck> {
 }
 
 /// The canonical label of `selector` in `catalog`: a rule name or a tag label.
-pub(super) fn selector_label<T>(catalog: &Catalog<T>, selector: Selector) -> &'static str {
+pub(super) fn selector_label<T>(catalog: &Catalog<T>, selector: Selector) -> &str {
     match selector {
         Selector::Item(item) => catalog.name(item),
-        Selector::Tag(tag) => catalog.vocabulary().tag(tag).label(),
+        Selector::Tag(tag) => catalog.vocabulary().info(tag).label,
     }
 }
 
@@ -210,7 +210,7 @@ pub(super) fn group_values(group: &TagGroup) -> String {
     let vocabulary = CATALOG.vocabulary();
     let labels: Vec<_> = vocabulary
         .members(group)
-        .map(|id| vocabulary.tag(id).label())
+        .map(|id| vocabulary.info(id).label)
         .collect();
     labels.join(", ")
 }
@@ -226,20 +226,20 @@ pub(super) fn closest_rule_name(label: &str) -> Option<&'static str> {
 }
 
 /// Root-to-leaf label chains of `tags`'s explicit tags in `facet`, in declaration order.
-fn facet_chains_in(
-    vocabulary: &Vocabulary,
+fn facet_chains_in<'a>(
+    vocabulary: &'a Vocabulary,
     tags: &TagSet,
     facet: &TagGroup,
-) -> Vec<Vec<&'static str>> {
+) -> Vec<Vec<&'a str>> {
     tags.explicit()
         .iter()
         .copied()
-        .filter(|&tag| vocabulary.tag(tag).belongs_to(facet))
+        .filter(|&tag| vocabulary.info(tag).belongs_to(facet))
         .map(|tag| {
             vocabulary
                 .root_chain(tag)
                 .into_iter()
-                .map(|step| vocabulary.tag(step).label())
+                .map(|step| vocabulary.info(step).label)
                 .collect()
         })
         .collect()
@@ -394,7 +394,7 @@ mod tests {
         let vocabulary = CATALOG.vocabulary();
         let empty: Vec<_> = CATALOG
             .unused_tags()
-            .map(|tag| vocabulary.tag(tag).label())
+            .map(|tag| vocabulary.info(tag).label)
             .collect();
         assert!(empty.is_empty(), "no rule carries {empty:?}: remove them");
     }

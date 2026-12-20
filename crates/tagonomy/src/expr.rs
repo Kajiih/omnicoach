@@ -244,8 +244,8 @@ impl ExprDisplay<'_> {
         match expression {
             Expr::All => formatter.write_str(DISPLAY_ALL),
             Expr::None => formatter.write_str(DISPLAY_NONE),
-            Expr::Tag(id) => formatter.write_str(self.vocabulary.tag(*id).label()),
-            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.tag(*id).label()),
+            Expr::Tag(id) => formatter.write_str(self.vocabulary.info(*id).label),
+            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.info(*id).label),
             Expr::Not(inner) => {
                 formatter.write_str("!")?;
                 self.fmt_node(inner, Precedence::Not, formatter)
@@ -1385,7 +1385,7 @@ mod tests {
                 ExprWarning::Redundant {
                     redundant,
                     covered_by,
-                } => (vocab.tag(redundant).label(), vocab.tag(covered_by).label()),
+                } => (vocab.info(redundant).label, vocab.info(covered_by).label),
                 other => panic!("expected Redundant, got {other:?}"),
             })
             .collect();

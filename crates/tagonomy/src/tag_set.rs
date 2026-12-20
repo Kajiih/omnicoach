@@ -1,5 +1,7 @@
 //! Validated tags for a single item, storing both explicit tags and all tags they imply.
 
+use std::borrow::Cow;
+
 use fixedbitset::FixedBitSet;
 use thiserror::Error;
 
@@ -14,28 +16,28 @@ pub enum TagSetError {
     #[error("`{tag}` is not a tag of the vocabulary")]
     UnknownTag {
         /// The unknown tag's label.
-        tag: &'static str,
+        tag: Cow<'static, str>,
     },
     /// A tag shares its canonical label with a vocabulary tag defined differently.
     #[error("`{tag}` differs from the vocabulary's definition")]
     RedefinedTag {
         /// The redefined tag's label.
-        tag: &'static str,
+        tag: Cow<'static, str>,
     },
     /// The same tag appears more than once in the explicit list.
     #[error("`{tag}` is listed more than once")]
     RepeatedTag {
         /// The repeated tag's label.
-        tag: &'static str,
+        tag: Cow<'static, str>,
     },
     /// A tag is already implied by a more specific tag on the same item (for example, listing both
     /// `linux` and `ebpf` when `ebpf` already implies `linux`).
     #[error("remove `{tag}`, it is implied by `{implied_by}`")]
     RedundantTag {
         /// The implied broader tag's label.
-        tag: &'static str,
+        tag: Cow<'static, str>,
         /// The narrower explicit tag's label.
-        implied_by: &'static str,
+        implied_by: Cow<'static, str>,
     },
     /// None of the item's explicit or implied tags belong to a required group (`AtLeastOne` or
     /// `ExactlyOne`).
@@ -55,7 +57,7 @@ pub enum TagSetError {
         /// The exclusive group's name.
         group: &'static str,
         /// The two conflicting tags' labels.
-        conflicting: [&'static str; 2],
+        conflicting: [Cow<'static, str>; 2],
     },
 }
 
@@ -116,14 +118,20 @@ impl TagSet {
         let mut repeated = Vec::new();
         for tag in tags {
             match vocabulary.by_canonical_label(tag.label()) {
-                None => errors.push(TagSetError::UnknownTag { tag: tag.label() }),
-                Some(id) if vocabulary.tag(id) != &tag => {
-                    errors.push(TagSetError::RedefinedTag { tag: tag.label() });
+                None => errors.push(TagSetError::UnknownTag {
+                    tag: Cow::Borrowed(tag.label()),
+                }),
+                Some(id) if vocabulary.static_tag(id) != Some(&tag) => {
+                    errors.push(TagSetError::RedefinedTag {
+                        tag: Cow::Borrowed(tag.label()),
+                    });
                 }
                 Some(id) if explicit.contains(&id) => {
                     if !repeated.contains(&id) {
                         repeated.push(id);
-                        errors.push(TagSetError::RepeatedTag { tag: tag.label() });
+                        errors.push(TagSetError::RepeatedTag {
+                            tag: Cow::Borrowed(tag.label()),
+                        });
                     }
                 }
                 Some(id) => explicit.push(id),
@@ -155,7 +163,7 @@ impl TagSet {
                 if !repeated.contains(&id) {
                     repeated.push(id);
                     errors.push(TagSetError::RepeatedTag {
-                        tag: vocabulary.tag(id).label(),
+                        tag: vocabulary.label_cow(id),
                     });
                 }
             } else {
@@ -238,7 +246,8 @@ impl TagSet {
         }
     }
 
-    /// The explicit tags, in the order given to [`Self::new`] or [`Self::from_ids`].
+    /// The explicit tags, in the order given to [`Self::new`], [`Self::from_ids`], or
+    /// [`Self::normalize_ids`].
     #[must_use]
     pub fn explicit(&self) -> &[TagId] {
         &self.explicit
@@ -314,8 +323,8 @@ fn finalize_strict(
             .find(|&&other| other != tag && vocabulary.implies(other, tag))
         {
             errors.push(TagSetError::RedundantTag {
-                tag: vocabulary.tag(tag).label(),
-                implied_by: vocabulary.tag(narrower).label(),
+                tag: vocabulary.label_cow(tag),
+                implied_by: vocabulary.label_cow(narrower),
             });
         }
     }
@@ -361,10 +370,7 @@ fn validate_groups(
         {
             errors.push(TagSetError::ExclusiveGroup {
                 group: group.name(),
-                conflicting: [
-                    vocabulary.tag(first).label(),
-                    vocabulary.tag(second).label(),
-                ],
+                conflicting: [vocabulary.label_cow(first), vocabulary.label_cow(second)],
             });
         }
     }
@@ -411,9 +417,9 @@ mod tests {
         let explicit_labels: Vec<_> = set
             .explicit()
             .iter()
-            .map(|&id| vocab.tag(id).label())
+            .map(|&id| vocab.info(id).label)
             .collect();
-        let effective_labels: Vec<_> = set.effective().map(|id| vocab.tag(id).label()).collect();
+        let effective_labels: Vec<_> = set.effective().map(|id| vocab.info(id).label).collect();
 
         assert_eq!(explicit_labels, ["tests-only", "jj", "opinionated"]);
         assert_eq!(effective_labels, ["jj", "opinionated", "tests-only", "vcs"]);
@@ -594,5 +600,31 @@ mod tests {
         let second = vocabulary();
         let set = TagSet::new(&first, [JJ, OPINIONATED]).unwrap();
         let _ = set.carries_explicit(second.id("jj").unwrap());
+    }
+
+    #[test]
+    fn open_tags_validate_via_ids_and_reject_static_tag_literal_collision() {
+        use crate::vocabulary::{OpenTagSpec, VocabularyBuilder};
+
+        let vocab = VocabularyBuilder::from_sealed([JJ, OPINIONATED, UNOPINIONATED])
+            .open_group(&TOPIC)
+            .add_tag(OpenTagSpec::new(&TOPIC, "custom-vcs", "Custom VCS.").with_parents(["jj"]))
+            .build()
+            .unwrap();
+        let [custom, vcs, opinionated] =
+            ["custom-vcs", "vcs", "opinionated"].map(|label| vocab.id(label).unwrap());
+
+        let normalized = TagSet::normalize_ids(&vocab, [vcs, custom, opinionated]).unwrap();
+        let static_shadow = Tag::new(&TOPIC, "custom-vcs", "Custom VCS.");
+        let redefined = TagSet::new(&vocab, [static_shadow, OPINIONATED]).unwrap_err();
+
+        assert_eq!(normalized.tags.explicit(), [custom, opinionated]);
+        assert!(normalized.tags.carries(vcs));
+        assert_eq!(
+            redefined[0],
+            TagSetError::RedefinedTag {
+                tag: Cow::Borrowed("custom-vcs"),
+            }
+        );
     }
 }

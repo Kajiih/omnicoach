@@ -58,7 +58,7 @@ impl fmt::Display for TagConflictDisplay<'_> {
         write!(
             formatter,
             "`{}` cannot be both included and excluded",
-            self.vocabulary.tag(self.conflict.tag).label()
+            self.vocabulary.info(self.conflict.tag).label
         )
     }
 }
@@ -680,7 +680,7 @@ mod tests {
             conflicts[0].display(&vocab).to_string(),
             format!(
                 "`{}` cannot be both included and excluded",
-                vocab.tag(conflicts[0].tag).label()
+                vocab.info(conflicts[0].tag).label
             )
         );
         assert_eq!(

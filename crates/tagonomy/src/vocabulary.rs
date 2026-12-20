@@ -1,5 +1,6 @@
 //! Validated tag vocabularies: implied-tag lookup, alias resolution, and conflict checks.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +10,213 @@ use thiserror::Error;
 
 use crate::errors::Errors;
 use crate::tag::{Tag, TagGroup};
+
+/// Whether a [`TagGroup`] in a [`Vocabulary`] accepts runtime open tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupPolicy {
+    /// Closed to compile-time [`Tag`] definitions only (default for [`Vocabulary::new`]).
+    Sealed,
+    /// Accepts runtime [`OpenTagSpec`] definitions via [`VocabularyBuilder`] and
+    /// [`Vocabulary::extend`].
+    Open,
+}
+
+/// Borrowed metadata view of a sealed or open tag in a [`Vocabulary`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TagInfo<'a> {
+    /// The tag's canonical label.
+    pub label: &'a str,
+    /// The facet group this tag belongs to.
+    pub group: &'static TagGroup,
+    /// Short human-readable summary of what this tag means.
+    pub description: &'a str,
+    /// Optional scope note clarifying when this tag applies.
+    pub scope_note: Option<&'a str>,
+}
+
+impl TagInfo<'_> {
+    /// Whether this tag belongs to `group`.
+    #[must_use]
+    pub fn belongs_to(&self, group: &TagGroup) -> bool {
+        self.group == group
+    }
+}
+
+/// Runtime specification of an open tag added via [`VocabularyBuilder`] or [`Vocabulary::extend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTagSpec {
+    label: Cow<'static, str>,
+    group: &'static TagGroup,
+    parents: Vec<Cow<'static, str>>,
+    aliases: Vec<Cow<'static, str>>,
+    description: Cow<'static, str>,
+    scope_note: Option<Cow<'static, str>>,
+}
+
+impl OpenTagSpec {
+    /// Creates a runtime tag specification belonging to `group`.
+    #[must_use]
+    pub fn new(
+        group: &'static TagGroup,
+        label: impl Into<Cow<'static, str>>,
+        description: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            group,
+            parents: Vec::new(),
+            aliases: Vec::new(),
+            description: description.into(),
+            scope_note: None,
+        }
+    }
+
+    /// Sets the labels of broader tags this tag directly implies.
+    ///
+    /// Parent labels may refer to sealed or open tags (including forward references within the
+    /// same batch) by canonical label or alias.
+    #[must_use]
+    pub fn with_parents(
+        mut self,
+        parents: impl IntoIterator<Item = impl Into<Cow<'static, str>>>,
+    ) -> Self {
+        self.parents = parents.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets alternative labels that resolve to this tag.
+    #[must_use]
+    pub fn with_aliases(
+        mut self,
+        aliases: impl IntoIterator<Item = impl Into<Cow<'static, str>>>,
+    ) -> Self {
+        self.aliases = aliases.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the optional scope note clarifying when this tag applies.
+    #[must_use]
+    pub fn with_scope_note(mut self, scope_note: impl Into<Cow<'static, str>>) -> Self {
+        self.scope_note = Some(scope_note.into());
+        self
+    }
+}
+
+/// Builder for a hybrid [`Vocabulary`] combining compile-time sealed [`Tag`]s with runtime
+/// [`OpenTagSpec`]s in explicitly opened [`TagGroup`]s.
+#[derive(Debug, Clone)]
+pub struct VocabularyBuilder {
+    sealed: Vec<Tag>,
+    open_groups: Vec<&'static TagGroup>,
+    open_tags: Vec<OpenTagSpec>,
+}
+
+impl VocabularyBuilder {
+    /// Starts a builder from the compile-time sealed `tags` (and every broader tag they imply).
+    ///
+    /// Every group defaults to [`GroupPolicy::Sealed`] until opened with [`Self::open_group`].
+    #[must_use]
+    pub fn from_sealed(tags: impl IntoIterator<Item = Tag>) -> Self {
+        Self {
+            sealed: tags.into_iter().collect(),
+            open_groups: Vec::new(),
+            open_tags: Vec::new(),
+        }
+    }
+
+    /// Marks `group` as [`GroupPolicy::Open`], allowing [`OpenTagSpec`] entries in `group` during
+    /// [`Self::build`] and subsequent [`Vocabulary::extend`] calls.
+    ///
+    /// Registers `group` even when zero sealed tags belong to it, so it participates in
+    /// [`Vocabulary::groups`], [`Vocabulary::group`], and label/group collision checks.
+    #[must_use]
+    pub fn open_group(mut self, group: &'static TagGroup) -> Self {
+        self.open_groups.push(group);
+        self
+    }
+
+    /// Queues a single runtime [`OpenTagSpec`] to append after the sealed tags.
+    #[must_use]
+    pub fn add_tag(mut self, spec: OpenTagSpec) -> Self {
+        self.open_tags.push(spec);
+        self
+    }
+
+    /// Queues a batch of runtime [`OpenTagSpec`]s to append after the sealed tags.
+    #[must_use]
+    pub fn add_tags(mut self, specs: impl IntoIterator<Item = OpenTagSpec>) -> Self {
+        self.open_tags.extend(specs);
+        self
+    }
+
+    /// Validates all sealed tags, open groups, and open tags into one unified [`Vocabulary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`VocabularyError`] found at the earliest failing validation stage
+    /// (label/group collisions and closed-group checks, parent resolution, cycle detection,
+    /// or unsatisfiable exclusive-group conflicts).
+    pub fn build(self) -> Result<Vocabulary, Errors<VocabularyError>> {
+        let owner = VocabularyId(next_owner_id());
+        let mut interner = Interner::new(owner);
+        let given: Vec<TagId> = self
+            .sealed
+            .into_iter()
+            .filter_map(|tag| interner.add(tag))
+            .collect();
+        for id in given {
+            interner.link(id);
+        }
+        let Interner {
+            owner,
+            tags: sealed_tags,
+            parents,
+            labels,
+            mut duplicates,
+        } = interner;
+        let mut groups = Vec::new();
+        let mut group_policies = Vec::new();
+        let mut group_indices = Vec::with_capacity(sealed_tags.len());
+        for tag in &sealed_tags {
+            let index = register_group(
+                &mut groups,
+                &mut group_policies,
+                &mut duplicates,
+                tag.group(),
+                GroupPolicy::Sealed,
+            );
+            group_indices.push(index);
+        }
+        for group in self.open_groups {
+            let _ = register_group(
+                &mut groups,
+                &mut group_policies,
+                &mut duplicates,
+                group,
+                GroupPolicy::Open,
+            );
+        }
+        let mut draft = VocabularyDraft {
+            owner,
+            tags: Vec::with_capacity(sealed_tags.len() + self.open_tags.len()),
+            parents,
+            labels,
+            groups,
+            group_policies,
+            group_indices,
+            duplicates,
+        };
+        for (index, tag) in sealed_tags.into_iter().enumerate() {
+            let id = TagId::new(owner, index);
+            for &alias in tag.aliases() {
+                draft.insert_label(Cow::Borrowed(alias), id);
+            }
+            draft.tags.push(TagRecord::Sealed(tag));
+        }
+        draft.finalize_with_open(self.open_tags)
+    }
+}
 
 /// Opaque identity handle for a [`Vocabulary`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -59,7 +267,30 @@ pub enum VocabularyError {
     #[error("`{label}` names more than one tag, alias or group")]
     DuplicateLabel {
         /// The colliding label or group name.
-        label: &'static str,
+        label: Cow<'static, str>,
+    },
+    /// An open tag targets a group that is not marked [`GroupPolicy::Open`].
+    #[error("open tag `{tag}` cannot be added to sealed group `{group}`")]
+    ClosedGroup {
+        /// The open tag's canonical label.
+        tag: Cow<'static, str>,
+        /// The target group's name.
+        group: &'static str,
+    },
+    /// An open tag names a parent label that does not match any tag or alias in the vocabulary.
+    #[error("open tag `{tag}` implies unknown parent `{parent}`")]
+    UnknownParent {
+        /// The open tag's canonical label.
+        tag: Cow<'static, str>,
+        /// The unresolved parent label.
+        parent: Cow<'static, str>,
+    },
+    /// Implication edges among open tags form a cycle.
+    #[error("implication cycle: {}", cycle.join(" -> "))]
+    Cycle {
+        /// Canonical labels along the cycle, starting and ending with the lexicographically
+        /// smallest label in the cycle (for example, `["a", "b", "a"]`).
+        cycle: Vec<String>,
     },
     /// A tag implies two conflicting tags from an exclusive group (for example, a `portable` tag
     /// implying both `linux` and `windows` in an `AtMostOne` `OS` group), so no valid item could
@@ -71,12 +302,12 @@ pub enum VocabularyError {
     )]
     Unsatisfiable {
         /// The conflicting tag's canonical label.
-        tag: &'static str,
+        tag: Cow<'static, str>,
         /// The exclusive group of the two conflicting tags.
         group: &'static str,
         /// Two tags from `group` implied by `tag` (possibly including `tag` itself) where neither
         /// implies the other.
-        conflicting: [&'static str; 2],
+        conflicting: [Cow<'static, str>; 2],
     },
 }
 
@@ -104,7 +335,7 @@ pub enum TagLookupError {
 #[derive(Debug, Clone)]
 pub struct Vocabulary {
     id: VocabularyId,
-    tags: Vec<Tag>,
+    tags: Vec<TagRecord>,
     parents: Vec<Vec<TagId>>,
     children: Vec<Vec<TagId>>,
     /// For each tag, the set of tags it implies (including itself).
@@ -112,8 +343,9 @@ pub struct Vocabulary {
     /// For each tag, the strictly narrower tags that imply it.
     strict_narrower: Vec<FixedBitSet>,
     /// Canonical labels and aliases.
-    labels: BTreeMap<&'static str, TagId>,
+    labels: BTreeMap<Cow<'static, str>, TagId>,
     groups: Vec<&'static TagGroup>,
+    group_policies: Vec<GroupPolicy>,
     /// For each tag, its group's index in `groups`.
     group_indices: Vec<usize>,
 }
@@ -121,97 +353,83 @@ pub struct Vocabulary {
 impl PartialEq for Vocabulary {
     fn eq(&self, other: &Self) -> bool {
         self.tags == other.tags
+            && self.groups == other.groups
+            && self.group_policies == other.group_policies
+            && self.parents.len() == other.parents.len()
+            && self
+                .parents
+                .iter()
+                .zip(&other.parents)
+                .all(|(left, right)| {
+                    left.iter()
+                        .map(|id| id.index())
+                        .eq(right.iter().map(|id| id.index()))
+                })
+            && self.labels.len() == other.labels.len()
+            && self.labels.iter().zip(&other.labels).all(
+                |((left_label, left_id), (right_label, right_id))| {
+                    left_label == right_label && left_id.index() == right_id.index()
+                },
+            )
     }
 }
 
 impl Eq for Vocabulary {}
 
 impl Vocabulary {
-    /// Builds a vocabulary from `tags` plus any broader tags they imply.
+    /// Builds a sealed vocabulary from `tags` plus any broader tags they imply.
     ///
     /// Directly passed `tags` come first (in input order), followed by any implied tags that were
-    /// not listed directly (in the order first reached).
+    /// not listed directly (in the order first reached). Every group is [`GroupPolicy::Sealed`];
+    /// use [`VocabularyBuilder`] to open specific groups for runtime tags.
     ///
     /// # Errors
     ///
     /// Returns every [`VocabularyError`] in a deterministic order. Duplicate labels are reported
     /// first on their own, since implication checks require unique labels.
     pub fn new(tags: impl IntoIterator<Item = Tag>) -> Result<Self, Errors<VocabularyError>> {
+        VocabularyBuilder::from_sealed(tags).build()
+    }
+
+    /// Builds a new [`Vocabulary`] appending `open_tags` onto `self` without mutating `self`.
+    ///
+    /// Existing tag indices are preserved, and the returned vocabulary receives a fresh
+    /// [`VocabularyId`]. Existing tags, aliases, and edges are never modified.
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`VocabularyError`] found at the earliest failing validation stage.
+    pub fn extend(
+        &self,
+        open_tags: impl IntoIterator<Item = OpenTagSpec>,
+    ) -> Result<Self, Errors<VocabularyError>> {
         let owner = VocabularyId(next_owner_id());
-        let mut interner = Interner::new(owner);
-        let given: Vec<TagId> = tags
-            .into_iter()
-            .filter_map(|tag| interner.add(tag))
+        let parents = self
+            .parents
+            .iter()
+            .map(|direct| {
+                direct
+                    .iter()
+                    .map(|id| TagId::new(owner, id.index()))
+                    .collect()
+            })
             .collect();
-        for id in given {
-            interner.link(id);
-        }
-        let Interner {
+        let labels = self
+            .labels
+            .iter()
+            .map(|(label, id)| (label.clone(), TagId::new(owner, id.index())))
+            .collect();
+        let draft = VocabularyDraft {
             owner,
-            tags,
+            tags: self.tags.clone(),
             parents,
-            mut labels,
-            mut duplicates,
-        } = interner;
-        for (index, tag) in tags.iter().enumerate() {
-            let id = TagId::new(owner, index);
-            for &alias in tag.aliases() {
-                if labels.insert(alias, id).is_some() {
-                    duplicates.insert(alias);
-                }
-            }
-        }
-        let mut groups: Vec<&'static TagGroup> = Vec::new();
-        let mut group_indices = Vec::with_capacity(tags.len());
-        for tag in &tags {
-            match groups
-                .iter()
-                .position(|group| loosely_equal(group.name(), tag.group().name()))
-            {
-                Some(group_index) if groups[group_index] != tag.group() => {
-                    duplicates.insert(tag.group().name());
-                    group_indices.push(group_index);
-                }
-                Some(group_index) => group_indices.push(group_index),
-                None => {
-                    group_indices.push(groups.len());
-                    groups.push(tag.group());
-                }
-            }
-        }
-        duplicates.extend(labels.keys().copied().filter(|&label| {
-            groups
-                .iter()
-                .any(|group| loosely_equal(label, group.name()))
-        }));
-        if !duplicates.is_empty() {
-            return Err(Errors::new(
-                duplicates
-                    .into_iter()
-                    .map(|label| VocabularyError::DuplicateLabel { label })
-                    .collect(),
-            ));
-        }
-        let children = compute_children(owner, &parents);
-        let closures = compute_closures(&parents, &children);
-        let strict_narrower = compute_strict_narrower(&closures);
-        let vocabulary = Self {
-            id: owner,
-            tags,
-            parents,
-            children,
-            closures,
-            strict_narrower,
             labels,
-            groups,
-            group_indices,
+            groups: self.groups.clone(),
+            group_policies: self.group_policies.clone(),
+            group_indices: self.group_indices.clone(),
+            duplicates: BTreeSet::new(),
         };
-        let unsatisfiable = vocabulary.unsatisfiable();
-        if unsatisfiable.is_empty() {
-            Ok(vocabulary)
-        } else {
-            Err(Errors::new(unsatisfiable))
-        }
+        draft.finalize_with_open(open_tags.into_iter().collect())
     }
 
     /// This vocabulary's opaque identity handle.
@@ -220,15 +438,36 @@ impl Vocabulary {
         self.id
     }
 
-    /// The tag at `id`.
+    /// Metadata view of the sealed or open tag at `id`.
     ///
     /// # Panics
     ///
     /// Panics if `id` belongs to a different [`Vocabulary`].
     #[must_use]
-    pub fn tag(&self, id: TagId) -> &Tag {
+    pub fn info(&self, id: TagId) -> TagInfo<'_> {
         self.assert_owns(id);
-        &self.tags[id.index()]
+        self.tags[id.index()].info()
+    }
+
+    /// The underlying compile-time [`Tag`] for `id`, or `None` if `id` is a runtime open tag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` belongs to a different [`Vocabulary`].
+    #[must_use]
+    pub fn static_tag(&self, id: TagId) -> Option<&Tag> {
+        self.assert_owns(id);
+        self.tags[id.index()].static_tag()
+    }
+
+    /// Whether `group` is registered as [`GroupPolicy::Sealed`] or [`GroupPolicy::Open`], or
+    /// `None` if `group` is not registered in this vocabulary.
+    #[must_use]
+    pub fn group_policy(&self, group: &TagGroup) -> Option<GroupPolicy> {
+        self.groups
+            .iter()
+            .position(|&existing| existing == group)
+            .map(|index| self.group_policies[index])
     }
 
     /// The tag whose canonical label or alias is `label`.
@@ -254,7 +493,7 @@ impl Vocabulary {
 
     /// The tag whose canonical label (excluding aliases) is `label`.
     pub(crate) fn by_canonical_label(&self, label: &str) -> Option<TagId> {
-        self.id(label).filter(|&id| self.tag(id).label() == label)
+        self.id(label).filter(|&id| self.info(id).label == label)
     }
 
     /// Finds a group by name, ignoring ASCII case and treating spaces, `_`, and `-` as equal (so
@@ -267,27 +506,28 @@ impl Vocabulary {
             .find(|group| loosely_equal(name, group.name()))
     }
 
-    /// Every tag, in vocabulary order: the tags given to [`Self::new`] in the order given, then
-    /// the implied tags that were not given, in the order first reached.
+    /// Every tag, in vocabulary order: sealed tags first (directly passed tags, followed by implied
+    /// tags in discovery order), then runtime open tags in insertion order.
     pub fn tags(&self) -> impl ExactSizeIterator<Item = TagId> + use<> {
         let owner = self.id;
         (0..self.tags.len()).map(move |index| TagId::new(owner, index))
     }
 
-    /// Every group of a vocabulary tag, in the order its first tag appears in vocabulary order.
+    /// Every registered group (including empty open groups registered via
+    /// [`VocabularyBuilder::open_group`]), in registration order.
     pub fn groups(&self) -> impl ExactSizeIterator<Item = &'static TagGroup> + '_ {
         self.groups.iter().copied()
     }
 
     /// Every label [`Self::id`] resolves: canonical tag labels and aliases.
-    pub fn labels(&self) -> impl Iterator<Item = &'static str> {
-        self.labels.keys().copied()
+    pub fn labels(&self) -> impl Iterator<Item = &str> + '_ {
+        self.labels.keys().map(Cow::as_ref)
     }
 
     /// The tags of `group`, in vocabulary order.
     pub fn members(&self, group: &TagGroup) -> impl Iterator<Item = TagId> {
         self.tags()
-            .filter(move |&id| self.tag(id).belongs_to(group))
+            .filter(move |&id| self.tags[id.index()].group() == group)
     }
 
     /// Whether `narrower` implies `broader`. Every tag implies itself.
@@ -449,6 +689,12 @@ impl Vocabulary {
         TagId::new(self.id, index)
     }
 
+    /// The canonical label of `id` as a [`Cow<'static, str>`] (borrowed for sealed tags).
+    pub(crate) fn label_cow(&self, id: TagId) -> Cow<'static, str> {
+        self.assert_owns(id);
+        self.tags[id.index()].label_cow()
+    }
+
     /// Index of `id`'s group in [`Self::groups`].
     pub(crate) fn group_index(&self, id: TagId) -> usize {
         self.assert_owns(id);
@@ -487,7 +733,7 @@ impl Vocabulary {
         let members: Vec<TagId> = tags
             .ones()
             .map(|index| self.id_at(index))
-            .filter(|&member| self.tag(member).belongs_to(group))
+            .filter(|&member| self.tags[member.index()].group() == group)
             .collect();
         self.first_incomparable_pair(&members)
     }
@@ -497,6 +743,9 @@ impl Vocabulary {
     fn unsatisfiable(&self) -> Vec<VocabularyError> {
         let mut errors = Vec::new();
         for &group in &self.groups {
+            if !group.cardinality().is_exclusive() {
+                continue;
+            }
             let group_conflicts: Vec<Option<[TagId; 2]>> = self
                 .tags()
                 .map(|id| self.exclusive_conflict(&self.closures[id.index()], group))
@@ -510,9 +759,12 @@ impl Vocabulary {
                     .any(|ancestor| ancestor != id.index() && group_conflicts[ancestor].is_some());
                 if !inherited {
                     errors.push(VocabularyError::Unsatisfiable {
-                        tag: self.tag(id).label(),
+                        tag: self.tags[id.index()].label_cow(),
                         group: group.name(),
-                        conflicting: [self.tag(first).label(), self.tag(second).label()],
+                        conflicting: [
+                            self.tags[first.index()].label_cow(),
+                            self.tags[second.index()].label_cow(),
+                        ],
                     });
                 }
             }
@@ -557,13 +809,260 @@ pub fn next_owner_id() -> NonZeroU32 {
         .expect("tagonomy owner ID space exhausted")
 }
 
+/// Partially constructed [`Vocabulary`] shared by [`VocabularyBuilder::build`] and
+/// [`Vocabulary::extend`].
+struct VocabularyDraft {
+    owner: VocabularyId,
+    tags: Vec<TagRecord>,
+    parents: Vec<Vec<TagId>>,
+    labels: BTreeMap<Cow<'static, str>, TagId>,
+    groups: Vec<&'static TagGroup>,
+    group_policies: Vec<GroupPolicy>,
+    group_indices: Vec<usize>,
+    duplicates: BTreeSet<Cow<'static, str>>,
+}
+
+impl VocabularyDraft {
+    fn finalize_with_open(
+        mut self,
+        open_tags: Vec<OpenTagSpec>,
+    ) -> Result<Vocabulary, Errors<VocabularyError>> {
+        let mut closed_groups = Vec::new();
+        let pending_parents = self.ingest_open_specs(open_tags, &mut closed_groups);
+        self.record_group_label_collisions();
+        if !self.duplicates.is_empty() || !closed_groups.is_empty() {
+            let mut errors: Vec<VocabularyError> = self
+                .duplicates
+                .into_iter()
+                .map(|label| VocabularyError::DuplicateLabel { label })
+                .collect();
+            errors.extend(closed_groups);
+            return Err(Errors::new(errors));
+        }
+
+        let unknown_parents = self.resolve_open_parents(pending_parents);
+        if !unknown_parents.is_empty() {
+            return Err(Errors::new(unknown_parents));
+        }
+
+        let children = compute_children(self.owner, &self.parents);
+        let closures = match compute_closures(&self.parents, &children) {
+            Ok(closures) => closures,
+            Err(remaining_parents) => {
+                return Err(Errors::new(find_cycles(
+                    &self.tags,
+                    &self.parents,
+                    &remaining_parents,
+                )));
+            }
+        };
+        let strict_narrower = compute_strict_narrower(&closures);
+        let vocabulary = Vocabulary {
+            id: self.owner,
+            tags: self.tags,
+            parents: self.parents,
+            children,
+            closures,
+            strict_narrower,
+            labels: self.labels,
+            groups: self.groups,
+            group_policies: self.group_policies,
+            group_indices: self.group_indices,
+        };
+        let unsatisfiable = vocabulary.unsatisfiable();
+        if unsatisfiable.is_empty() {
+            Ok(vocabulary)
+        } else {
+            Err(Errors::new(unsatisfiable))
+        }
+    }
+
+    fn ingest_open_specs(
+        &mut self,
+        open_tags: Vec<OpenTagSpec>,
+        closed_groups: &mut Vec<VocabularyError>,
+    ) -> Vec<PendingOpenParents> {
+        let mut pending_parents = Vec::with_capacity(open_tags.len());
+        for spec in open_tags {
+            let group_index = self
+                .groups
+                .iter()
+                .position(|&existing| existing == spec.group);
+            let is_open =
+                group_index.is_some_and(|index| self.group_policies[index] == GroupPolicy::Open);
+            if !is_open {
+                closed_groups.push(VocabularyError::ClosedGroup {
+                    tag: spec.label.clone(),
+                    group: spec.group.name(),
+                });
+            }
+
+            let id = TagId::new(self.owner, self.tags.len());
+            self.insert_label(spec.label.clone(), id);
+            for alias in spec.aliases {
+                self.insert_label(alias, id);
+            }
+
+            self.tags.push(TagRecord::Open {
+                label: spec.label,
+                group: spec.group,
+                description: spec.description,
+                scope_note: spec.scope_note,
+            });
+            self.parents.push(Vec::new());
+            self.group_indices.push(group_index.unwrap_or(0));
+            pending_parents.push(PendingOpenParents {
+                id,
+                parents: spec.parents,
+            });
+        }
+        pending_parents
+    }
+
+    fn insert_label(&mut self, label: Cow<'static, str>, id: TagId) {
+        if self.labels.insert(label.clone(), id).is_some() {
+            self.duplicates.insert(label);
+        }
+    }
+
+    fn record_group_label_collisions(&mut self) {
+        let colliding: Vec<Cow<'static, str>> = self
+            .labels
+            .keys()
+            .filter(|label| {
+                self.groups
+                    .iter()
+                    .any(|group| loosely_equal(label.as_ref(), group.name()))
+            })
+            .cloned()
+            .collect();
+        self.duplicates.extend(colliding);
+    }
+
+    fn resolve_open_parents(
+        &mut self,
+        pending_parents: Vec<PendingOpenParents>,
+    ) -> Vec<VocabularyError> {
+        let mut unknown_parents = Vec::new();
+        for entry in pending_parents {
+            for parent_label in entry.parents {
+                if let Some(&parent_id) = self.labels.get(parent_label.as_ref()) {
+                    if !self.parents[entry.id.index()].contains(&parent_id) {
+                        self.parents[entry.id.index()].push(parent_id);
+                    }
+                } else {
+                    unknown_parents.push(VocabularyError::UnknownParent {
+                        tag: self.tags[entry.id.index()].label_cow(),
+                        parent: parent_label,
+                    });
+                }
+            }
+        }
+        unknown_parents
+    }
+}
+
+/// Unresolved parent labels captured during Pass 1 for Pass 2 resolution.
+struct PendingOpenParents {
+    id: TagId,
+    parents: Vec<Cow<'static, str>>,
+}
+
+/// Stored representation of either a compile-time sealed tag or a runtime open tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TagRecord {
+    Sealed(Tag),
+    Open {
+        label: Cow<'static, str>,
+        group: &'static TagGroup,
+        description: Cow<'static, str>,
+        scope_note: Option<Cow<'static, str>>,
+    },
+}
+
+impl TagRecord {
+    fn info(&self) -> TagInfo<'_> {
+        match self {
+            Self::Sealed(tag) => TagInfo {
+                label: tag.label(),
+                group: tag.group(),
+                description: tag.description(),
+                scope_note: tag.scope_note(),
+            },
+            Self::Open {
+                label,
+                group,
+                description,
+                scope_note,
+            } => TagInfo {
+                label: label.as_ref(),
+                group,
+                description: description.as_ref(),
+                scope_note: scope_note.as_deref(),
+            },
+        }
+    }
+
+    const fn static_tag(&self) -> Option<&Tag> {
+        match self {
+            Self::Sealed(tag) => Some(tag),
+            Self::Open { .. } => None,
+        }
+    }
+
+    fn label_cow(&self) -> Cow<'static, str> {
+        match self {
+            Self::Sealed(tag) => Cow::Borrowed(tag.label()),
+            Self::Open { label, .. } => label.clone(),
+        }
+    }
+
+    const fn group(&self) -> &'static TagGroup {
+        match self {
+            Self::Sealed(tag) => tag.group(),
+            Self::Open { group, .. } => group,
+        }
+    }
+}
+
+/// Registers `group` with `policy`, checking loose-name collisions against existing groups.
+fn register_group(
+    groups: &mut Vec<&'static TagGroup>,
+    group_policies: &mut Vec<GroupPolicy>,
+    duplicates: &mut BTreeSet<Cow<'static, str>>,
+    group: &'static TagGroup,
+    policy: GroupPolicy,
+) -> usize {
+    match groups
+        .iter()
+        .position(|existing| loosely_equal(existing.name(), group.name()))
+    {
+        Some(index) if groups[index] != group => {
+            duplicates.insert(Cow::Borrowed(group.name()));
+            index
+        }
+        Some(index) => {
+            if policy == GroupPolicy::Open {
+                group_policies[index] = GroupPolicy::Open;
+            }
+            index
+        }
+        None => {
+            let index = groups.len();
+            groups.push(group);
+            group_policies.push(policy);
+            index
+        }
+    }
+}
+
 /// Tags collected by label, with the labels that name two different tags.
 struct Interner {
     owner: VocabularyId,
     tags: Vec<Tag>,
     parents: Vec<Vec<TagId>>,
-    labels: BTreeMap<&'static str, TagId>,
-    duplicates: BTreeSet<&'static str>,
+    labels: BTreeMap<Cow<'static, str>, TagId>,
+    duplicates: BTreeSet<Cow<'static, str>>,
 }
 
 impl Interner {
@@ -577,20 +1076,26 @@ impl Interner {
         }
     }
 
-    /// Records the tags `id` directly implies, adding and linking those not added yet.
-    fn link(&mut self, id: TagId) {
-        let implies = self.tags[id.index()].implies();
-        let mut parents = Vec::with_capacity(implies.len());
-        for &parent in implies {
-            if let Some(added) = self.add(parent) {
-                self.link(added);
-            }
-            let parent_id = self.labels[parent.label()];
-            if !parents.contains(&parent_id) {
-                parents.push(parent_id);
+    /// Iteratively records the tags `root` and its ancestors directly imply, adding any implied
+    /// tags not interned yet in pre-order depth-first discovery order.
+    fn link(&mut self, root: TagId) {
+        let mut stack = vec![(root, self.tags[root.index()].implies().iter())];
+        while let Some((id, remaining_parents)) = stack.last_mut() {
+            let id = *id;
+            if let Some(&parent) = remaining_parents.next() {
+                let added = self.add(parent);
+                let parent_id = self.labels[parent.label()];
+                if !self.parents[id.index()].contains(&parent_id) {
+                    self.parents[id.index()].push(parent_id);
+                }
+                if let Some(added_id) = added {
+                    let implies = self.tags[added_id.index()].implies().iter();
+                    stack.push((added_id, implies));
+                }
+            } else {
+                stack.pop();
             }
         }
-        self.parents[id.index()] = parents;
     }
 
     /// Adds `tag` and returns its id if its label is new; otherwise records the label as a
@@ -598,14 +1103,14 @@ impl Interner {
     fn add(&mut self, tag: Tag) -> Option<TagId> {
         if let Some(&id) = self.labels.get(tag.label()) {
             if self.tags[id.index()] != tag {
-                self.duplicates.insert(tag.label());
+                self.duplicates.insert(Cow::Borrowed(tag.label()));
             }
             return None;
         }
         let id = TagId::new(self.owner, self.tags.len());
         self.tags.push(tag);
         self.parents.push(Vec::new());
-        self.labels.insert(tag.label(), id);
+        self.labels.insert(Cow::Borrowed(tag.label()), id);
         Some(id)
     }
 }
@@ -639,7 +1144,12 @@ fn compute_children(owner: VocabularyId, parents: &[Vec<TagId>]) -> Vec<Vec<TagI
 
 /// Computes, for each tag, the set of tags it implies (including itself) in iterative
 /// parents-first topological order.
-fn compute_closures(parents: &[Vec<TagId>], children: &[Vec<TagId>]) -> Vec<FixedBitSet> {
+///
+/// Returns `Err(remaining_parents)` if any cycle prevented full topological ordering.
+fn compute_closures(
+    parents: &[Vec<TagId>],
+    children: &[Vec<TagId>],
+) -> Result<Vec<FixedBitSet>, Vec<usize>> {
     let len = parents.len();
     let mut remaining_parents: Vec<usize> = parents.iter().map(Vec::len).collect();
     let mut ready: VecDeque<usize> = remaining_parents
@@ -648,7 +1158,9 @@ fn compute_closures(parents: &[Vec<TagId>], children: &[Vec<TagId>]) -> Vec<Fixe
         .filter_map(|(index, &count)| (count == 0).then_some(index))
         .collect();
     let mut closures = vec![FixedBitSet::new(); len];
+    let mut visited = 0_usize;
     while let Some(index) = ready.pop_front() {
+        visited += 1;
         let mut closure = FixedBitSet::with_capacity(len);
         closure.insert(index);
         for &parent in &parents[index] {
@@ -662,7 +1174,98 @@ fn compute_closures(parents: &[Vec<TagId>], children: &[Vec<TagId>]) -> Vec<Fixe
             }
         }
     }
-    closures
+    if visited == len {
+        Ok(closures)
+    } else {
+        Err(remaining_parents)
+    }
+}
+
+/// Extracts cycles from the residual nodes left unvisited by Kahn's topological sort, trimming
+/// any leading path prefix and rotating each cycle to start at its lexicographically smallest
+/// canonical label.
+fn find_cycles(
+    tags: &[TagRecord],
+    parents: &[Vec<TagId>],
+    remaining_parents: &[usize],
+) -> Vec<VocabularyError> {
+    let mut color: Vec<VisitColor> = remaining_parents
+        .iter()
+        .map(|&remaining| {
+            if remaining == 0 {
+                VisitColor::Visited
+            } else {
+                VisitColor::Unvisited
+            }
+        })
+        .collect();
+    let mut cycles = BTreeSet::new();
+
+    for start in 0..parents.len() {
+        if color[start] != VisitColor::Unvisited {
+            continue;
+        }
+        let mut path = vec![start];
+        let mut stack = vec![(start, parents[start].iter())];
+        color[start] = VisitColor::Visiting;
+
+        while let Some((node, remaining_parents)) = stack.last_mut() {
+            let node = *node;
+            if let Some(&parent) = remaining_parents.next() {
+                let next = parent.index();
+                match color[next] {
+                    VisitColor::Unvisited => {
+                        color[next] = VisitColor::Visiting;
+                        path.push(next);
+                        stack.push((next, parents[next].iter()));
+                    }
+                    VisitColor::Visiting => {
+                        if let Some(position) = path.iter().position(|&entry| entry == next) {
+                            cycles.insert(canonicalize_cycle(tags, &path[position..]));
+                        }
+                    }
+                    VisitColor::Visited => {}
+                }
+            } else {
+                stack.pop();
+                path.pop();
+                color[node] = VisitColor::Visited;
+            }
+        }
+    }
+
+    cycles
+        .into_iter()
+        .map(|cycle| VocabularyError::Cycle { cycle })
+        .collect()
+}
+
+/// Visit state for iterative three-color cycle extraction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitColor {
+    Unvisited,
+    Visiting,
+    Visited,
+}
+
+/// Rotates `nodes` to start at its lexicographically smallest label and appends that label to
+/// close the loop.
+fn canonicalize_cycle(tags: &[TagRecord], nodes: &[usize]) -> Vec<String> {
+    let mut labels: Vec<String> = nodes
+        .iter()
+        .map(|&index| tags[index].info().label.to_owned())
+        .collect();
+    if let Some((min_index, _)) = labels
+        .iter()
+        .enumerate()
+        .min_by(|(_, left), (_, right)| left.cmp(right))
+    {
+        labels.rotate_left(min_index);
+    }
+    if let Some(first) = labels.first().cloned() {
+        labels.push(first);
+    }
+    labels
 }
 
 /// For each tag, the strictly narrower tags that imply it.
@@ -730,12 +1333,12 @@ mod tests {
 
     fn labels(vocabulary: &Vocabulary, ids: impl IntoIterator<Item = TagId>) -> Vec<&str> {
         ids.into_iter()
-            .map(|id| vocabulary.tag(id).label())
+            .map(|id| vocabulary.info(id).label)
             .collect()
     }
 
     #[test]
-    fn tag_id_is_eight_bytes_with_niche_and_preserves_index() {
+    fn tag_id_is_eight_bytes_with_niche_and_preserves_index_and_owner() {
         let built = vocabulary(&[JJ, LINUX]);
         let id = TagId::new(built.vocabulary_id(), 7);
         assert_eq!(size_of::<TagId>(), 8);
@@ -1034,10 +1637,10 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "TagId belongs to a different Vocabulary")]
-    fn vocabulary_tag_panics_on_foreign_tag_id() {
+    fn vocabulary_info_panics_on_foreign_tag_id() {
         let first = vocabulary(&[JJ]);
         let second = vocabulary(&[JJ]);
-        let _ = first.tag(second.id("jj").unwrap());
+        let _ = first.info(second.id("jj").unwrap());
     }
 
     #[test]
@@ -1046,5 +1649,404 @@ mod tests {
         let first = vocabulary(&[JJ]);
         let second = vocabulary(&[JJ]);
         let _ = first.implies(first.id("jj").unwrap(), second.id("vcs").unwrap());
+    }
+
+    const ENTITIES: TagGroup = TagGroup::new("Entities", Cardinality::Any);
+    const EXCLUSIVE_OPEN: TagGroup = TagGroup::new("Edition", Cardinality::AtMostOne);
+
+    fn sample_open_specs() -> Vec<OpenTagSpec> {
+        vec![
+            OpenTagSpec::new(&ENTITIES, String::from("character-a"), "A character.")
+                .with_parents(["work-a", "work-a"])
+                .with_aliases(["char-a"])
+                .with_scope_note("Appears in work-a."),
+            OpenTagSpec::new(&ENTITIES, "work-a", "A work.").with_parents(["jujutsu"]),
+            OpenTagSpec::new(&TOPIC, "work-b", "Another work.").with_parents(["jj"]),
+        ]
+    }
+
+    #[test]
+    fn builder_and_extend_produce_structurally_equal_hybrid_vocabularies() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .open_group(&ENTITIES)
+            .add_tags(sample_open_specs())
+            .build()
+            .unwrap();
+        let base = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let extended = base.extend(sample_open_specs()).unwrap();
+
+        assert_eq!(built, extended);
+        assert_ne!(built.vocabulary_id(), extended.vocabulary_id());
+        assert_eq!(base.tags().len(), 4);
+        assert_eq!(built.tags().len(), 7);
+    }
+
+    #[test]
+    fn group_policy_reports_sealed_open_empty_open_and_unregistered_groups() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+
+        assert_eq!(built.group_policy(&TOPIC), Some(GroupPolicy::Open));
+        assert_eq!(built.group_policy(&OS), Some(GroupPolicy::Sealed));
+        assert_eq!(built.group_policy(&ENTITIES), Some(GroupPolicy::Open));
+        assert_eq!(built.group_policy(&SPEED), None);
+    }
+
+    #[test]
+    fn open_tags_expose_info_and_static_tag_distinction() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .add_tags(sample_open_specs())
+            .build()
+            .unwrap();
+        let [jj, character_a] = ["jj", "character-a"].map(|label| built.id(label).unwrap());
+
+        assert!(built.info(character_a).belongs_to(&ENTITIES));
+        assert!(!built.info(character_a).belongs_to(&TOPIC));
+        assert_eq!(built.static_tag(jj), Some(&JJ));
+        assert_eq!(built.static_tag(character_a), None);
+    }
+
+    #[test]
+    fn open_tag_info_exposes_fields() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .add_tags(sample_open_specs())
+            .build()
+            .unwrap();
+        let character_a = built.id("character-a").unwrap();
+
+        assert_eq!(
+            built.info(character_a),
+            TagInfo {
+                label: "character-a",
+                group: &ENTITIES,
+                description: "A character.",
+                scope_note: Some("Appears in work-a."),
+            }
+        );
+    }
+
+    #[test]
+    fn open_tags_participate_in_cross_group_traversal_and_dedup_parents() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .add_tags(sample_open_specs())
+            .build()
+            .unwrap();
+        let [jj, vcs, character_a] =
+            ["jj", "vcs", "character-a"].map(|label| built.id(label).unwrap());
+
+        assert_eq!(
+            labels(&built, built.direct_parents(character_a).iter().copied()),
+            ["work-a"]
+        );
+        assert_eq!(
+            labels(&built, built.direct_children(jj).iter().copied()),
+            ["work-a", "work-b"]
+        );
+        assert_eq!(
+            labels(&built, built.descendants(vcs)),
+            ["jj", "character-a", "work-a", "work-b"]
+        );
+    }
+
+    #[test]
+    fn open_tag_aliases_and_forward_parents_resolve_and_appear_in_labels() {
+        let built = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .add_tags(sample_open_specs())
+            .build()
+            .unwrap();
+        let character_a = built.id("character-a").unwrap();
+        let all_labels: Vec<&str> = built.labels().collect();
+
+        assert_eq!(built.resolve("char-a"), Ok(character_a));
+        assert_eq!(built.by_canonical_label("character-a"), Some(character_a));
+        assert_eq!(built.by_canonical_label("char-a"), None);
+        assert_eq!(
+            all_labels,
+            [
+                "char-a",
+                "character-a",
+                "jj",
+                "jujutsu",
+                "linux",
+                "unix",
+                "vcs",
+                "work-a",
+                "work-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn extend_rejects_closed_groups_and_cycles_without_mutating_base() {
+        let base = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&ENTITIES)
+            .add_tag(OpenTagSpec::new(&ENTITIES, "base-work", "Base work.").with_parents(["jj"]))
+            .build()
+            .unwrap();
+        let closed_error = base
+            .extend([OpenTagSpec::new(&OS, "plan9", "Plan 9.")])
+            .unwrap_err();
+        let cycle_error = base
+            .extend([
+                OpenTagSpec::new(&ENTITIES, "loop-a", "A.").with_parents(["loop-b"]),
+                OpenTagSpec::new(&ENTITIES, "loop-b", "B.").with_parents(["loop-a"]),
+            ])
+            .unwrap_err();
+
+        assert_eq!(base.tags().len(), 5);
+        assert_eq!(
+            closed_error.to_string(),
+            "open tag `plan9` cannot be added to sealed group `Operating system`"
+        );
+        assert_eq!(
+            cycle_error.to_string(),
+            "implication cycle: loop-a -> loop-b -> loop-a"
+        );
+    }
+
+    #[rstest]
+    #[case::sealed_registered_group(
+        vec![OpenTagSpec::new(&OS, "plan9", "Plan 9.")],
+        &["open tag `plan9` cannot be added to sealed group `Operating system`"]
+    )]
+    #[case::unregistered_group(
+        vec![OpenTagSpec::new(&SPEED, "instant", "Instant.")],
+        &["open tag `instant` cannot be added to sealed group `Speed`"]
+    )]
+    #[case::collides_with_sealed_label(
+        vec![OpenTagSpec::new(&ENTITIES, "jj", "Shadow.")],
+        &["`jj` names more than one tag, alias or group"]
+    )]
+    #[case::collides_with_sealed_alias(
+        vec![OpenTagSpec::new(&ENTITIES, "jujutsu", "Shadow.")],
+        &["`jujutsu` names more than one tag, alias or group"]
+    )]
+    #[case::open_alias_collides_with_open_label(
+        vec![
+            OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_aliases(["beta"]),
+            OpenTagSpec::new(&ENTITIES, "beta", "Beta."),
+        ],
+        &["`beta` names more than one tag, alias or group"]
+    )]
+    #[case::open_alias_collides_with_empty_open_group(
+        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_aliases(["entities"])],
+        &["`entities` names more than one tag, alias or group"]
+    )]
+    #[case::unknown_parent(
+        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_parents(["missing"])],
+        &["open tag `alpha` implies unknown parent `missing`"]
+    )]
+    #[case::group_name_as_parent_is_unknown(
+        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_parents(["topic"])],
+        &["open tag `alpha` implies unknown parent `topic`"]
+    )]
+    fn builder_rejects_invalid_open_tags(
+        #[case] open_tags: Vec<OpenTagSpec>,
+        #[case] expected: &[&str],
+    ) {
+        let errors = VocabularyBuilder::from_sealed([JJ, LINUX])
+            .open_group(&ENTITIES)
+            .add_tags(open_tags)
+            .build()
+            .unwrap_err();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn open_group_loose_name_collision_with_sealed_group_is_rejected() {
+        let errors = VocabularyBuilder::from_sealed([LINUX])
+            .open_group(&LOWERCASE_OS)
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            errors.as_slice(),
+            [VocabularyError::DuplicateLabel {
+                label: Cow::Borrowed("operating_system"),
+            }]
+        );
+    }
+
+    #[rstest]
+    #[case::self_loop(
+        &[("solo", &["solo"][..])],
+        &["implication cycle: solo -> solo"]
+    )]
+    #[case::two_cycle_rotated_to_smallest_label(
+        &[("beta", &["alpha"][..]), ("alpha", &["beta"][..])],
+        &["implication cycle: alpha -> beta -> alpha"]
+    )]
+    #[case::three_cycle_trims_leading_tail(
+        &[("tail", &["gamma"][..]), ("gamma", &["alpha"][..]), ("alpha", &["beta"][..]), ("beta", &["gamma"][..])],
+        &["implication cycle: alpha -> beta -> gamma -> alpha"]
+    )]
+    #[case::disjoint_cycles_sorted_deterministically(
+        &[("delta", &["charlie"][..]), ("charlie", &["delta"][..]), ("bravo", &["alpha"][..]), ("alpha", &["bravo"][..])],
+        &["implication cycle: alpha -> bravo -> alpha", "implication cycle: charlie -> delta -> charlie"]
+    )]
+    #[case::cycle_node_with_acyclic_sealed_parent(
+        &[("alpha", &["jj", "beta"][..]), ("beta", &["alpha"][..])],
+        &["implication cycle: alpha -> beta -> alpha"]
+    )]
+    fn builder_reports_canonical_trimmed_cycles(
+        #[case] graph: &[(&'static str, &'static [&'static str])],
+        #[case] expected: &[&str],
+    ) {
+        let specs = graph.iter().map(|&(label, parents)| {
+            OpenTagSpec::new(&ENTITIES, label, "Node.").with_parents(parents.iter().copied())
+        });
+        let errors = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .add_tags(specs)
+            .build()
+            .unwrap_err();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn builder_enforces_unsatisfiable_across_open_and_sealed_exclusive_groups() {
+        let errors = VocabularyBuilder::from_sealed([LINUX, WINDOWS])
+            .open_group(&ENTITIES)
+            .open_group(&EXCLUSIVE_OPEN)
+            .add_tag(
+                OpenTagSpec::new(&ENTITIES, "dual-os", "Dual.").with_parents(["linux", "windows"]),
+            )
+            .add_tag(OpenTagSpec::new(&ENTITIES, "dual-child", "Child.").with_parents(["dual-os"]))
+            .add_tag(OpenTagSpec::new(&EXCLUSIVE_OPEN, "first-ed", "First."))
+            .add_tag(OpenTagSpec::new(&EXCLUSIVE_OPEN, "second-ed", "Second."))
+            .add_tag(
+                OpenTagSpec::new(&ENTITIES, "dual-edition", "Both editions.")
+                    .with_parents(["first-ed", "second-ed"]),
+            )
+            .build()
+            .unwrap_err();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+
+        assert_eq!(
+            messages,
+            [
+                "`dual-os` implies both `linux` and `windows`, which group `Operating system` allows only one of",
+                "`dual-edition` implies both `first-ed` and `second-ed`, which group `Edition` allows only one of",
+            ]
+        );
+    }
+
+    #[test]
+    fn vocabulary_equality_distinguishes_group_policies_groups_parents_and_aliases() {
+        let sealed_only = Vocabulary::new([JJ]).unwrap();
+        let opened_topic = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&TOPIC)
+            .build()
+            .unwrap();
+        let with_entities = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&TOPIC)
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let parent_jj = opened_topic
+            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_parents(["jj"])])
+            .unwrap();
+        let parent_vcs = opened_topic
+            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_parents(["vcs"])])
+            .unwrap();
+        let with_alias = opened_topic
+            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.")
+                .with_parents(["jj"])
+                .with_aliases(["ex"])])
+            .unwrap();
+
+        assert_ne!(sealed_only, opened_topic);
+        assert_ne!(opened_topic, with_entities);
+        assert_ne!(parent_jj, parent_vcs);
+        assert_ne!(parent_jj, with_alias);
+    }
+
+    #[test]
+    fn vocabulary_equality_distinguishes_same_alias_on_different_tags() {
+        let base = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let alias_on_first = base
+            .extend([
+                OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_aliases(["shared"]),
+                OpenTagSpec::new(&ENTITIES, "beta", "Beta."),
+            ])
+            .unwrap();
+        let alias_on_second = base
+            .extend([
+                OpenTagSpec::new(&ENTITIES, "alpha", "Alpha."),
+                OpenTagSpec::new(&ENTITIES, "beta", "Beta.").with_aliases(["shared"]),
+            ])
+            .unwrap();
+
+        assert_ne!(alias_on_first, alias_on_second);
+    }
+
+    #[test]
+    fn empty_open_group_appears_in_groups_lookup_and_has_no_members() {
+        let built = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let group_names: Vec<&str> = built.groups().map(TagGroup::name).collect();
+
+        assert_eq!(group_names, ["Topic", "Entities"]);
+        assert_eq!(
+            built.resolve("entities"),
+            Err(TagLookupError::Group(&ENTITIES))
+        );
+        assert_eq!(built.members(&ENTITIES).count(), 0);
+    }
+
+    #[test]
+    fn chained_extend_preserves_static_tags_and_allows_cross_batch_parents() {
+        let base = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let step_one = base
+            .extend([OpenTagSpec::new(&ENTITIES, "work-a", "Work A.").with_parents(["jj"])])
+            .unwrap();
+        let step_two = step_one
+            .extend([OpenTagSpec::new(&ENTITIES, "char-a", "Char A.").with_parents(["work-a"])])
+            .unwrap();
+        let [jj, char_a, vcs] = ["jj", "char-a", "vcs"].map(|label| step_two.id(label).unwrap());
+
+        assert_eq!(step_two.static_tag(jj), Some(&JJ));
+        assert_eq!(step_two.static_tag(char_a), None);
+        assert!(step_two.implies(char_a, vcs));
+        assert_ne!(step_one.vocabulary_id(), step_two.vocabulary_id());
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn tag_id_from_base_vocabulary_panics_on_extended_vocabulary() {
+        let base = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let extended = base
+            .extend([OpenTagSpec::new(&ENTITIES, "work-a", "Work A.")])
+            .unwrap();
+        let _ = extended.info(base.id("jj").unwrap());
     }
 }
