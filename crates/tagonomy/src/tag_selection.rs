@@ -147,49 +147,39 @@ impl<'a> TagSelection<'a> {
     /// Converts this selection into an equivalent boolean [`Expr`].
     ///
     /// For every valid [`TagSet`] under `vocabulary`, `self.to_expr().matches(&tags)` returns the
-    /// exact same result as `self.matches(&tags)`. This lets you combine a config-based selection
-    /// with an ad-hoc CLI filter (`selection.to_expr() & cli_query`).
+    /// exact same result as `self.matches(&tags)`. Subtrees whose verdicts are uniform collapse to
+    /// [`Expr::Tag`], falling back to [`Expr::ExplicitTag`] only for non-uniform excluded
+    /// ancestors. This lets you combine a config-based selection with an ad-hoc CLI filter
+    /// (`selection.to_expr() & cli_query`) without expanding large subtrees.
     #[must_use]
     pub fn to_expr(&self) -> Expr {
-        let mut include_sources = Vec::new();
-        let mut exclude_sources = Vec::new();
+        let tag_count = self.vocabulary.tags().len();
+        let mut included = FixedBitSet::with_capacity(tag_count);
+        let mut excluded = FixedBitSet::with_capacity(tag_count);
 
         for source in self.vocabulary.tags() {
-            let closure = self.vocabulary.closure(source);
-            let mut has_include = false;
-            let mut has_exclude = false;
-            for index in self.tagged.intersection(closure) {
-                let tag = TagId::new(index);
-                if intersects_both_except(
-                    &self.tagged,
-                    closure,
-                    self.vocabulary.strict_narrower(tag),
-                    None,
-                ) {
-                    continue;
-                }
-                if self.excluded.contains(index) {
-                    has_exclude = true;
-                    break;
-                }
-                has_include = true;
-            }
-            if has_exclude {
-                exclude_sources.push(Expr::ExplicitTag(source));
-            } else if has_include {
-                include_sources.push(Expr::ExplicitTag(source));
+            match self
+                .source_decision(source, None)
+                .map(|decision| decision.verdict)
+            {
+                Some(Verdict::Exclude) => excluded.insert(source.index()),
+                Some(Verdict::Include) => included.insert(source.index()),
+                None => {}
             }
         }
 
-        let not_excluded = !Expr::any(exclude_sources);
         match self.default {
-            Verdict::Include => not_excluded,
+            Verdict::Include => !Expr::any(self.collapse_excluded(&excluded)),
             Verdict::Exclude => {
-                if include_sources.is_empty() {
-                    Expr::None
-                } else {
-                    Expr::any(include_sources) & not_excluded
+                if included.is_clear() {
+                    return Expr::None;
                 }
+                let include_terms: Vec<Expr> = self
+                    .maximal_members(&included)
+                    .ones()
+                    .map(|index| Expr::Tag(TagId::new(index)))
+                    .collect();
+                Expr::any(include_terms) & !Expr::any(self.collapse_excluded(&excluded))
             }
         }
     }
@@ -233,37 +223,90 @@ impl<'a> TagSelection<'a> {
         let skipped_index = skipped.map(TagId::index);
         let mut first_include = None;
         for &source in tags.explicit() {
-            let closure = self.vocabulary.closure(source);
-            for index in self.tagged.intersection(closure) {
-                if Some(index) == skipped_index {
-                    continue;
+            if let Some(decision) = self.source_decision(source, skipped_index) {
+                if decision.verdict == Verdict::Exclude {
+                    return decision;
                 }
-                let tag = TagId::new(index);
-                if intersects_both_except(
-                    &self.tagged,
-                    closure,
-                    self.vocabulary.strict_narrower(tag),
-                    skipped_index,
-                ) {
-                    continue;
-                }
-                let reason = TagReason::Tag { tag, source };
-                if self.excluded.contains(index) {
-                    return TagDecision {
-                        verdict: Verdict::Exclude,
-                        reason,
-                    };
-                }
-                first_include.get_or_insert(TagDecision {
-                    verdict: Verdict::Include,
-                    reason,
-                });
+                first_include.get_or_insert(decision);
             }
         }
         first_include.unwrap_or(TagDecision {
             verdict: self.default,
             reason: TagReason::Default,
         })
+    }
+
+    /// The winning directive decision contributed by explicit tag `source`, ignoring `skipped`.
+    fn source_decision(&self, source: TagId, skipped: Option<usize>) -> Option<TagDecision> {
+        let closure = self.vocabulary.closure(source);
+        let mut first_include = None;
+        for index in self.tagged.intersection(closure) {
+            if Some(index) == skipped {
+                continue;
+            }
+            let tag = TagId::new(index);
+            if intersects_both_except(
+                &self.tagged,
+                closure,
+                self.vocabulary.strict_narrower(tag),
+                skipped,
+            ) {
+                continue;
+            }
+            let reason = TagReason::Tag { tag, source };
+            if self.excluded.contains(index) {
+                return Some(TagDecision {
+                    verdict: Verdict::Exclude,
+                    reason,
+                });
+            }
+            first_include.get_or_insert(TagDecision {
+                verdict: Verdict::Include,
+                reason,
+            });
+        }
+        first_include
+    }
+
+    /// Covers `excluded` with [`Expr::Tag`] for maximal uniformly-excluded subtrees and
+    /// [`Expr::ExplicitTag`] for remaining non-uniform ancestors, in vocabulary order.
+    fn collapse_excluded(&self, excluded: &FixedBitSet) -> Vec<Expr> {
+        let mut uniform = FixedBitSet::with_capacity(self.vocabulary.tags().len());
+        for index in excluded.ones() {
+            if self
+                .vocabulary
+                .strict_narrower(TagId::new(index))
+                .is_subset(excluded)
+            {
+                uniform.insert(index);
+            }
+        }
+        let maximal_uniform = self.maximal_members(&uniform);
+        excluded
+            .ones()
+            .filter_map(|index| {
+                let tag = TagId::new(index);
+                if maximal_uniform.contains(index) {
+                    Some(Expr::Tag(tag))
+                } else if !uniform.contains(index) {
+                    Some(Expr::ExplicitTag(tag))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Returns the tags in `set` that have no strictly broader ancestor in `set`.
+    fn maximal_members(&self, set: &FixedBitSet) -> FixedBitSet {
+        let mut maximal = FixedBitSet::with_capacity(self.vocabulary.tags().len());
+        for index in set.ones() {
+            let closure = self.vocabulary.closure(TagId::new(index));
+            if !intersects_both_except(set, closure, closure, Some(index)) {
+                maximal.insert(index);
+            }
+        }
+        maximal
     }
 }
 
@@ -319,11 +362,28 @@ mod tests {
     const LINUX: Tag = Tag::new(&TOPIC, "linux", "Linux.").implies(&[OS]);
     const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Kernel.").implies(&[OS]);
     const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "eBPF.").implies(&[LINUX, KERNEL]);
+    const SUPER_EBPF: Tag = Tag::new(&TOPIC, "super-ebpf", "Super eBPF.").implies(&[EBPF]);
     const SIBLING: Tag = Tag::new(&TOPIC, "sibling", "Sibling.").implies(&[OS]);
+    const SIBLING_CHILD: Tag =
+        Tag::new(&TOPIC, "sibling-child", "Sibling child.").implies(&[SIBLING]);
     const OTHER: Tag = Tag::new(&TOPIC, "other", "Other.");
 
     fn vocabulary() -> Vocabulary {
         Vocabulary::new([EBPF, SIBLING, OTHER]).unwrap()
+    }
+
+    fn deep_vocabulary() -> Vocabulary {
+        Vocabulary::new([
+            OS,
+            LINUX,
+            KERNEL,
+            EBPF,
+            SUPER_EBPF,
+            SIBLING,
+            SIBLING_CHILD,
+            OTHER,
+        ])
+        .unwrap()
     }
 
     #[rstest]
@@ -373,6 +433,169 @@ mod tests {
             .map(|tags| selection.matches(tags))
             .collect();
         assert_eq!(owned_lowered, lowered);
+        assert_eq!(lowered_verdicts, selection_verdicts);
+    }
+
+    #[rstest]
+    #[case::exclude_only_under_default_exclude_collapses_to_none(
+        Verdict::Exclude,
+        &[],
+        &["os"],
+        |_: &Vocabulary| Expr::None
+    )]
+    #[case::include_subtree_collapses_to_single_tag(
+        Verdict::Exclude,
+        &["os"],
+        &[],
+        |vocab: &Vocabulary| Expr::Tag(vocab.id("os").unwrap())
+    )]
+    #[case::include_with_excluded_child_collapses_both_sides(
+        Verdict::Exclude,
+        &["os"],
+        &["linux"],
+        |vocab: &Vocabulary| Expr::Tag(vocab.id("os").unwrap()) & !Expr::Tag(vocab.id("linux").unwrap())
+    )]
+    #[case::exclude_parent_with_included_child_collapses_uniform_sibling_subtree(
+        Verdict::Include,
+        &["linux"],
+        &["os"],
+        |vocab: &Vocabulary| !(
+            Expr::ExplicitTag(vocab.id("os").unwrap())
+                | Expr::ExplicitTag(vocab.id("kernel").unwrap())
+                | Expr::Tag(vocab.id("sibling").unwrap())
+        )
+    )]
+    #[case::three_level_alternation_collapses_uniform_diamond_branch_and_sibling(
+        Verdict::Include,
+        &["linux"],
+        &["os", "ebpf"],
+        |vocab: &Vocabulary| !(
+            Expr::ExplicitTag(vocab.id("os").unwrap())
+                | Expr::Tag(vocab.id("kernel").unwrap())
+                | Expr::Tag(vocab.id("sibling").unwrap())
+        )
+    )]
+    #[case::four_level_alternation_collapses_deep_leaf_while_keeping_non_uniform_ancestors_explicit(
+        Verdict::Include,
+        &["linux"],
+        &["os", "super-ebpf"],
+        |vocab: &Vocabulary| !(
+            Expr::ExplicitTag(vocab.id("os").unwrap())
+                | Expr::ExplicitTag(vocab.id("kernel").unwrap())
+                | Expr::Tag(vocab.id("super-ebpf").unwrap())
+                | Expr::Tag(vocab.id("sibling").unwrap())
+        )
+    )]
+    #[case::diamond_tie_collapses_both_branches(
+        Verdict::Exclude,
+        &["linux"],
+        &["kernel"],
+        |vocab: &Vocabulary| Expr::Tag(vocab.id("linux").unwrap()) & !Expr::Tag(vocab.id("kernel").unwrap())
+    )]
+    #[case::diamond_three_level_override_keeps_non_uniform_excluded_ancestors_explicit(
+        Verdict::Exclude,
+        &["linux", "super-ebpf"],
+        &["kernel"],
+        |vocab: &Vocabulary| Expr::Tag(vocab.id("linux").unwrap())
+            & !(Expr::ExplicitTag(vocab.id("kernel").unwrap())
+                | Expr::ExplicitTag(vocab.id("ebpf").unwrap()))
+    )]
+    fn to_expr_collapses_uniform_subtrees_and_preserves_equivalence(
+        #[case] default: Verdict,
+        #[case] include: &[&str],
+        #[case] exclude: &[&str],
+        #[case] build_expected: fn(&Vocabulary) -> Expr,
+    ) {
+        let vocab = deep_vocabulary();
+        let directives = include
+            .iter()
+            .map(|&label| (vocab.id(label).unwrap(), Verdict::Include))
+            .chain(
+                exclude
+                    .iter()
+                    .map(|&label| (vocab.id(label).unwrap(), Verdict::Exclude)),
+            );
+        let selection = TagSelection::new(&vocab, default, directives).unwrap();
+        let lowered = selection.to_expr();
+        let expected_expr = build_expected(&vocab);
+
+        let samples: &[&[Tag]] = &[
+            &[],
+            &[OS],
+            &[LINUX],
+            &[KERNEL],
+            &[EBPF],
+            &[SUPER_EBPF],
+            &[SIBLING],
+            &[SIBLING_CHILD],
+            &[OTHER],
+            &[LINUX, KERNEL],
+            &[LINUX, SIBLING_CHILD],
+            &[SUPER_EBPF, SIBLING],
+            &[SUPER_EBPF, OTHER],
+        ];
+        let attached: Vec<TagSet> = samples
+            .iter()
+            .map(|raw| TagSet::new(&vocab, raw.iter().copied()).unwrap())
+            .collect();
+        let lowered_verdicts: Vec<bool> =
+            attached.iter().map(|tags| lowered.matches(tags)).collect();
+        let selection_verdicts: Vec<bool> = attached
+            .iter()
+            .map(|tags| selection.matches(tags))
+            .collect();
+
+        assert_eq!(lowered, expected_expr);
+        assert_eq!(lowered_verdicts, selection_verdicts);
+    }
+
+    #[test]
+    fn to_expr_collapses_multi_block_subtree_with_override_to_two_tag_checks() {
+        let root_slice: &'static [Tag] =
+            Box::leak(vec![Tag::new(&TOPIC, "anime", "Root.")].into_boxed_slice());
+        let branch_slice: &'static [Tag] = Box::leak(
+            vec![Tag::new(&TOPIC, "studio", "Branch.").implies(root_slice)].into_boxed_slice(),
+        );
+        let mut tags = vec![root_slice[0], branch_slice[0]];
+        tags.extend((0..100).map(|index| {
+            let label: &'static str = Box::leak(format!("studio-{index}").into_boxed_str());
+            Tag::new(&TOPIC, label, "Excluded leaf.").implies(branch_slice)
+        }));
+        tags.extend((0..1_398).map(|index| {
+            let label: &'static str = Box::leak(format!("title-{index}").into_boxed_str());
+            Tag::new(&TOPIC, label, "Included leaf.").implies(root_slice)
+        }));
+
+        let vocab = Vocabulary::new(tags.iter().copied()).unwrap();
+        let root = vocab.id("anime").unwrap();
+        let branch = vocab.id("studio").unwrap();
+        let selection = TagSelection::new(
+            &vocab,
+            Verdict::Exclude,
+            [(root, Verdict::Include), (branch, Verdict::Exclude)],
+        )
+        .unwrap();
+        let lowered = selection.to_expr();
+
+        let probe_sets: Vec<TagSet> = [
+            vec![root_slice[0]],
+            vec![branch_slice[0]],
+            vec![tags[50]],
+            vec![tags[150]],
+            vec![tags[1_499]],
+            vec![tags[50], tags[1_499]],
+        ]
+        .into_iter()
+        .map(|raw| TagSet::new(&vocab, raw).unwrap())
+        .collect();
+        let lowered_verdicts: Vec<bool> =
+            probe_sets.iter().map(|set| lowered.matches(set)).collect();
+        let selection_verdicts: Vec<bool> = probe_sets
+            .iter()
+            .map(|set| selection.matches(set))
+            .collect();
+
+        assert_eq!(lowered, Expr::Tag(root) & !Expr::Tag(branch));
         assert_eq!(lowered_verdicts, selection_verdicts);
     }
 
