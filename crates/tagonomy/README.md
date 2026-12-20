@@ -7,7 +7,7 @@ Structured tag vocabularies, validated item tag sets, named item catalogs, boole
 - **Hybrid sealed + open tag vocabularies (`Tag`, `TagGroup`, `Vocabulary`, `VocabularyBuilder`, `OpenTagSpec`)**: Define core facet tags as plain `const` values organized into groups (`TagGroup`) with cardinality rules (`Any`, `AtMostOne`, `AtLeastOne`, `ExactlyOne`). Tags can imply broader tags (for example, `ebpf` implies both `linux` and `kernel`, and `linux` implies `os`), accept aliases (`bpf` → `ebpf`), carry descriptions and scope notes, and expose direct/transitive hierarchy traversal (`direct_parents`, `direct_children`, `ancestors`, `descendants`, `is_root`, `is_leaf`). Sealed groups stay compile-time acyclic (`rustc E0391`); explicitly opened groups (`VocabularyBuilder::open_group`, `Vocabulary::extend`) accept runtime `OpenTagSpec`s with iterative cycle reporting and unified unsatisfiability checks.
 - **Validated item tags (`TagSet`) & optional named registries (`Catalog<T>`)**: Validate one item's tags into a `TagSet` (`TagSet::new`, `TagSet::from_ids`, or antichain-pruning `TagSet::normalize_ids`) without inventing unique item names. `TagSet` rejects duplicates, redundant parent tags, missing required groups, and conflicting exclusive tags, while precomputing implied tags for constant-time `tags.carries(os)` checks. Owner-bound 8-byte `TagId`s (`index()`, `vocabulary_id()`) let consumers key external maps or tables without generics on `Vocabulary`. When items *do* have unique names that users can type alongside tags (such as lint rules), index them in a `Catalog<T>` (`Catalog::new_with` passes each item's `ItemId` to your builder after validating all items).
 - **Boolean filter queries (`Expr`)**: Parse user queries like `"(linux | kernel) & !slow"` or `"=os & !slow"` (supporting leading `=` direct-only matching, `!`/`not`, `&`/`&&`/`and`, `|`/`||`/`or` with zero parser dependencies), format expressions and lint warnings back with `Expr::display(&vocab)` and `ExprWarning::display(&vocab)`, match against any `TagSet`, and run `Expr::lint` to catch contradictions (`ebpf & !os`, `fast & slow`), tautologies (`os | !ebpf`, `!fast | !slow`), and redundancies (`linux & os`, `!os & !=os`).
-- **Include/exclude overrides (`TagSelection`, `Selection`)**: Resolve config-style include/exclude lists where exact item names beat tags, narrower tags override broader ones, and `Exclude` wins ties across independent branches. Layer CLI or profile overrides on top with `override_with(...)`, format conflicts with `.display(&vocab)` / `.display(&catalog)`, inspect `decide(...)` + `Vocabulary::chain_through(...)`, find no-op config entries with `ineffective()`, or lower a `TagSelection` into an equivalent collapsed `Expr` (`to_expr()`). All multi-error constructors return `?`-friendly `Errors<E>`.
+- **Include/exclude overrides (`TagSelection`, `Selection`)**: Resolve config-style include/exclude lists where exact item names beat tags, narrower tags override broader ones, and `Exclude` wins ties across independent branches. Layer CLI or profile overrides on top with `override_with(...)`, format conflicts with `.display(&vocab)` / `.display(&catalog)`, inspect `decide(...)` + `Vocabulary::chain_through(...)`, find no-op config entries with `ineffective(&catalog)`, or lower a `TagSelection` into an equivalent collapsed `Expr` (`to_expr(&vocab)`). All multi-error constructors return `?`-friendly `Errors<E>`.
 
 ## Examples
 
@@ -103,12 +103,12 @@ let config_selection = TagSelection::new(
 )
 .unwrap();
 
-assert!(config_selection.matches(&probe));
-assert!(config_selection.matches(&syscall));
+assert!(config_selection.matches(&vocab, &probe));
+assert!(config_selection.matches(&vocab, &syscall));
 
 // Convert the config selection into an equivalent `Expr` and combine with an ad-hoc CLI filter:
 let cli_filter = Expr::parse(&vocab, "!slow").unwrap();
-let combined = config_selection.to_expr() & cli_filter;
+let combined = config_selection.to_expr(&vocab) & cli_filter;
 assert!(!combined.matches(&probe));
 assert!(combined.matches(&syscall));
 ```
@@ -146,15 +146,15 @@ let selection = Selection::new(
 
 // Exact item name beats tags; `decide` explains which selector won:
 let probe = catalog.item("probe-test").unwrap();
-assert_eq!(selection.decide(probe).verdict, Verdict::Include);
-assert_eq!(selection.decide(probe).reason, Reason::Item);
+assert_eq!(selection.decide(&catalog, probe).verdict, Verdict::Include);
+assert_eq!(selection.decide(&catalog, probe).reason, Reason::Item);
 
 // Layer higher-precedence CLI overrides without mutating the base selection:
 let cli_overridden = selection
     .override_with([(resolve("probe-test"), Verdict::Exclude)])
     .unwrap();
-assert!(!cli_overridden.matches(probe));
-assert!(selection.matches(probe));
+assert!(!cli_overridden.matches(&catalog, probe));
+assert!(selection.matches(&catalog, probe));
 
 // For tag-based decisions, `Vocabulary::chain_through` gives the full root-to-source path
 // through the deciding tag (even on a multi-parent diamond):
@@ -164,7 +164,7 @@ let tag_only = Selection::new(
     [(resolve("os"), Verdict::Include), (resolve("kernel"), Verdict::Include)],
 )
 .unwrap();
-if let Reason::Tag { tag, source } = tag_only.decide(probe).reason {
+if let Reason::Tag { tag, source } = tag_only.decide(&catalog, probe).reason {
     let vocab = catalog.vocabulary();
     let path: Vec<_> = vocab
         .chain_through(source, tag)

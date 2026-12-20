@@ -104,7 +104,7 @@
 //!
 //! let included: Vec<_> = catalog
 //!     .items()
-//!     .filter(|&item| selection.matches(item))
+//!     .filter(|&item| selection.matches(&catalog, item))
 //!     .map(|item| catalog.name(item))
 //!     .collect();
 //! assert_eq!(included, ["syscall-test", "scheduler-test"]);
@@ -119,7 +119,7 @@
 //!     .unwrap();
 //! let vocabulary = catalog.vocabulary();
 //! let probe = catalog.item("probe-test").unwrap();
-//! let Reason::Tag { tag, source } = overridden.decide(probe).reason else {
+//! let Reason::Tag { tag, source } = overridden.decide(&catalog, probe).reason else {
 //!     unreachable!()
 //! };
 //! let chain: Vec<_> = vocabulary

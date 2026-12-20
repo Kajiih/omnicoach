@@ -27,6 +27,10 @@ impl ItemId {
         self.index as usize
     }
 
+    pub(crate) const fn owner(self) -> NonZeroU32 {
+        self.owner
+    }
+
     fn new(owner: NonZeroU32, index: usize) -> Self {
         #[expect(
             clippy::expect_used,
@@ -327,6 +331,10 @@ impl<T> Catalog<T> {
     /// Every label [`Self::resolve`] accepts: item names, canonical tag labels, and aliases.
     pub fn labels(&self) -> impl Iterator<Item = &str> + '_ {
         self.names.keys().copied().chain(self.vocabulary.labels())
+    }
+
+    pub(crate) const fn owner_id(&self) -> NonZeroU32 {
+        self.id
     }
 
     pub(crate) fn assert_owns(&self, item: ItemId) {

@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU32;
 
 use crate::catalog::{Catalog, ItemId, Selector};
 use crate::errors::Errors;
 use crate::tag_selection::{TagReason, TagSelection, Verdict};
-use crate::vocabulary::TagId;
+use crate::vocabulary::{TagId, VocabularyId};
 
 /// A [`Selector`] given both [`Verdict::Include`] and [`Verdict::Exclude`], which
 /// [`Selection::new`] and [`Selection::override_with`] reject.
@@ -113,24 +114,19 @@ pub enum Reason {
 /// 2. Otherwise, [`Self::tags`] checks the item's tags: along each tag's parent chain, the most
 ///    specific matching tag wins; if two branches disagree, [`Verdict::Exclude`] wins.
 /// 3. If no directive matches, the selection's default verdict applies.
-#[derive(Debug)]
-pub struct Selection<'a, T = ()> {
-    catalog: &'a Catalog<T>,
+///
+/// A `Selection` is owned and bound to the [`Catalog`] that created it: passing a different
+/// [`Catalog`], [`ItemId`], or [`Selector`] panics deterministically. [`PartialEq`] compares
+/// owning catalog identity, default verdict, and configured directives (not behavioral
+/// equivalence across different directive sets).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Selection {
+    catalog_id: NonZeroU32,
     items: BTreeMap<ItemId, Verdict>,
-    tags: TagSelection<'a>,
+    tags: TagSelection,
 }
 
-impl<T> Clone for Selection<'_, T> {
-    fn clone(&self) -> Self {
-        Self {
-            catalog: self.catalog,
-            items: self.items.clone(),
-            tags: self.tags.clone(),
-        }
-    }
-}
-
-impl<'a, T> Selection<'a, T> {
+impl Selection {
     /// Builds the selection over `catalog` deciding `default` unless overridden by
     /// `directives`.
     ///
@@ -143,58 +139,23 @@ impl<'a, T> Selection<'a, T> {
     ///
     /// Returns every [`Conflict`], in selector order (items before tags, then by id), if any
     /// selector is given both verdicts.
-    pub fn new(
-        catalog: &'a Catalog<T>,
+    pub fn new<T>(
+        catalog: &Catalog<T>,
         default: Verdict,
         directives: impl IntoIterator<Item = (Selector, Verdict)>,
     ) -> Result<Self, Errors<Conflict>> {
-        let mut items = BTreeMap::new();
-        let mut tag_directives = Vec::new();
-        let mut conflicting = BTreeSet::new();
-
-        for (selector, verdict) in directives {
-            match selector {
-                Selector::Item(item) => {
-                    catalog.assert_owns(item);
-                    if items
-                        .insert(item, verdict)
-                        .is_some_and(|existing| existing != verdict)
-                    {
-                        conflicting.insert(selector);
-                    }
-                }
-                Selector::Tag(tag) => tag_directives.push((tag, verdict)),
-            }
-        }
-        let tags = match TagSelection::new(catalog.vocabulary(), default, tag_directives) {
-            Ok(built) => Some(built),
-            Err(tag_conflicts) => {
-                conflicting.extend(
-                    tag_conflicts
-                        .into_iter()
-                        .map(|conflict| Selector::Tag(conflict.tag)),
-                );
-                None
-            }
-        };
-        match tags {
-            Some(built) if conflicting.is_empty() => Ok(Self {
-                catalog,
-                items,
-                tags: built,
-            }),
-            _ => Err(Errors::new(
-                conflicting
-                    .into_iter()
-                    .map(|selector| Conflict { selector })
-                    .collect(),
-            )),
-        }
+        Self::from_parts(
+            catalog.owner_id(),
+            catalog.vocabulary().vocabulary_id(),
+            catalog.vocabulary().tags().len(),
+            default,
+            directives,
+        )
     }
 
     /// Builds a new selection by applying `directives` on top of `self`.
     ///
-    /// Keeps `self`'s default verdict and every directive not mentioned in `directives`; any item
+    /// Keeps [`Self::default_verdict`] and every directive not mentioned in `directives`; any item
     /// or tag in `directives` replaces only its own previous verdict in `self` without removing
     /// directives on other items or narrower/broader tags (normal specificity precedence still
     /// applies to the merged selection). Repeating the same verdict for a selector within
@@ -213,12 +174,18 @@ impl<'a, T> Selection<'a, T> {
         &self,
         directives: impl IntoIterator<Item = (Selector, Verdict)>,
     ) -> Result<Self, Errors<Conflict>> {
-        let layer = Self::new(self.catalog, self.tags.default_verdict(), directives)?;
+        let layer = Self::from_parts(
+            self.catalog_id,
+            self.tags.vocabulary_id(),
+            self.tags.tag_count(),
+            self.tags.default_verdict(),
+            directives,
+        )?;
         let mut items = self.items.clone();
         items.extend(layer.items);
         let tags = self.tags.merge_layer(&layer.tags);
         Ok(Self {
-            catalog: self.catalog,
+            catalog_id: self.catalog_id,
             items,
             tags,
         })
@@ -228,25 +195,31 @@ impl<'a, T> Selection<'a, T> {
     ///
     /// # Panics
     ///
-    /// Panics if `item` belongs to a different [`Catalog`].
+    /// Panics if `catalog` or `item` belongs to a different [`Catalog`].
     #[must_use]
-    pub fn decide(&self, item: ItemId) -> Decision {
-        self.decide_skipping(item, None)
+    pub fn decide<T>(&self, catalog: &Catalog<T>, item: ItemId) -> Decision {
+        self.decide_skipping(catalog, item, None)
     }
 
-    /// Whether `self` includes `item` (`self.decide(item).verdict == Verdict::Include`).
+    /// Whether `self` includes `item` (`self.decide(catalog, item).verdict == Verdict::Include`).
     ///
     /// # Panics
     ///
-    /// Panics if `item` belongs to a different [`Catalog`].
+    /// Panics if `catalog` or `item` belongs to a different [`Catalog`].
     #[must_use]
-    pub fn matches(&self, item: ItemId) -> bool {
-        self.decide(item).verdict == Verdict::Include
+    pub fn matches<T>(&self, catalog: &Catalog<T>, item: ItemId) -> bool {
+        self.decide(catalog, item).verdict == Verdict::Include
+    }
+
+    /// The selection's default verdict when no directive matches.
+    #[must_use]
+    pub const fn default_verdict(&self) -> Verdict {
+        self.tags.default_verdict()
     }
 
     /// The underlying [`TagSelection`] (excluding item-specific overrides).
     #[must_use]
-    pub const fn tags(&self) -> &TagSelection<'a> {
+    pub const fn tags(&self) -> &TagSelection {
         &self.tags
     }
 
@@ -256,8 +229,13 @@ impl<'a, T> Selection<'a, T> {
     /// A directive is ineffective when removing it (while keeping all other directives) leaves
     /// every item's final [`Verdict`] unchanged — for example, including a tag that is already
     /// covered by the default verdict or by a broader included tag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `catalog` is a different [`Catalog`].
     #[must_use]
-    pub fn ineffective(&self) -> Vec<(Selector, Verdict)> {
+    pub fn ineffective<T>(&self, catalog: &Catalog<T>) -> Vec<(Selector, Verdict)> {
+        self.assert_owns_catalog(catalog);
         let directives: Vec<(Selector, Verdict)> = self
             .items
             .iter()
@@ -271,23 +249,84 @@ impl<'a, T> Selection<'a, T> {
         if directives.is_empty() {
             return Vec::new();
         }
-        let baseline: Vec<Verdict> = self
-            .catalog
+        let baseline: Vec<Verdict> = catalog
             .items()
-            .map(|item| self.decide(item).verdict)
+            .map(|item| self.decide(catalog, item).verdict)
             .collect();
         directives
             .into_iter()
             .filter(|&(selector, _)| {
-                self.catalog.items().zip(&baseline).all(|(item, &verdict)| {
-                    self.decide_skipping(item, Some(selector)).verdict == verdict
+                catalog.items().zip(&baseline).all(|(item, &verdict)| {
+                    self.decide_skipping(catalog, item, Some(selector)).verdict == verdict
                 })
             })
             .collect()
     }
 
-    fn decide_skipping(&self, item: ItemId, skipped: Option<Selector>) -> Decision {
-        self.catalog.assert_owns(item);
+    fn from_parts(
+        catalog_id: NonZeroU32,
+        vocabulary_id: VocabularyId,
+        tag_count: usize,
+        default: Verdict,
+        directives: impl IntoIterator<Item = (Selector, Verdict)>,
+    ) -> Result<Self, Errors<Conflict>> {
+        let mut items = BTreeMap::new();
+        let mut tag_directives = Vec::new();
+        let mut conflicting = BTreeSet::new();
+
+        for (selector, verdict) in directives {
+            match selector {
+                Selector::Item(item) => {
+                    assert_eq!(
+                        item.owner(),
+                        catalog_id,
+                        "ItemId belongs to a different Catalog"
+                    );
+                    if items
+                        .insert(item, verdict)
+                        .is_some_and(|existing| existing != verdict)
+                    {
+                        conflicting.insert(selector);
+                    }
+                }
+                Selector::Tag(tag) => tag_directives.push((tag, verdict)),
+            }
+        }
+        let tags = match TagSelection::from_parts(vocabulary_id, tag_count, default, tag_directives)
+        {
+            Ok(built) => Some(built),
+            Err(tag_conflicts) => {
+                conflicting.extend(
+                    tag_conflicts
+                        .into_iter()
+                        .map(|conflict| Selector::Tag(conflict.tag)),
+                );
+                None
+            }
+        };
+        match tags {
+            Some(built) if conflicting.is_empty() => Ok(Self {
+                catalog_id,
+                items,
+                tags: built,
+            }),
+            _ => Err(Errors::new(
+                conflicting
+                    .into_iter()
+                    .map(|selector| Conflict { selector })
+                    .collect(),
+            )),
+        }
+    }
+
+    fn decide_skipping<T>(
+        &self,
+        catalog: &Catalog<T>,
+        item: ItemId,
+        skipped: Option<Selector>,
+    ) -> Decision {
+        self.assert_owns_catalog(catalog);
+        catalog.assert_owns(item);
         if skipped != Some(Selector::Item(item))
             && let Some(&verdict) = self.items.get(&item)
         {
@@ -300,9 +339,9 @@ impl<'a, T> Selection<'a, T> {
             Some(Selector::Tag(tag)) => Some(tag),
             Some(Selector::Item(_)) | None => None,
         };
-        let tag_decision = self
-            .tags
-            .decide_skipping(self.catalog.tags(item), skipped_tag);
+        let tag_decision =
+            self.tags
+                .decide_skipping(catalog.vocabulary(), catalog.tags(item), skipped_tag);
         let reason = match tag_decision.reason {
             TagReason::Default => Reason::Default,
             TagReason::Tag { tag, source } => Reason::Tag { tag, source },
@@ -311,6 +350,14 @@ impl<'a, T> Selection<'a, T> {
             verdict: tag_decision.verdict,
             reason,
         }
+    }
+
+    fn assert_owns_catalog<T>(&self, catalog: &Catalog<T>) {
+        assert_eq!(
+            catalog.owner_id(),
+            self.catalog_id,
+            "Selection belongs to a different Catalog"
+        );
     }
 }
 
@@ -357,9 +404,9 @@ mod tests {
             });
         let selection = Selection::new(&catalog, default, directives).unwrap();
         let item = catalog.item("rule").unwrap();
-        let decision = selection.decide(item);
+        let decision = selection.decide(&catalog, item);
         assert_eq!(
-            selection.matches(item),
+            selection.matches(&catalog, item),
             decision.verdict == Verdict::Include
         );
         let reason = match decision.reason {
@@ -458,12 +505,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            selection.decide(rule),
+            selection.decide(&catalog, rule),
             Decision {
                 verdict: Verdict::Include,
                 reason: Reason::Default
             }
         );
+        assert_eq!(selection.default_verdict(), Verdict::Include);
         assert_eq!(selection.tags().default_verdict(), Verdict::Include);
     }
 
@@ -544,7 +592,7 @@ mod tests {
             .iter()
             .map(|&(label, verdict)| (catalog.resolve(label).unwrap(), verdict))
             .collect();
-        assert_eq!(selection.ineffective(), expected_directives);
+        assert_eq!(selection.ineffective(&catalog), expected_directives);
     }
 
     #[rstest]
@@ -595,9 +643,9 @@ mod tests {
             ])
             .unwrap();
 
-        assert_eq!(base.matches(item), expected_base);
-        assert_eq!(overridden.matches(item), expected_after_override);
-        assert_eq!(overridden.tags().default_verdict(), Verdict::Exclude);
+        assert_eq!(base.matches(&catalog, item), expected_base);
+        assert_eq!(overridden.matches(&catalog, item), expected_after_override);
+        assert_eq!(overridden.default_verdict(), Verdict::Exclude);
     }
 
     #[test]
@@ -640,6 +688,12 @@ mod tests {
             (rule, Verdict::Exclude),
         ];
         let conflicts = Selection::new(&catalog, Verdict::Include, conflicting).unwrap_err();
+        let item_only = Selection::new(
+            &catalog,
+            Verdict::Include,
+            [(rule, Verdict::Include), (rule, Verdict::Exclude)],
+        )
+        .unwrap_err();
         assert_eq!(
             conflicts.as_slice(),
             [
@@ -648,6 +702,7 @@ mod tests {
                 Conflict { selector: other },
             ]
         );
+        assert_eq!(item_only.as_slice(), [Conflict { selector: rule }]);
     }
 
     #[test]
@@ -704,17 +759,67 @@ mod tests {
             [(Selector::Item(rule), Verdict::Exclude)],
         )
         .unwrap();
-        assert_eq!(selection.clone().decide(rule), selection.decide(rule));
+        assert_eq!(
+            selection.clone().decide(&catalog, rule),
+            selection.decide(&catalog, rule)
+        );
+    }
+
+    #[test]
+    fn owned_selection_supports_canonical_equality_and_co_storage() {
+        struct Bundle {
+            catalog: Catalog,
+            selection: Selection,
+        }
+        let catalog = one_rule_catalog(&[CHILD, OTHER, OPINIONATED]);
+        let [rule, child] = ["rule", "child"].map(|label| catalog.resolve(label).unwrap());
+        let direct = Selection::new(
+            &catalog,
+            Verdict::Exclude,
+            [(rule, Verdict::Include), (child, Verdict::Exclude)],
+        )
+        .unwrap();
+        let overridden = Selection::new(
+            &catalog,
+            Verdict::Exclude,
+            [(rule, Verdict::Exclude), (child, Verdict::Include)],
+        )
+        .unwrap()
+        .override_with([(rule, Verdict::Include), (child, Verdict::Exclude)])
+        .unwrap();
+        let other_catalog = one_rule_catalog(&[CHILD, OTHER, OPINIONATED]);
+        let [other_rule, other_child] =
+            ["rule", "child"].map(|label| other_catalog.resolve(label).unwrap());
+        let same_directives_other_catalog = Selection::new(
+            &other_catalog,
+            Verdict::Exclude,
+            [
+                (other_rule, Verdict::Include),
+                (other_child, Verdict::Exclude),
+            ],
+        )
+        .unwrap();
+        let bundle = Bundle {
+            catalog,
+            selection: direct,
+        };
+
+        assert_eq!(bundle.selection, overridden);
+        assert_ne!(bundle.selection, same_directives_other_catalog);
+        assert!(
+            bundle
+                .selection
+                .matches(&bundle.catalog, bundle.catalog.item("rule").unwrap())
+        );
     }
 
     #[test]
     #[should_panic(expected = "ItemId belongs to a different Catalog")]
     fn new_panics_on_item_id_from_another_catalog() {
-        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let foreign = catalog_b.item("rule").unwrap();
+        let fixture = foreign_catalog_fixture();
+        let foreign = fixture.foreign.item("rule").unwrap();
         let _ = Selection::new(
-            &catalog_a,
+            &fixture.owned,
             Verdict::Include,
             [(Selector::Item(foreign), Verdict::Exclude)],
         );
@@ -723,11 +828,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "TagId belongs to a different Vocabulary")]
     fn new_panics_on_tag_id_from_another_catalog() {
-        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let foreign = catalog_b.vocabulary().id("child").unwrap();
+        let fixture = foreign_catalog_fixture();
+        let foreign = fixture.foreign.vocabulary().id("child").unwrap();
         let _ = Selection::new(
-            &catalog_a,
+            &fixture.owned,
             Verdict::Include,
             [(Selector::Tag(foreign), Verdict::Exclude)],
         );
@@ -735,11 +839,83 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "ItemId belongs to a different Catalog")]
+    fn override_with_panics_on_item_id_from_another_catalog() {
+        let fixture = foreign_catalog_fixture();
+        let foreign = fixture.foreign.item("rule").unwrap();
+        let _ = fixture
+            .selection
+            .override_with([(Selector::Item(foreign), Verdict::Exclude)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn override_with_panics_on_tag_id_from_another_catalog() {
+        let fixture = foreign_catalog_fixture();
+        let foreign = fixture.foreign.vocabulary().id("child").unwrap();
+        let _ = fixture
+            .selection
+            .override_with([(Selector::Tag(foreign), Verdict::Exclude)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Selection belongs to a different Catalog")]
+    fn decide_panics_on_different_catalog_before_item_lookup() {
+        let fixture = foreign_catalog_fixture();
+        let owned_rule = fixture.owned.item("rule").unwrap();
+        let selection = Selection::new(
+            &fixture.owned,
+            Verdict::Include,
+            [(Selector::Item(owned_rule), Verdict::Exclude)],
+        )
+        .unwrap();
+        let _ = selection.decide(&fixture.foreign, owned_rule);
+    }
+
+    #[test]
+    #[should_panic(expected = "Selection belongs to a different Catalog")]
+    fn decide_panics_on_different_catalog_sharing_cloned_vocabulary() {
+        let vocabulary = Vocabulary::new([CHILD, OPINIONATED]).unwrap();
+        let owned = Catalog::new(
+            vocabulary.clone(),
+            [Item::named("rule", [CHILD, OPINIONATED])],
+        )
+        .unwrap();
+        let foreign =
+            Catalog::new(vocabulary, [Item::named("rule", [CHILD, OPINIONATED])]).unwrap();
+        let selection = Selection::new(&owned, Verdict::Include, []).unwrap();
+        let foreign_rule = foreign.item("rule").unwrap();
+        let _ = selection.decide(&foreign, foreign_rule);
+    }
+
+    #[test]
+    #[should_panic(expected = "ItemId belongs to a different Catalog")]
     fn decide_panics_on_item_id_from_another_catalog() {
-        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
-        let selection = Selection::new(&catalog_a, Verdict::Include, []).unwrap();
-        let foreign = catalog_b.item("rule").unwrap();
-        let _ = selection.decide(foreign);
+        let fixture = foreign_catalog_fixture();
+        let foreign = fixture.foreign.item("rule").unwrap();
+        let _ = fixture.selection.decide(&fixture.owned, foreign);
+    }
+
+    #[test]
+    #[should_panic(expected = "Selection belongs to a different Catalog")]
+    fn ineffective_panics_on_different_catalog_even_when_empty() {
+        let fixture = foreign_catalog_fixture();
+        let _ = fixture.selection.ineffective(&fixture.foreign);
+    }
+
+    struct ForeignCatalogFixture {
+        owned: Catalog,
+        foreign: Catalog,
+        selection: Selection,
+    }
+
+    fn foreign_catalog_fixture() -> ForeignCatalogFixture {
+        let owned = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let foreign = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let selection = Selection::new(&owned, Verdict::Include, []).unwrap();
+        ForeignCatalogFixture {
+            owned,
+            foreign,
+            selection,
+        }
     }
 }

@@ -430,7 +430,7 @@ pub fn parse_config_with_overrides(
     let file = parse_selection(raw.select.as_deref(), &raw.ignore)?;
     let warnings = ineffective_selector_warnings(file.duplicates, &file.selection);
     let selection = apply_overrides(file.selection, overrides)?;
-    let disabled_rules = rule_names(|item| !selection.matches(item));
+    let disabled_rules = rule_names(|item| !selection.matches(&CATALOG, item));
     let per_file_ignores = raw
         .per_file_ignores
         .into_iter()
@@ -809,8 +809,8 @@ fn rule_names(mut predicate: impl FnMut(ItemId) -> bool) -> HashSet<RuleName> {
 }
 
 /// Whether `item` is on under `selection`, and why.
-fn status<T>(catalog: &Catalog<T>, selection: &Selection<'_, T>, item: ItemId) -> RuleStatus {
-    let decision = selection.decide(item);
+fn status<T>(catalog: &Catalog<T>, selection: &Selection, item: ItemId) -> RuleStatus {
+    let decision = selection.decide(catalog, item);
     let vocabulary = catalog.vocabulary();
     let deciding = match decision.reason {
         Reason::Default => None,
@@ -851,9 +851,9 @@ struct Deciding {
 /// no rule's outcome. Command-line overrides are left out: they are not in the file.
 fn ineffective_selector_warnings(
     mut duplicates: BTreeMap<Selector, Verdict>,
-    selection: &Selection<'_, RegisteredRule>,
+    selection: &Selection,
 ) -> Vec<String> {
-    duplicates.extend(selection.ineffective());
+    duplicates.extend(selection.ineffective(&CATALOG));
     duplicates
         .into_iter()
         .map(|(selector, verdict)| {
@@ -870,10 +870,7 @@ fn ineffective_selector_warnings(
 }
 
 /// Resolves the active [`Selection`] after applying command-line `--select` and `--ignore`.
-fn apply_overrides(
-    file: Selection<'static, RegisteredRule>,
-    overrides: &ConfigOverrides,
-) -> Result<Selection<'static, RegisteredRule>, ConfigError> {
+fn apply_overrides(file: Selection, overrides: &ConfigOverrides) -> Result<Selection, ConfigError> {
     if overrides.select.is_none() && overrides.ignore.is_empty() {
         return Ok(file);
     }
@@ -890,7 +887,7 @@ fn apply_overrides(
 
 /// A parsed file or CLI selection alongside any duplicate entries within `select` or `ignore`.
 struct ParsedSelection {
-    selection: Selection<'static, RegisteredRule>,
+    selection: Selection,
     duplicates: BTreeMap<Selector, Verdict>,
 }
 
