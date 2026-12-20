@@ -36,10 +36,11 @@
 //! assert_eq!(alias_query.lint(&vocabulary).len(), 1);
 //! ```
 //!
-//! # Hybrid Sealed + Open Vocabularies
+//! # Extending Vocabularies at Runtime
 //!
-//! Keep core facets compiled and sealed by default, while opening specific groups for runtime
-//! tags via [`VocabularyBuilder`] and [`Vocabulary::extend`]:
+//! Keep core facet groups fixed at compile time ([`GroupPolicy::Sealed`]) while opening specific
+//! groups ([`GroupPolicy::Open`]) for runtime tags via [`VocabularyBuilder`] and
+//! [`Vocabulary::extend`]:
 //!
 //! ```
 //! use tagonomy::{Cardinality, OpenTagSpec, Tag, TagGroup, TagSet, VocabularyBuilder};

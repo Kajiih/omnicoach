@@ -75,7 +75,8 @@ pub struct PrunedTag {
 /// tags removed during normalization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NormalizedTagSet {
-    /// The validated, minimal-antichain tag set (preserving first-occurrence order).
+    /// The validated tag set with duplicates and redundant ancestors removed (preserving
+    /// first-occurrence order).
     pub tags: TagSet,
     /// Tags that appeared more than once in the input (each reported once, in order of first
     /// duplication).
@@ -174,8 +175,8 @@ impl TagSet {
         finalize_strict(vocabulary, explicit, errors)
     }
 
-    /// Deduplicates `ids` and prunes redundant ancestor tags into a minimal antichain while still
-    /// enforcing required and exclusive group rules.
+    /// Deduplicates `ids` and prunes redundant ancestor tags while still enforcing required and
+    /// exclusive group rules.
     ///
     /// Surviving explicit tags preserve their first-occurrence order from `ids`.
     ///

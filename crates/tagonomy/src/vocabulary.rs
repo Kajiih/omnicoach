@@ -11,17 +11,17 @@ use thiserror::Error;
 use crate::errors::Errors;
 use crate::tag::{Tag, TagGroup};
 
-/// Whether a [`TagGroup`] in a [`Vocabulary`] accepts runtime open tags.
+/// Whether a [`TagGroup`] in a [`Vocabulary`] accepts runtime tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupPolicy {
-    /// Closed to compile-time [`Tag`] definitions only (default for [`Vocabulary::new`]).
+    /// Compile-time [`Tag`] definitions only (default for [`Vocabulary::new`]).
     Sealed,
-    /// Accepts runtime [`OpenTagSpec`] definitions via [`VocabularyBuilder`] and
+    /// Also accepts runtime [`OpenTagSpec`] definitions via [`VocabularyBuilder`] and
     /// [`Vocabulary::extend`].
     Open,
 }
 
-/// Borrowed metadata view of a sealed or open tag in a [`Vocabulary`].
+/// Borrowed metadata view of a tag in a [`Vocabulary`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TagInfo<'a> {
@@ -43,7 +43,7 @@ impl TagInfo<'_> {
     }
 }
 
-/// Runtime specification of an open tag added via [`VocabularyBuilder`] or [`Vocabulary::extend`].
+/// Runtime specification of a tag added via [`VocabularyBuilder`] or [`Vocabulary::extend`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OpenTagSpec {
     label: Cow<'static, str>,
@@ -74,8 +74,8 @@ impl OpenTagSpec {
 
     /// Sets the labels of broader tags this tag directly implies.
     ///
-    /// Parent labels may refer to sealed or open tags (including forward references within the
-    /// same batch) by canonical label or alias.
+    /// Parent labels may refer to compile-time or runtime tags (including forward references within
+    /// the same batch) by canonical label or alias.
     #[must_use]
     pub fn with_implies(
         mut self,
@@ -103,8 +103,8 @@ impl OpenTagSpec {
     }
 }
 
-/// Builder for a hybrid [`Vocabulary`] combining compile-time sealed [`Tag`]s with runtime
-/// [`OpenTagSpec`]s in explicitly opened [`TagGroup`]s.
+/// Builder for a [`Vocabulary`] combining compile-time [`Tag`]s with runtime [`OpenTagSpec`]s in
+/// explicitly opened [`TagGroup`]s.
 #[derive(Debug, Clone)]
 pub struct VocabularyBuilder {
     sealed: Vec<Tag>,
@@ -113,7 +113,7 @@ pub struct VocabularyBuilder {
 }
 
 impl VocabularyBuilder {
-    /// Starts a builder from the compile-time sealed `tags` (and every broader tag they imply).
+    /// Starts a builder from the compile-time `tags` (and every broader tag they imply).
     ///
     /// Every group defaults to [`GroupPolicy::Sealed`] until opened with [`Self::open_group`].
     #[must_use]
@@ -128,7 +128,7 @@ impl VocabularyBuilder {
     /// Marks `group` as [`GroupPolicy::Open`], allowing [`OpenTagSpec`] entries in `group` during
     /// [`Self::build`] and subsequent [`Vocabulary::extend`] calls.
     ///
-    /// Registers `group` even when zero sealed tags belong to it, so it participates in
+    /// Registers `group` even when zero compile-time tags belong to it, so it participates in
     /// [`Vocabulary::groups`], [`Vocabulary::group`], and label/group collision checks.
     #[must_use]
     pub fn open_group(mut self, group: &'static TagGroup) -> Self {
@@ -136,21 +136,21 @@ impl VocabularyBuilder {
         self
     }
 
-    /// Queues a single runtime [`OpenTagSpec`] to append after the sealed tags.
+    /// Queues a single runtime [`OpenTagSpec`] to append after the compile-time tags.
     #[must_use]
     pub fn add_tag(mut self, spec: OpenTagSpec) -> Self {
         self.open_tags.push(spec);
         self
     }
 
-    /// Queues a batch of runtime [`OpenTagSpec`]s to append after the sealed tags.
+    /// Queues a batch of runtime [`OpenTagSpec`]s to append after the compile-time tags.
     #[must_use]
     pub fn add_tags(mut self, specs: impl IntoIterator<Item = OpenTagSpec>) -> Self {
         self.open_tags.extend(specs);
         self
     }
 
-    /// Validates all sealed tags, open groups, and open tags into one unified [`Vocabulary`].
+    /// Validates all compile-time tags, open groups, and runtime tags into one [`Vocabulary`].
     ///
     /// # Errors
     ///
@@ -269,23 +269,23 @@ pub enum VocabularyError {
         /// The colliding label or group name.
         label: Cow<'static, str>,
     },
-    /// An open tag targets a group that is not marked [`GroupPolicy::Open`].
+    /// A runtime tag targets a group that is not marked [`GroupPolicy::Open`].
     #[error("open tag `{tag}` cannot be added to sealed group `{}`", group.name())]
     SealedGroup {
-        /// The open tag's canonical label.
+        /// The runtime tag's canonical label.
         tag: Cow<'static, str>,
         /// The target group.
         group: &'static TagGroup,
     },
-    /// An open tag names a parent label that does not match any tag or alias in the vocabulary.
+    /// A runtime tag names a parent label that does not match any tag or alias in the vocabulary.
     #[error("open tag `{tag}` implies unknown parent `{parent}`")]
     UnknownParent {
-        /// The open tag's canonical label.
+        /// The runtime tag's canonical label.
         tag: Cow<'static, str>,
         /// The unresolved parent label.
         parent: Cow<'static, str>,
     },
-    /// Implication edges among open tags form a cycle.
+    /// Implication edges among runtime tags form a cycle.
     #[error("implication cycle: {}", cycle.join(" -> "))]
     Cycle {
         /// Canonical labels along the cycle, starting and ending with the lexicographically
@@ -378,7 +378,7 @@ impl PartialEq for Vocabulary {
 impl Eq for Vocabulary {}
 
 impl Vocabulary {
-    /// Builds a sealed vocabulary from `tags` plus any broader tags they imply.
+    /// Builds a compile-time vocabulary from `tags` plus any broader tags they imply.
     ///
     /// Directly passed `tags` come first (in input order), followed by any implied tags that were
     /// not listed directly (in the order first reached). Every group is [`GroupPolicy::Sealed`];
@@ -439,7 +439,7 @@ impl Vocabulary {
         self.id
     }
 
-    /// Metadata view of the sealed or open tag at `id`.
+    /// Metadata view of the tag at `id`.
     ///
     /// # Panics
     ///
@@ -450,7 +450,7 @@ impl Vocabulary {
         self.tags[id.index()].info()
     }
 
-    /// The underlying compile-time [`Tag`] for `id`, or `None` if `id` is a runtime open tag.
+    /// The underlying compile-time [`Tag`] for `id`, or `None` if `id` was added at runtime.
     ///
     /// # Panics
     ///
@@ -507,8 +507,8 @@ impl Vocabulary {
             .find(|group| loosely_equal(name, group.name()))
     }
 
-    /// Every tag, in vocabulary order: sealed tags first (directly passed tags, followed by implied
-    /// tags in discovery order), then runtime open tags in insertion order.
+    /// Every tag, in vocabulary order: compile-time tags first (directly passed tags, followed by
+    /// implied tags in discovery order), then runtime tags in insertion order.
     pub fn tags(&self) -> impl ExactSizeIterator<Item = TagId> + use<> {
         let owner = self.id;
         (0..self.tags.len()).map(move |index| TagId::new(owner, index))
