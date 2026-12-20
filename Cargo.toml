@@ -23,14 +23,65 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-x86_64-unknown-linux
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-aarch64-unknown-linux-musl.tar.gz"
 
+[lib]
+name = "omnicoach"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omnicoach"
+path = "src/bin/omnicoach.rs"
+
+[[bench]]
+harness = false
+name = "omni_bench"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+globset = "0.4"
+ignore = "0.4"
+indoc = "2.0.7"
+line-index = "0.1.2"
+omnicoach-arch = { path = "crates/omnicoach-arch", version = "0.0.1", features = ["parse"] }
+path-clean = "1.0"
+ra_ap_syntax = "0.0.357"
+rayon = "1.12"
+ruff_python_ast = "0.0.16"
+ruff_python_parser = "0.0.16"
+ruff_text_size = "0.0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+strsim = "0.11"
+strum = { version = "0.28", features = ["derive"] }
+tagonomy = { path = "crates/tagonomy", version = "0.0.1" }
+thiserror = "2.0"
+toml = { version = "1.1", features = ["preserve_order"] }
+# Imported by `code_lint::policy` for the `XID_Continue` property. The `<1.0.25` upper bound
+# keeps `unicode-ident` at Unicode 17 to match `Cargo.lock`'s `unicode-properties` 0.1.4;
+# lifting it requires updating `Cargo.lock`.
+unicode-ident = ">=1.0.24, <1.0.25"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+divan = "0.1.21"
+insta = "1.48"
+predicates = "3.0"
+pretty_assertions = "1.4.0"
+rstest = "0.27"
+tempfile = "3.27"
+
+# `brush-parser` transitively pulls `getrandom`, `uuid`, and `web-time` (`wasm-bindgen`),
+# which inject JavaScript glue imports on `wasm32-unknown-unknown`. Browser playground builds
+# evaluate code rules, rule docs, and config taxonomy without shell tokenization.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+brush-parser = "0.4.0"
+
+[lints]
+workspace = true
+
 [workspace]
-members = [
-    ".",
-    "crates/omnicoach-arch",
-    "crates/omnicoach-py",
-    "crates/tagonomy",
-    "playground"
-]
+members = [".", "crates/omnicoach-arch", "crates/omnicoach-py", "crates/tagonomy", "playground"]
 default-members = [".", "crates/omnicoach-arch", "crates/tagonomy"]
 
 [workspace.package]
@@ -72,65 +123,6 @@ unused_qualifications = "deny"
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
-
-[lib]
-name = "omnicoach"
-path = "src/lib.rs"
-
-[[bin]]
-name = "omnicoach"
-path = "src/bin/omnicoach.rs"
-
-[[bench]]
-harness = false
-name = "omni_bench"
-
-[dependencies]
-anyhow = "1.0"
-clap = { version = "4.5", features = ["derive"] }
-globset = "0.4"
-ignore = "0.4"
-indoc = "2.0.7"
-line-index = "0.1.2"
-omnicoach-arch = { path = "crates/omnicoach-arch", version = "0.0.1", features = [
-    "parse"
-] }
-path-clean = "1.0"
-ra_ap_syntax = "0.0.357"
-rayon = "1.12"
-ruff_python_ast = "0.0.16"
-ruff_python_parser = "0.0.16"
-ruff_text_size = "0.0.16"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-similar = "2.7"
-strsim = "0.11"
-strum = { version = "0.28", features = ["derive"] }
-tagonomy = { path = "crates/tagonomy", version = "0.0.1" }
-thiserror = "2.0"
-toml = { version = "1.1", features = ["preserve_order"] }
-# Imported by `code_lint::policy` for the `XID_Continue` property. The `<1.0.25` upper bound
-# keeps `unicode-ident` at Unicode 17 to match `Cargo.lock`'s `unicode-properties` 0.1.4;
-# lifting it requires updating `Cargo.lock`.
-unicode-ident = ">=1.0.24, <1.0.25"
-
-[dev-dependencies]
-assert_cmd = "2.0"
-divan = "0.1.21"
-insta = "1.48"
-predicates = "3.0"
-pretty_assertions = "1.4.0"
-rstest = "0.27"
-tempfile = "3.27"
-
-# `brush-parser` transitively pulls `getrandom`, `uuid`, and `web-time` (`wasm-bindgen`),
-# which inject JavaScript glue imports on `wasm32-unknown-unknown`. Browser playground builds
-# evaluate code rules, rule docs, and config taxonomy without shell tokenization.
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-brush-parser = "0.4.0"
-
-[lints]
-workspace = true
 
 # Do not set `strip = "symbols"` here: Apple Silicon Mach-O binaries and PyO3 cdylibs require an
 # intact linker `LC_CODE_SIGNATURE`. Linux release binaries/wheels are stripped in
