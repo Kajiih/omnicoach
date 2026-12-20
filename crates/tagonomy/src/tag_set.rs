@@ -6,7 +6,7 @@ use fixedbitset::FixedBitSet;
 use thiserror::Error;
 
 use crate::errors::Errors;
-use crate::tag::Tag;
+use crate::tag::{Tag, TagGroup};
 use crate::vocabulary::{TagId, Vocabulary, VocabularyId};
 
 /// Why a list of tags is not a valid [`TagSet`] under a [`Vocabulary`].
@@ -41,21 +41,22 @@ pub enum TagSetError {
     },
     /// None of the item's explicit or implied tags belong to a required group (`AtLeastOne` or
     /// `ExactlyOne`).
-    #[error("carries no tag of group `{group}`")]
+    #[error("carries no tag of group `{}`", group.name())]
     MissingGroup {
-        /// The required group's name.
-        group: &'static str,
+        /// The required group.
+        group: &'static TagGroup,
     },
     /// Two of the item's explicit or implied tags belong to an exclusive group (`AtMostOne` or
     /// `ExactlyOne`) and neither implies the other (for example, `linux` and `windows`).
     #[error(
-        "carries both `{}` and `{}`, which group `{group}` allows only one of",
+        "carries both `{}` and `{}`, which group `{}` allows only one of",
         conflicting[0],
-        conflicting[1]
+        conflicting[1],
+        group.name()
     )]
     ExclusiveGroup {
-        /// The exclusive group's name.
-        group: &'static str,
+        /// The exclusive group.
+        group: &'static TagGroup,
         /// The two conflicting tags' labels.
         conflicting: [Cow<'static, str>; 2],
     },
@@ -72,7 +73,7 @@ pub struct PrunedTag {
 
 /// Output of [`TagSet::normalize_ids`]: the validated [`TagSet`] plus any repeated or redundant
 /// tags removed during normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NormalizedTagSet {
     /// The validated, minimal-antichain tag set (preserving first-occurrence order).
     pub tags: TagSet,
@@ -121,7 +122,7 @@ impl TagSet {
                 None => errors.push(TagSetError::UnknownTag {
                     tag: Cow::Borrowed(tag.label()),
                 }),
-                Some(id) if vocabulary.static_tag(id) != Some(&tag) => {
+                Some(id) if vocabulary.sealed_tag(id) != Some(&tag) => {
                     errors.push(TagSetError::RedefinedTag {
                         tag: Cow::Borrowed(tag.label()),
                     });
@@ -361,15 +362,13 @@ fn validate_groups(
     }
     for (group, members) in vocabulary.groups().zip(&members_by_group) {
         if group.cardinality().is_required() && members.is_empty() {
-            errors.push(TagSetError::MissingGroup {
-                group: group.name(),
-            });
+            errors.push(TagSetError::MissingGroup { group });
         }
         if group.cardinality().is_exclusive()
             && let Some([first, second]) = vocabulary.first_incomparable_pair(members)
         {
             errors.push(TagSetError::ExclusiveGroup {
-                group: group.name(),
+                group,
                 conflicting: [vocabulary.label_cow(first), vocabulary.label_cow(second)],
             });
         }
@@ -381,7 +380,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::tag::{Cardinality, TagGroup};
+    use crate::tag::Cardinality;
 
     const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::AtLeastOne);
     const CONSENSUS: TagGroup = TagGroup::new("Consensus", Cardinality::ExactlyOne);
@@ -603,20 +602,20 @@ mod tests {
     }
 
     #[test]
-    fn open_tags_validate_via_ids_and_reject_static_tag_literal_collision() {
+    fn open_tags_validate_via_ids_and_reject_sealed_tag_literal_collision() {
         use crate::vocabulary::{OpenTagSpec, VocabularyBuilder};
 
         let vocab = VocabularyBuilder::from_sealed([JJ, OPINIONATED, UNOPINIONATED])
             .open_group(&TOPIC)
-            .add_tag(OpenTagSpec::new(&TOPIC, "custom-vcs", "Custom VCS.").with_parents(["jj"]))
+            .add_tag(OpenTagSpec::new(&TOPIC, "custom-vcs", "Custom VCS.").with_implies(["jj"]))
             .build()
             .unwrap();
         let [custom, vcs, opinionated] =
             ["custom-vcs", "vcs", "opinionated"].map(|label| vocab.id(label).unwrap());
 
         let normalized = TagSet::normalize_ids(&vocab, [vcs, custom, opinionated]).unwrap();
-        let static_shadow = Tag::new(&TOPIC, "custom-vcs", "Custom VCS.");
-        let redefined = TagSet::new(&vocab, [static_shadow, OPINIONATED]).unwrap_err();
+        let sealed_shadow = Tag::new(&TOPIC, "custom-vcs", "Custom VCS.");
+        let redefined = TagSet::new(&vocab, [sealed_shadow, OPINIONATED]).unwrap_err();
 
         assert_eq!(normalized.tags.explicit(), [custom, opinionated]);
         assert!(normalized.tags.carries(vcs));
@@ -625,6 +624,25 @@ mod tests {
             TagSetError::RedefinedTag {
                 tag: Cow::Borrowed("custom-vcs"),
             }
+        );
+    }
+
+    #[test]
+    fn group_errors_carry_typed_tag_group_references() {
+        let vocab = vocabulary();
+        let missing = TagSet::new(&vocab, [OPINIONATED]).unwrap_err();
+        let exclusive = TagSet::new(&vocab, [JJ, OPINIONATED, UNOPINIONATED]).unwrap_err();
+
+        assert_eq!(
+            missing.as_slice(),
+            [TagSetError::MissingGroup { group: &TOPIC }]
+        );
+        assert_eq!(
+            exclusive.as_slice(),
+            [TagSetError::ExclusiveGroup {
+                group: &CONSENSUS,
+                conflicting: [Cow::Borrowed("opinionated"), Cow::Borrowed("unopinionated")],
+            }]
         );
     }
 }

@@ -90,7 +90,7 @@ pub enum Selector {
 /// [`Catalog::resolve`], which parses untrusted user strings (such as `select = ["consensus"]` in
 /// a config file) and needs to tell the user they typed a group name instead of a selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
-pub enum LabelError {
+pub enum LookupError {
     /// The string matches a [`TagGroup`] name (ignoring ASCII case and `-`/`_`/space differences),
     /// which is never a selector.
     #[error("`{}` is a group, not a selector", .0.name())]
@@ -311,16 +311,16 @@ impl<T> Catalog<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`LabelError::Group`] if `label` loosely names a group, and
-    /// [`LabelError::Unknown`] otherwise.
-    pub fn resolve(&self, label: &str) -> Result<Selector, LabelError> {
+    /// Returns [`LookupError::Group`] if `label` loosely names a group, and
+    /// [`LookupError::Unknown`] otherwise.
+    pub fn resolve(&self, label: &str) -> Result<Selector, LookupError> {
         if let Some(item) = self.item(label) {
             return Ok(Selector::Item(item));
         }
         match self.vocabulary.resolve(label) {
             Ok(tag) => Ok(Selector::Tag(tag)),
-            Err(TagLookupError::Group(group)) => Err(LabelError::Group(group)),
-            Err(TagLookupError::Unknown) => Err(LabelError::Unknown),
+            Err(TagLookupError::Group(group)) => Err(LookupError::Group(group)),
+            Err(TagLookupError::Unknown) => Err(LookupError::Unknown),
         }
     }
 
@@ -460,17 +460,17 @@ mod tests {
     #[rstest]
     #[case::group_name(
         "consensus",
-        Err(LabelError::Group(&CONSENSUS)),
+        Err(LookupError::Group(&CONSENSUS)),
         "`Consensus` is a group, not a selector"
     )]
     #[case::unknown(
         "tesing",
-        Err(LabelError::Unknown),
+        Err(LookupError::Unknown),
         "the label names no item, tag or alias"
     )]
     fn resolve_rejects_groups_and_unknown_labels(
         #[case] label: &str,
-        #[case] expected: Result<Selector, LabelError>,
+        #[case] expected: Result<Selector, LookupError>,
         #[case] message: &str,
     ) {
         let result = valid_catalog().resolve(label);

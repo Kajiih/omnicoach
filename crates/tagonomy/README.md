@@ -71,8 +71,8 @@ const ANIME: Tag = Tag::new(&TOPIC, "anime", "Animated series and films.");
 let vocab = VocabularyBuilder::from_sealed([ANIME])
     .open_group(&ENTITIES)
     .add_tags([
-        OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_parents(["work-a"]),
-        OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_parents(["anime"]),
+        OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_implies(["work-a"]),
+        OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_implies(["anime"]),
     ])
     .build()
     .unwrap();

@@ -44,11 +44,11 @@ impl TagInfo<'_> {
 }
 
 /// Runtime specification of an open tag added via [`VocabularyBuilder`] or [`Vocabulary::extend`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OpenTagSpec {
     label: Cow<'static, str>,
     group: &'static TagGroup,
-    parents: Vec<Cow<'static, str>>,
+    implies: Vec<Cow<'static, str>>,
     aliases: Vec<Cow<'static, str>>,
     description: Cow<'static, str>,
     scope_note: Option<Cow<'static, str>>,
@@ -65,7 +65,7 @@ impl OpenTagSpec {
         Self {
             label: label.into(),
             group,
-            parents: Vec::new(),
+            implies: Vec::new(),
             aliases: Vec::new(),
             description: description.into(),
             scope_note: None,
@@ -77,11 +77,11 @@ impl OpenTagSpec {
     /// Parent labels may refer to sealed or open tags (including forward references within the
     /// same batch) by canonical label or alias.
     #[must_use]
-    pub fn with_parents(
+    pub fn with_implies(
         mut self,
-        parents: impl IntoIterator<Item = impl Into<Cow<'static, str>>>,
+        implies: impl IntoIterator<Item = impl Into<Cow<'static, str>>>,
     ) -> Self {
-        self.parents = parents.into_iter().map(Into::into).collect();
+        self.implies = implies.into_iter().map(Into::into).collect();
         self
     }
 
@@ -155,7 +155,7 @@ impl VocabularyBuilder {
     /// # Errors
     ///
     /// Returns every [`VocabularyError`] found at the earliest failing validation stage
-    /// (label/group collisions and closed-group checks, parent resolution, cycle detection,
+    /// (label/group collisions and sealed-group checks, parent resolution, cycle detection,
     /// or unsatisfiable exclusive-group conflicts).
     pub fn build(self) -> Result<Vocabulary, Errors<VocabularyError>> {
         let owner = VocabularyId(next_owner_id());
@@ -270,12 +270,12 @@ pub enum VocabularyError {
         label: Cow<'static, str>,
     },
     /// An open tag targets a group that is not marked [`GroupPolicy::Open`].
-    #[error("open tag `{tag}` cannot be added to sealed group `{group}`")]
-    ClosedGroup {
+    #[error("open tag `{tag}` cannot be added to sealed group `{}`", group.name())]
+    SealedGroup {
         /// The open tag's canonical label.
         tag: Cow<'static, str>,
-        /// The target group's name.
-        group: &'static str,
+        /// The target group.
+        group: &'static TagGroup,
     },
     /// An open tag names a parent label that does not match any tag or alias in the vocabulary.
     #[error("open tag `{tag}` implies unknown parent `{parent}`")]
@@ -296,15 +296,16 @@ pub enum VocabularyError {
     /// implying both `linux` and `windows` in an `AtMostOne` `OS` group), so no valid item could
     /// ever carry it.
     #[error(
-        "`{tag}` implies both `{}` and `{}`, which group `{group}` allows only one of",
+        "`{tag}` implies both `{}` and `{}`, which group `{}` allows only one of",
         conflicting[0],
-        conflicting[1]
+        conflicting[1],
+        group.name()
     )]
     Unsatisfiable {
         /// The conflicting tag's canonical label.
         tag: Cow<'static, str>,
         /// The exclusive group of the two conflicting tags.
-        group: &'static str,
+        group: &'static TagGroup,
         /// Two tags from `group` implied by `tag` (possibly including `tag` itself) where neither
         /// implies the other.
         conflicting: [Cow<'static, str>; 2],
@@ -455,9 +456,9 @@ impl Vocabulary {
     ///
     /// Panics if `id` belongs to a different [`Vocabulary`].
     #[must_use]
-    pub fn static_tag(&self, id: TagId) -> Option<&Tag> {
+    pub fn sealed_tag(&self, id: TagId) -> Option<&Tag> {
         self.assert_owns(id);
-        self.tags[id.index()].static_tag()
+        self.tags[id.index()].sealed_tag()
     }
 
     /// Whether `group` is registered as [`GroupPolicy::Sealed`] or [`GroupPolicy::Open`], or
@@ -525,9 +526,10 @@ impl Vocabulary {
     }
 
     /// The tags of `group`, in vocabulary order.
-    pub fn members(&self, group: &TagGroup) -> impl Iterator<Item = TagId> {
+    pub fn members<'a>(&'a self, group: &TagGroup) -> impl Iterator<Item = TagId> + use<'a> {
+        let group = *group;
         self.tags()
-            .filter(move |&id| self.tags[id.index()].group() == group)
+            .filter(move |&id| self.tags[id.index()].group() == &group)
     }
 
     /// Whether `narrower` implies `broader`. Every tag implies itself.
@@ -760,7 +762,7 @@ impl Vocabulary {
                 if !inherited {
                     errors.push(VocabularyError::Unsatisfiable {
                         tag: self.tags[id.index()].label_cow(),
-                        group: group.name(),
+                        group,
                         conflicting: [
                             self.tags[first.index()].label_cow(),
                             self.tags[second.index()].label_cow(),
@@ -827,16 +829,16 @@ impl VocabularyDraft {
         mut self,
         open_tags: Vec<OpenTagSpec>,
     ) -> Result<Vocabulary, Errors<VocabularyError>> {
-        let mut closed_groups = Vec::new();
-        let pending_parents = self.ingest_open_specs(open_tags, &mut closed_groups);
+        let mut sealed_groups = Vec::new();
+        let pending_parents = self.ingest_open_specs(open_tags, &mut sealed_groups);
         self.record_group_label_collisions();
-        if !self.duplicates.is_empty() || !closed_groups.is_empty() {
+        if !self.duplicates.is_empty() || !sealed_groups.is_empty() {
             let mut errors: Vec<VocabularyError> = self
                 .duplicates
                 .into_iter()
                 .map(|label| VocabularyError::DuplicateLabel { label })
                 .collect();
-            errors.extend(closed_groups);
+            errors.extend(sealed_groups);
             return Err(Errors::new(errors));
         }
 
@@ -880,7 +882,7 @@ impl VocabularyDraft {
     fn ingest_open_specs(
         &mut self,
         open_tags: Vec<OpenTagSpec>,
-        closed_groups: &mut Vec<VocabularyError>,
+        sealed_groups: &mut Vec<VocabularyError>,
     ) -> Vec<PendingOpenParents> {
         let mut pending_parents = Vec::with_capacity(open_tags.len());
         for spec in open_tags {
@@ -891,9 +893,9 @@ impl VocabularyDraft {
             let is_open =
                 group_index.is_some_and(|index| self.group_policies[index] == GroupPolicy::Open);
             if !is_open {
-                closed_groups.push(VocabularyError::ClosedGroup {
+                sealed_groups.push(VocabularyError::SealedGroup {
                     tag: spec.label.clone(),
-                    group: spec.group.name(),
+                    group: spec.group,
                 });
             }
 
@@ -913,7 +915,7 @@ impl VocabularyDraft {
             self.group_indices.push(group_index.unwrap_or(0));
             pending_parents.push(PendingOpenParents {
                 id,
-                parents: spec.parents,
+                parents: spec.implies,
             });
         }
         pending_parents
@@ -1003,7 +1005,7 @@ impl TagRecord {
         }
     }
 
-    const fn static_tag(&self) -> Option<&Tag> {
+    const fn sealed_tag(&self) -> Option<&Tag> {
         match self {
             Self::Sealed(tag) => Some(tag),
             Self::Open { .. } => None,
@@ -1473,7 +1475,12 @@ mod tests {
     #[test]
     fn members_are_the_tags_of_a_group() {
         let built = vocabulary(&[EBPF]);
-        assert_eq!(labels(&built, built.members(&OS)), ["linux", "unix"]);
+        assert_eq!(labels(&built, os_members(&built)), ["linux", "unix"]);
+    }
+
+    fn os_members(vocabulary: &Vocabulary) -> impl Iterator<Item = TagId> + '_ {
+        let transient = OS;
+        vocabulary.members(&transient)
     }
 
     #[rstest]
@@ -1657,11 +1664,11 @@ mod tests {
     fn sample_open_specs() -> Vec<OpenTagSpec> {
         vec![
             OpenTagSpec::new(&ENTITIES, String::from("character-a"), "A character.")
-                .with_parents(["work-a", "work-a"])
+                .with_implies(["work-a", "work-a"])
                 .with_aliases(["char-a"])
                 .with_scope_note("Appears in work-a."),
-            OpenTagSpec::new(&ENTITIES, "work-a", "A work.").with_parents(["jujutsu"]),
-            OpenTagSpec::new(&TOPIC, "work-b", "Another work.").with_parents(["jj"]),
+            OpenTagSpec::new(&ENTITIES, "work-a", "A work.").with_implies(["jujutsu"]),
+            OpenTagSpec::new(&TOPIC, "work-b", "Another work.").with_implies(["jj"]),
         ]
     }
 
@@ -1702,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn open_tags_expose_info_and_static_tag_distinction() {
+    fn open_tags_expose_info_and_sealed_tag_distinction() {
         let built = VocabularyBuilder::from_sealed([JJ, LINUX])
             .open_group(&TOPIC)
             .open_group(&ENTITIES)
@@ -1713,8 +1720,8 @@ mod tests {
 
         assert!(built.info(character_a).belongs_to(&ENTITIES));
         assert!(!built.info(character_a).belongs_to(&TOPIC));
-        assert_eq!(built.static_tag(jj), Some(&JJ));
-        assert_eq!(built.static_tag(character_a), None);
+        assert_eq!(built.sealed_tag(jj), Some(&JJ));
+        assert_eq!(built.sealed_tag(character_a), None);
     }
 
     #[test]
@@ -1794,25 +1801,32 @@ mod tests {
     }
 
     #[test]
-    fn extend_rejects_closed_groups_and_cycles_without_mutating_base() {
+    fn extend_rejects_sealed_groups_and_cycles_without_mutating_base() {
         let base = VocabularyBuilder::from_sealed([JJ, LINUX])
             .open_group(&ENTITIES)
-            .add_tag(OpenTagSpec::new(&ENTITIES, "base-work", "Base work.").with_parents(["jj"]))
+            .add_tag(OpenTagSpec::new(&ENTITIES, "base-work", "Base work.").with_implies(["jj"]))
             .build()
             .unwrap();
-        let closed_error = base
+        let sealed_error = base
             .extend([OpenTagSpec::new(&OS, "plan9", "Plan 9.")])
             .unwrap_err();
         let cycle_error = base
             .extend([
-                OpenTagSpec::new(&ENTITIES, "loop-a", "A.").with_parents(["loop-b"]),
-                OpenTagSpec::new(&ENTITIES, "loop-b", "B.").with_parents(["loop-a"]),
+                OpenTagSpec::new(&ENTITIES, "loop-a", "A.").with_implies(["loop-b"]),
+                OpenTagSpec::new(&ENTITIES, "loop-b", "B.").with_implies(["loop-a"]),
             ])
             .unwrap_err();
 
         assert_eq!(base.tags().len(), 5);
         assert_eq!(
-            closed_error.to_string(),
+            sealed_error.as_slice(),
+            [VocabularyError::SealedGroup {
+                tag: Cow::Borrowed("plan9"),
+                group: &OS,
+            }]
+        );
+        assert_eq!(
+            sealed_error.to_string(),
             "open tag `plan9` cannot be added to sealed group `Operating system`"
         );
         assert_eq!(
@@ -1850,11 +1864,11 @@ mod tests {
         &["`entities` names more than one tag, alias or group"]
     )]
     #[case::unknown_parent(
-        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_parents(["missing"])],
+        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_implies(["missing"])],
         &["open tag `alpha` implies unknown parent `missing`"]
     )]
     #[case::group_name_as_parent_is_unknown(
-        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_parents(["topic"])],
+        vec![OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_implies(["topic"])],
         &["open tag `alpha` implies unknown parent `topic`"]
     )]
     fn builder_rejects_invalid_open_tags(
@@ -1910,7 +1924,7 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         let specs = graph.iter().map(|&(label, parents)| {
-            OpenTagSpec::new(&ENTITIES, label, "Node.").with_parents(parents.iter().copied())
+            OpenTagSpec::new(&ENTITIES, label, "Node.").with_implies(parents.iter().copied())
         });
         let errors = VocabularyBuilder::from_sealed([JJ])
             .open_group(&ENTITIES)
@@ -1927,19 +1941,34 @@ mod tests {
             .open_group(&ENTITIES)
             .open_group(&EXCLUSIVE_OPEN)
             .add_tag(
-                OpenTagSpec::new(&ENTITIES, "dual-os", "Dual.").with_parents(["linux", "windows"]),
+                OpenTagSpec::new(&ENTITIES, "dual-os", "Dual.").with_implies(["linux", "windows"]),
             )
-            .add_tag(OpenTagSpec::new(&ENTITIES, "dual-child", "Child.").with_parents(["dual-os"]))
+            .add_tag(OpenTagSpec::new(&ENTITIES, "dual-child", "Child.").with_implies(["dual-os"]))
             .add_tag(OpenTagSpec::new(&EXCLUSIVE_OPEN, "first-ed", "First."))
             .add_tag(OpenTagSpec::new(&EXCLUSIVE_OPEN, "second-ed", "Second."))
             .add_tag(
                 OpenTagSpec::new(&ENTITIES, "dual-edition", "Both editions.")
-                    .with_parents(["first-ed", "second-ed"]),
+                    .with_implies(["first-ed", "second-ed"]),
             )
             .build()
             .unwrap_err();
         let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
 
+        assert_eq!(
+            errors.as_slice(),
+            [
+                VocabularyError::Unsatisfiable {
+                    tag: Cow::Borrowed("dual-os"),
+                    group: &OS,
+                    conflicting: [Cow::Borrowed("linux"), Cow::Borrowed("windows")],
+                },
+                VocabularyError::Unsatisfiable {
+                    tag: Cow::Borrowed("dual-edition"),
+                    group: &EXCLUSIVE_OPEN,
+                    conflicting: [Cow::Borrowed("first-ed"), Cow::Borrowed("second-ed")],
+                },
+            ]
+        );
         assert_eq!(
             messages,
             [
@@ -1962,14 +1991,14 @@ mod tests {
             .build()
             .unwrap();
         let parent_jj = opened_topic
-            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_parents(["jj"])])
+            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_implies(["jj"])])
             .unwrap();
         let parent_vcs = opened_topic
-            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_parents(["vcs"])])
+            .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.").with_implies(["vcs"])])
             .unwrap();
         let with_alias = opened_topic
             .extend([OpenTagSpec::new(&TOPIC, "extra", "Extra.")
-                .with_parents(["jj"])
+                .with_implies(["jj"])
                 .with_aliases(["ex"])])
             .unwrap();
 
@@ -2018,21 +2047,21 @@ mod tests {
     }
 
     #[test]
-    fn chained_extend_preserves_static_tags_and_allows_cross_batch_parents() {
+    fn chained_extend_preserves_sealed_tags_and_allows_cross_batch_parents() {
         let base = VocabularyBuilder::from_sealed([JJ])
             .open_group(&ENTITIES)
             .build()
             .unwrap();
         let step_one = base
-            .extend([OpenTagSpec::new(&ENTITIES, "work-a", "Work A.").with_parents(["jj"])])
+            .extend([OpenTagSpec::new(&ENTITIES, "work-a", "Work A.").with_implies(["jj"])])
             .unwrap();
         let step_two = step_one
-            .extend([OpenTagSpec::new(&ENTITIES, "char-a", "Char A.").with_parents(["work-a"])])
+            .extend([OpenTagSpec::new(&ENTITIES, "char-a", "Char A.").with_implies(["work-a"])])
             .unwrap();
         let [jj, char_a, vcs] = ["jj", "char-a", "vcs"].map(|label| step_two.id(label).unwrap());
 
-        assert_eq!(step_two.static_tag(jj), Some(&JJ));
-        assert_eq!(step_two.static_tag(char_a), None);
+        assert_eq!(step_two.sealed_tag(jj), Some(&JJ));
+        assert_eq!(step_two.sealed_tag(char_a), None);
         assert!(step_two.implies(char_a, vcs));
         assert_ne!(step_one.vocabulary_id(), step_two.vocabulary_id());
     }

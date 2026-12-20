@@ -16,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tagonomy::{Catalog, ItemId, LabelError, Reason, Selection, Selector, Verdict};
+use tagonomy::{Catalog, ItemId, LookupError, Reason, Selection, Selector, Verdict};
 
 use self::taxonomy::CATALOG;
 pub(crate) use self::taxonomy::find_architecture_check;
@@ -962,12 +962,12 @@ fn resolve_all(labels: &[String], location: &Location) -> Result<BTreeSet<Select
 fn resolve(label: &str, location: &Location) -> Result<Selector, ConfigError> {
     match CATALOG.resolve(label) {
         Ok(selector) => Ok(selector),
-        Err(LabelError::Group(group)) => Err(ConfigError::FacetLabel {
+        Err(LookupError::Group(group)) => Err(ConfigError::FacetLabel {
             label: label.to_owned(),
             location: location.clone(),
             values: taxonomy::group_values(group),
         }),
-        Err(LabelError::Unknown) => find_architecture_check(label).map_or_else(
+        Err(LookupError::Unknown) => find_architecture_check(label).map_or_else(
             || {
                 Err(ConfigError::UnknownSelector {
                     suggestion: taxonomy::closest_label(label),

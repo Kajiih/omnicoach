@@ -146,7 +146,7 @@ pub fn registered_topics() -> Vec<Topic> {
     });
     topics
         .into_iter()
-        .filter_map(|id| vocabulary.static_tag(id).copied().map(Topic::from_tag))
+        .filter_map(|id| vocabulary.sealed_tag(id).copied().map(Topic::from_tag))
         .collect()
 }
 

@@ -50,8 +50,8 @@
 //! let vocabulary = VocabularyBuilder::from_sealed([ANIME])
 //!     .open_group(&ENTITIES)
 //!     .add_tags([
-//!         OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_parents(["work-a"]),
-//!         OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_parents(["anime"]),
+//!         OpenTagSpec::new(&ENTITIES, "character-a", "Main character.").with_implies(["work-a"]),
+//!         OpenTagSpec::new(&ENTITIES, "work-a", "Animated series.").with_implies(["anime"]),
 //!     ])
 //!     .build()
 //!     .unwrap();
@@ -139,7 +139,7 @@ mod tag_selection;
 mod tag_set;
 mod vocabulary;
 
-pub use self::catalog::{Catalog, CatalogError, Item, ItemId, LabelError, Selector};
+pub use self::catalog::{Catalog, CatalogError, Item, ItemId, LookupError, Selector};
 pub use self::errors::Errors;
 pub use self::expr::{
     ContradictionKind, Expr, ExprDisplay, ExprParseError, ExprParseErrorKind, ExprWarning,
