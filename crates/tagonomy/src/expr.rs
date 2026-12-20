@@ -1,5 +1,6 @@
 //! Boolean tag filter expressions, infix string parser, and static query checks.
 
+use std::fmt;
 use std::ops::{BitAnd, BitOr, Not, Range};
 
 use fixedbitset::FixedBitSet;
@@ -105,9 +106,15 @@ impl Expr {
     /// 3. `AND`: `&`, `&&`, or `and`
     /// 4. `OR`: `|`, `||`, or `or`
     ///
+    /// Prefixing a tag label immediately with `=` (such as `=unix` or `!=unix`, with no space
+    /// after `=`) produces [`Self::ExplicitTag`], matching only items that list that tag directly
+    /// rather than via implication. Internal `=` characters remain part of tag labels (for
+    /// example, `status=done` and `=status=done`).
+    ///
     /// Keyword operators (`not`, `and`, `or`) are matched ASCII case-insensitively. Any other run
-    /// of non-whitespace characters without `(`, `)`, `!`, `&`, or `|` is read as a tag label or
-    /// alias (so `kebab-case` and `path/style` tags work without quotes).
+    /// of non-whitespace characters without a leading `=` or any of `(`, `)`, `!`, `&`, or `|` is
+    /// read as a tag label or alias (so `kebab-case`, `path/style`, and `key=value` tags work
+    /// without quotes).
     ///
     /// # Errors
     ///
@@ -135,6 +142,20 @@ impl Expr {
             });
         }
         Ok(expression)
+    }
+
+    /// Returns a [`fmt::Display`] adapter that formats `self` with canonical tag labels from
+    /// `vocabulary` and minimal parentheses.
+    ///
+    /// Non-constant expressions use the same syntax [`Self::parse`] accepts (`=label` for
+    /// [`Self::ExplicitTag`], `!`, `&`, `|`). [`Self::All`] and [`Self::None`] format as `<all>`
+    /// and `<none>` for human diagnostics.
+    #[must_use]
+    pub const fn display<'a>(&'a self, vocabulary: &'a Vocabulary) -> ExprDisplay<'a> {
+        ExprDisplay {
+            expression: self,
+            vocabulary,
+        }
     }
 
     /// Checks `self` for queries that can never match, always match, or repeat an already-implied
@@ -182,6 +203,94 @@ impl Not for Expr {
             other => Self::Not(Box::new(other)),
         }
     }
+}
+
+/// Vocabulary-backed [`fmt::Display`] adapter for an [`Expr`], returned by [`Expr::display`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExprDisplay<'a> {
+    expression: &'a Expr,
+    vocabulary: &'a Vocabulary,
+}
+
+impl fmt::Display for ExprDisplay<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_node(self.expression, Precedence::Or, formatter)
+    }
+}
+
+const DISPLAY_ALL: &str = "<all>";
+const DISPLAY_NONE: &str = "<none>";
+
+impl ExprDisplay<'_> {
+    fn fmt_node(
+        &self,
+        expression: &Expr,
+        parent_precedence: Precedence,
+        formatter: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match expression {
+            Expr::All => formatter.write_str(DISPLAY_ALL),
+            Expr::None => formatter.write_str(DISPLAY_NONE),
+            Expr::Tag(id) => formatter.write_str(self.vocabulary.tag(*id).label),
+            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.tag(*id).label),
+            Expr::Not(inner) => {
+                formatter.write_str("!")?;
+                self.fmt_node(inner, Precedence::Not, formatter)
+            }
+            Expr::And(children) => match children.as_slice() {
+                [] => formatter.write_str(DISPLAY_ALL),
+                [only] => self.fmt_node(only, parent_precedence, formatter),
+                many => self.fmt_joined(
+                    many,
+                    " & ",
+                    Precedence::And,
+                    Precedence::And < parent_precedence,
+                    formatter,
+                ),
+            },
+            Expr::Or(children) => match children.as_slice() {
+                [] => formatter.write_str(DISPLAY_NONE),
+                [only] => self.fmt_node(only, parent_precedence, formatter),
+                many => self.fmt_joined(
+                    many,
+                    " | ",
+                    Precedence::Or,
+                    Precedence::Or < parent_precedence,
+                    formatter,
+                ),
+            },
+        }
+    }
+
+    fn fmt_joined(
+        &self,
+        children: &[Expr],
+        separator: &str,
+        precedence: Precedence,
+        wrap: bool,
+        formatter: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        if wrap {
+            formatter.write_str("(")?;
+        }
+        for (index, child) in children.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(separator)?;
+            }
+            self.fmt_node(child, precedence, formatter)?;
+        }
+        if wrap {
+            formatter.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Precedence {
+    Or,
+    And,
+    Not,
 }
 
 /// Syntax or label-lookup failure when parsing an [`Expr`] string.
@@ -405,22 +514,29 @@ impl Parser<'_, '_> {
                     }),
                 }
             }
-            TokenKind::Ident(label) => match self.vocabulary.resolve(label) {
-                Ok(id) => Ok(Expr::Tag(id)),
-                Err(TagLookupError::Group(group)) => Err(ExprParseError {
+            TokenKind::Explicit => match self.remaining.split_first() {
+                Some((next, after)) if next.span.start == token.span.end => match next.kind {
+                    TokenKind::Ident(label) => {
+                        self.remaining = after;
+                        self.resolve_tag(label, next.span.clone())
+                            .map(Expr::ExplicitTag)
+                    }
+                    _ => Err(ExprParseError {
+                        span: next.span.clone(),
+                        kind: ExprParseErrorKind::UnexpectedToken {
+                            token: next.text.to_owned(),
+                        },
+                    }),
+                },
+                Some(_) => Err(ExprParseError {
                     span: token.span.clone(),
-                    kind: ExprParseErrorKind::Group {
-                        label: label.to_owned(),
-                        group,
+                    kind: ExprParseErrorKind::UnexpectedToken {
+                        token: token.text.to_owned(),
                     },
                 }),
-                Err(TagLookupError::Unknown) => Err(ExprParseError {
-                    span: token.span.clone(),
-                    kind: ExprParseErrorKind::UnknownTag {
-                        label: label.to_owned(),
-                    },
-                }),
+                None => Err(self.unexpected_end()),
             },
+            TokenKind::Ident(label) => self.resolve_tag(label, token.span.clone()).map(Expr::Tag),
             TokenKind::CloseParen | TokenKind::And | TokenKind::Or | TokenKind::Not => {
                 Err(ExprParseError {
                     span: token.span.clone(),
@@ -429,6 +545,25 @@ impl Parser<'_, '_> {
                     },
                 })
             }
+        }
+    }
+
+    fn resolve_tag(&self, label: &str, span: Range<usize>) -> Result<TagId, ExprParseError> {
+        match self.vocabulary.resolve(label) {
+            Ok(id) => Ok(id),
+            Err(TagLookupError::Group(group)) => Err(ExprParseError {
+                span,
+                kind: ExprParseErrorKind::Group {
+                    label: label.to_owned(),
+                    group,
+                },
+            }),
+            Err(TagLookupError::Unknown) => Err(ExprParseError {
+                span,
+                kind: ExprParseErrorKind::UnknownTag {
+                    label: label.to_owned(),
+                },
+            }),
         }
     }
 
@@ -451,6 +586,7 @@ struct Token<'a> {
 enum TokenKind<'a> {
     OpenParen,
     CloseParen,
+    Explicit,
     Not,
     And,
     Or,
@@ -478,6 +614,11 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
             '!' => Token {
                 kind: TokenKind::Not,
                 text: "!",
+                span: start..start + 1,
+            },
+            '=' => Token {
+                kind: TokenKind::Explicit,
+                text: "=",
                 span: start..start + 1,
             },
             '&' => {
@@ -845,6 +986,10 @@ mod tests {
     #[case::double_operators_and_precedence("windows || unix && fast", &[EBPF, FAST], true)]
     #[case::and_binds_tighter_than_or("windows | unix & slow", &[EBPF, FAST], false)]
     #[case::double_negation("!!bpf & not !fast", &[EBPF, FAST], true)]
+    #[case::explicit_matches_direct_tag("=unix & fast", &[UNIX, USERSPACE, FAST], true)]
+    #[case::explicit_rejects_implied_only("=unix & fast", &[EBPF, FAST], false)]
+    #[case::effective_and_negated_explicit("unix & !=unix", &[EBPF, FAST], true)]
+    #[case::explicit_resolves_alias("=bpf", &[EBPF, FAST], true)]
     fn parsed_expressions_evaluate_precedence_and_aliases(
         #[case] query: &str,
         #[case] item_tags: &[Tag],
@@ -881,6 +1026,95 @@ mod tests {
         assert!(!(!Expr::All).matches(&set));
     }
 
+    #[test]
+    fn internal_equals_stays_part_of_tag_labels() {
+        const STATUS_DONE: Tag = Tag::new(&AREA, "status=done", "Status done.");
+        let vocab = Vocabulary::new([STATUS_DONE, FAST]).unwrap();
+        let id = vocab.id("status=done").unwrap();
+
+        assert_eq!(Expr::parse(&vocab, "status=done").unwrap(), Expr::Tag(id));
+        assert_eq!(
+            Expr::parse(&vocab, "=status=done").unwrap(),
+            Expr::ExplicitTag(id)
+        );
+    }
+
+    #[rstest]
+    #[case::constant_all(|_: &Vocabulary| Expr::All, "<all>")]
+    #[case::constant_none(|_: &Vocabulary| Expr::None, "<none>")]
+    #[case::empty_and(|_: &Vocabulary| Expr::And(Vec::new()), "<all>")]
+    #[case::empty_or(|_: &Vocabulary| Expr::Or(Vec::new()), "<none>")]
+    #[case::singleton_and_preserves_parent_parens(
+        |vocab: &Vocabulary| !Expr::And(vec![Expr::Or(vec![
+            Expr::Tag(vocab.id("linux").unwrap()),
+            Expr::Tag(vocab.id("windows").unwrap()),
+        ])]),
+        "!(linux | windows)"
+    )]
+    #[case::singleton_or_preserves_parent_parens(
+        |vocab: &Vocabulary| !Expr::Or(vec![Expr::And(vec![
+            Expr::Tag(vocab.id("linux").unwrap()),
+            Expr::Tag(vocab.id("windows").unwrap()),
+        ])]),
+        "!(linux & windows)"
+    )]
+    #[case::explicit_and_negated_explicit(
+        |vocab: &Vocabulary| Expr::parse(vocab, "unix & !=unix").unwrap(),
+        "unix & !=unix"
+    )]
+    #[case::double_negation(
+        |vocab: &Vocabulary| Expr::parse(vocab, "!!linux").unwrap(),
+        "!!linux"
+    )]
+    #[case::or_inside_and_is_parenthesized(
+        |vocab: &Vocabulary| Expr::parse(vocab, "(linux | windows) & !slow").unwrap(),
+        "(linux | windows) & !slow"
+    )]
+    #[case::and_inside_or_omits_redundant_parens(
+        |vocab: &Vocabulary| Expr::parse(vocab, "windows | unix & fast").unwrap(),
+        "windows | unix & fast"
+    )]
+    #[case::negated_and_is_parenthesized(
+        |vocab: &Vocabulary| Expr::parse(vocab, "!(fast & slow)").unwrap(),
+        "!(fast & slow)"
+    )]
+    #[case::nested_and_omits_redundant_parens(
+        |vocab: &Vocabulary| Expr::And(vec![
+            Expr::Tag(vocab.id("unix").unwrap()),
+            Expr::And(vec![
+                Expr::Tag(vocab.id("linux").unwrap()),
+                Expr::Tag(vocab.id("fast").unwrap()),
+            ]),
+        ]),
+        "unix & linux & fast"
+    )]
+    #[case::aliases_display_as_canonical_labels(
+        |vocab: &Vocabulary| Expr::parse(vocab, "bpf & =bpf").unwrap(),
+        "ebpf & =ebpf"
+    )]
+    fn display_formats_minimal_parens_and_canonical_labels(
+        #[case] build: fn(&Vocabulary) -> Expr,
+        #[case] expected: &str,
+    ) {
+        let vocab = vocabulary();
+        let expression = build(&vocab);
+        assert_eq!(expression.display(&vocab).to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::explicit_and_negated("unix & !=unix")]
+    #[case::mixed_precedence("(linux | windows) & !slow")]
+    #[case::and_in_or("windows | unix & fast")]
+    #[case::negated_conjunction("!(fast & slow)")]
+    #[case::negated_disjunction("!(linux | windows)")]
+    #[case::double_negation("!!linux")]
+    fn display_round_trips_through_parse_for_non_constant_queries(#[case] input: &str) {
+        let vocab = vocabulary();
+        let parsed = Expr::parse(&vocab, input).unwrap();
+        let rendered = parsed.display(&vocab).to_string();
+        assert_eq!(Expr::parse(&vocab, &rendered).unwrap(), parsed);
+    }
+
     #[rstest]
     #[case::empty("   ", 0..3, "expression is empty")]
     #[case::trailing_and("linux &", 7..7, "unexpected end of expression")]
@@ -900,6 +1134,17 @@ mod tests {
     #[case::unknown_tag("linxu", 0..5, "unknown tag `linxu`")]
     #[case::single_char_unknown("  x", 2..3, "unknown tag `x`")]
     #[case::multibyte_utf8_unknown("  éß", 2..6, "unknown tag `éß`")]
+    #[case::bare_equals("=", 1..1, "unexpected end of expression")]
+    #[case::bare_equals_trailing_space("= ", 2..2, "unexpected end of expression")]
+    #[case::trailing_equals("linux & =", 9..9, "unexpected end of expression")]
+    #[case::space_after_equals("= linux", 0..1, "unexpected token `=`")]
+    #[case::equals_before_paren("=(linux)", 1..2, "unexpected token `(`")]
+    #[case::equals_before_bang("=!linux", 1..2, "unexpected token `!`")]
+    #[case::double_equals("==linux", 1..2, "unexpected token `=`")]
+    #[case::equals_before_keyword("=not", 1..4, "unexpected token `not`")]
+    #[case::equals_group("=speed", 1..6, "`speed` names group `Speed`, not a tag")]
+    #[case::equals_unknown("=linxu", 1..6, "unknown tag `linxu`")]
+    #[case::missing_operator_before_equals("linux =fast", 6..7, "unexpected token `=`")]
     fn parse_reports_exact_spans_and_reasons(
         #[case] input: &str,
         #[case] expected_span: Range<usize>,

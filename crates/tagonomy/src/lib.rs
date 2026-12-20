@@ -112,7 +112,8 @@ mod vocabulary;
 
 pub use self::catalog::{Catalog, CatalogError, Item, ItemId, LabelError, Selector};
 pub use self::expr::{
-    ContradictionKind, Expr, ExprParseError, ExprParseErrorKind, ExprWarning, TautologyKind,
+    ContradictionKind, Expr, ExprDisplay, ExprParseError, ExprParseErrorKind, ExprWarning,
+    TautologyKind,
 };
 pub use self::selection::{Conflict, Decision, Reason, Selection};
 pub use self::tag::{Cardinality, Tag, TagGroup};
