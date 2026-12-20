@@ -821,11 +821,11 @@ fn status<T>(catalog: &Catalog<T>, selection: &Selection<'_, T>, item: ItemId) -
         }),
         Reason::Tag { tag, source } => Some(Deciding {
             verdict: decision.verdict,
-            selector: vocabulary.tag(tag).label,
+            selector: vocabulary.tag(tag).label(),
             branch: vocabulary
                 .chain_through(source, tag)
                 .into_iter()
-                .map(|id| vocabulary.tag(id).label)
+                .map(|id| vocabulary.tag(id).label())
                 .collect(),
         }),
     };
@@ -1101,17 +1101,16 @@ mod tests {
 
     #[test]
     fn status_routes_witness_branch_through_the_deciding_tag_on_a_polyhierarchy() {
-        const GROUP: tagonomy::TagGroup = tagonomy::TagGroup {
-            name: "subject",
-            cardinality: tagonomy::Cardinality::AtLeastOne,
-        };
+        const GROUP: tagonomy::TagGroup =
+            tagonomy::TagGroup::new("subject", tagonomy::Cardinality::AtLeastOne);
         const FIRST_ROOT: tagonomy::Tag = tagonomy::Tag::new(&GROUP, "first-root", "First root.");
         const SECOND_ROOT: tagonomy::Tag =
             tagonomy::Tag::new(&GROUP, "second-root", "Second root.");
         const SECOND_BRANCH: tagonomy::Tag =
-            tagonomy::Tag::new(&GROUP, "second-branch", "Second branch.").implies(&[SECOND_ROOT]);
+            tagonomy::Tag::new(&GROUP, "second-branch", "Second branch.")
+                .with_implies(&[SECOND_ROOT]);
         const LEAF: tagonomy::Tag =
-            tagonomy::Tag::new(&GROUP, "leaf", "Leaf.").implies(&[FIRST_ROOT, SECOND_BRANCH]);
+            tagonomy::Tag::new(&GROUP, "leaf", "Leaf.").with_implies(&[FIRST_ROOT, SECOND_BRANCH]);
 
         let vocabulary =
             tagonomy::Vocabulary::new([FIRST_ROOT, SECOND_ROOT, SECOND_BRANCH, LEAF]).unwrap();

@@ -231,8 +231,8 @@ impl ExprDisplay<'_> {
         match expression {
             Expr::All => formatter.write_str(DISPLAY_ALL),
             Expr::None => formatter.write_str(DISPLAY_NONE),
-            Expr::Tag(id) => formatter.write_str(self.vocabulary.tag(*id).label),
-            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.tag(*id).label),
+            Expr::Tag(id) => formatter.write_str(self.vocabulary.tag(*id).label()),
+            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.tag(*id).label()),
             Expr::Not(inner) => {
                 formatter.write_str("!")?;
                 self.fmt_node(inner, Precedence::Not, formatter)
@@ -322,7 +322,7 @@ pub enum ExprParseErrorKind {
     #[error("unclosed `(`")]
     UnclosedParen,
     /// A bare identifier named a [`TagGroup`] instead of a tag.
-    #[error("`{label}` names group `{}`, not a tag", group.name)]
+    #[error("`{label}` names group `{}`, not a tag", group.name())]
     Group {
         /// The identifier as written.
         label: String,
@@ -952,25 +952,16 @@ mod tests {
     use super::*;
     use crate::tag::{Cardinality, Tag};
 
-    const AREA: TagGroup = TagGroup {
-        name: "Area",
-        cardinality: Cardinality::AtLeastOne,
-    };
-    const OS: TagGroup = TagGroup {
-        name: "Operating system",
-        cardinality: Cardinality::AtMostOne,
-    };
-    const SPEED: TagGroup = TagGroup {
-        name: "Speed",
-        cardinality: Cardinality::ExactlyOne,
-    };
+    const AREA: TagGroup = TagGroup::new("Area", Cardinality::AtLeastOne);
+    const OS: TagGroup = TagGroup::new("Operating system", Cardinality::AtMostOne);
+    const SPEED: TagGroup = TagGroup::new("Speed", Cardinality::ExactlyOne);
     const UNIX: Tag = Tag::new(&OS, "unix", "Unix.");
-    const LINUX: Tag = Tag::new(&OS, "linux", "Linux.").implies(&[UNIX]);
+    const LINUX: Tag = Tag::new(&OS, "linux", "Linux.").with_implies(&[UNIX]);
     const WINDOWS: Tag = Tag::new(&OS, "windows", "Windows.");
     const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.");
     const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF.")
-        .implies(&[LINUX, KERNEL])
-        .aliases(&["bpf"]);
+        .with_implies(&[LINUX, KERNEL])
+        .with_aliases(&["bpf"]);
     const USERSPACE: Tag = Tag::new(&AREA, "userspace", "Userspace.");
     const FAST: Tag = Tag::new(&SPEED, "fast", "Fast.");
     const SLOW: Tag = Tag::new(&SPEED, "slow", "Slow.");
@@ -1379,7 +1370,7 @@ mod tests {
                 ExprWarning::Redundant {
                     redundant,
                     covered_by,
-                } => (vocab.tag(redundant).label, vocab.tag(covered_by).label),
+                } => (vocab.tag(redundant).label(), vocab.tag(covered_by).label()),
                 other => panic!("expected Redundant, got {other:?}"),
             })
             .collect();

@@ -79,7 +79,7 @@ pub enum Selector {
 pub enum LabelError {
     /// The string matches a [`TagGroup`] name (ignoring ASCII case and `-`/`_`/space differences),
     /// which is never a selector.
-    #[error("`{}` is a group, not a selector", .0.name)]
+    #[error("`{}` is a group, not a selector", .0.name())]
     Group(&'static TagGroup),
     /// The string matches no item name, tag label, or tag alias.
     #[error("the label names no item, tag or alias")]
@@ -295,20 +295,11 @@ mod tests {
     use super::*;
     use crate::tag::Cardinality;
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::AtLeastOne,
-    };
-    const CONSENSUS: TagGroup = TagGroup {
-        name: "Consensus",
-        cardinality: Cardinality::ExactlyOne,
-    };
-    const SCOPE: TagGroup = TagGroup {
-        name: "Scope",
-        cardinality: Cardinality::AtMostOne,
-    };
-    const VCS: Tag = Tag::new(&TOPIC, "vcs", "Version control.").aliases(&["version-control"]);
-    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").implies(&[VCS]);
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::AtLeastOne);
+    const CONSENSUS: TagGroup = TagGroup::new("Consensus", Cardinality::ExactlyOne);
+    const SCOPE: TagGroup = TagGroup::new("Scope", Cardinality::AtMostOne);
+    const VCS: Tag = Tag::new(&TOPIC, "vcs", "Version control.").with_aliases(&["version-control"]);
+    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").with_implies(&[VCS]);
     const TESTING: Tag = Tag::new(&TOPIC, "testing", "Testing.");
     const OPINIONATED: Tag = Tag::new(&CONSENSUS, "opinionated", "Opinionated.");
     const UNOPINIONATED: Tag = Tag::new(&CONSENSUS, "unopinionated", "Unopinionated.");
@@ -431,7 +422,7 @@ mod tests {
         let catalog = build_catalog([item("commit-check", &[JJ, UNOPINIONATED])]).unwrap();
         let unused: Vec<_> = catalog
             .unused_tags()
-            .map(|id| catalog.vocabulary().tag(id).label)
+            .map(|id| catalog.vocabulary().tag(id).label())
             .collect();
         let labels: Vec<_> = catalog.labels().collect();
 
@@ -453,7 +444,7 @@ mod tests {
 
     #[rstest]
     #[case::unknown_tag(
-        &[item("check", &[JJ, UNOPINIONATED, Tag { label: "other", ..JJ }])],
+        &[item("check", &[JJ, UNOPINIONATED, Tag::new(&TOPIC, "other", "Other.")])],
         &["`check`: `other` is not a tag of the vocabulary"]
     )]
     #[case::redundant_tag(

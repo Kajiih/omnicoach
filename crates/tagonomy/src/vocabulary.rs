@@ -68,7 +68,7 @@ pub enum VocabularyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
 pub enum TagLookupError {
     /// The string matches a [`TagGroup`] name (for example, `"speed"` for `Speed`), not a tag.
-    #[error("`{}` is a group, not a tag", .0.name)]
+    #[error("`{}` is a group, not a tag", .0.name())]
     Group(&'static TagGroup),
     /// The string matches no tag label or alias.
     #[error("the label names no tag or alias")]
@@ -120,8 +120,9 @@ impl Vocabulary {
             mut duplicates,
         } = interner;
         for (index, tag) in tags.iter().enumerate() {
-            for &alias in tag.aliases {
-                if labels.insert(alias, TagId(index)).is_some() {
+            let id = TagId(index);
+            for &alias in tag.aliases() {
+                if labels.insert(alias, id).is_some() {
                     duplicates.insert(alias);
                 }
             }
@@ -130,21 +131,20 @@ impl Vocabulary {
         for tag in &tags {
             match groups
                 .iter()
-                .find(|group| loosely_equal(group.name, tag.group.name))
+                .find(|group| loosely_equal(group.name(), tag.group().name()))
             {
-                Some(&known) if known != tag.group => {
-                    duplicates.insert(tag.group.name);
+                Some(&known) if known != tag.group() => {
+                    duplicates.insert(tag.group().name());
                 }
                 Some(_) => {}
-                None => groups.push(tag.group),
+                None => groups.push(tag.group()),
             }
         }
-        duplicates.extend(
-            labels
-                .keys()
-                .copied()
-                .filter(|&label| groups.iter().any(|group| loosely_equal(label, group.name))),
-        );
+        duplicates.extend(labels.keys().copied().filter(|&label| {
+            groups
+                .iter()
+                .any(|group| loosely_equal(label, group.name()))
+        }));
         if !duplicates.is_empty() {
             return Err(Errors::new(
                 duplicates
@@ -192,8 +192,8 @@ impl Vocabulary {
     /// Returns [`TagLookupError::Group`] if `label` matches a group name (ignoring ASCII case and
     /// `-`/`_`/space differences), or [`TagLookupError::Unknown`] if it matches nothing.
     pub fn resolve(&self, label: &str) -> Result<TagId, TagLookupError> {
-        if let Some(tag) = self.id(label) {
-            return Ok(tag);
+        if let Some(id) = self.id(label) {
+            return Ok(id);
         }
         Err(self
             .group(label)
@@ -202,10 +202,7 @@ impl Vocabulary {
 
     /// The tag whose canonical label (excluding aliases) is `label`.
     pub(crate) fn by_canonical_label(&self, label: &str) -> Option<TagId> {
-        self.labels
-            .get(label)
-            .copied()
-            .filter(|&id| self.tags[id.0].label == label)
+        self.id(label).filter(|&id| self.tag(id).label() == label)
     }
 
     /// Finds a group by name, ignoring ASCII case and treating spaces, `_`, and `-` as equal (so
@@ -215,7 +212,7 @@ impl Vocabulary {
         self.groups
             .iter()
             .copied()
-            .find(|group| loosely_equal(name, group.name))
+            .find(|group| loosely_equal(name, group.name()))
     }
 
     /// Every tag, in vocabulary order: the tags given to [`Self::new`] in the order given, then
@@ -229,7 +226,7 @@ impl Vocabulary {
         self.groups.iter().copied()
     }
 
-    /// Every canonical label and alias.
+    /// Every label [`Self::id`] resolves: canonical tag labels and aliases.
     pub fn labels(&self) -> impl Iterator<Item = &'static str> {
         self.labels.keys().copied()
     }
@@ -345,7 +342,7 @@ impl Vocabulary {
         tags: &FixedBitSet,
         group: &TagGroup,
     ) -> Option<[TagId; 2]> {
-        if !group.cardinality.is_exclusive() {
+        if !group.cardinality().is_exclusive() {
             return None;
         }
         let members: Vec<TagId> = tags
@@ -377,9 +374,9 @@ impl Vocabulary {
                     .any(|ancestor| ancestor != id.0 && group_conflicts[ancestor].is_some());
                 if !inherited {
                     errors.push(VocabularyError::Unsatisfiable {
-                        tag: self.tag(id).label,
-                        group: group.name,
-                        conflicting: [self.tag(first).label, self.tag(second).label],
+                        tag: self.tag(id).label(),
+                        group: group.name(),
+                        conflicting: [self.tag(first).label(), self.tag(second).label()],
                     });
                 }
             }
@@ -422,13 +419,13 @@ struct Interner {
 impl Interner {
     /// Records the tags `id` directly implies, adding and linking those not added yet.
     fn link(&mut self, id: TagId) {
-        let implies = self.tags[id.0].implies;
+        let implies = self.tags[id.0].implies();
         let mut parents = Vec::with_capacity(implies.len());
         for &parent in implies {
             if let Some(added) = self.add(parent) {
                 self.link(added);
             }
-            let parent_id = self.labels[parent.label];
+            let parent_id = self.labels[parent.label()];
             if !parents.contains(&parent_id) {
                 parents.push(parent_id);
             }
@@ -439,16 +436,16 @@ impl Interner {
     /// Adds `tag` and returns its id if its label is new; otherwise records the label as a
     /// duplicate when it names a different tag.
     fn add(&mut self, tag: Tag) -> Option<TagId> {
-        if let Some(&id) = self.labels.get(tag.label) {
+        if let Some(&id) = self.labels.get(tag.label()) {
             if self.tags[id.0] != tag {
-                self.duplicates.insert(tag.label);
+                self.duplicates.insert(tag.label());
             }
             return None;
         }
         let id = TagId(self.tags.len());
         self.tags.push(tag);
         self.parents.push(Vec::new());
-        self.labels.insert(tag.label, id);
+        self.labels.insert(tag.label(), id);
         Some(id)
     }
 }
@@ -544,106 +541,37 @@ mod tests {
     use super::*;
     use crate::tag::Cardinality;
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::Any,
-    };
-    const OS: TagGroup = TagGroup {
-        name: "Operating system",
-        cardinality: Cardinality::AtMostOne,
-    };
-    const SPEED: TagGroup = TagGroup {
-        name: "Speed",
-        cardinality: Cardinality::ExactlyOne,
-    };
-    const OTHER_OS: TagGroup = TagGroup {
-        name: "Operating system",
-        cardinality: Cardinality::Any,
-    };
-    const LOWERCASE_OS: TagGroup = TagGroup {
-        name: "operating_system",
-        ..OS
-    };
-    const ROOT: Tag = Tag {
-        label: "root",
-        group: &TOPIC,
-        implies: &[],
-        aliases: &[],
-        description: "Root.",
-        scope_note: None,
-    };
-    const VCS: Tag = Tag {
-        label: "vcs",
-        ..ROOT
-    };
-    const JJ: Tag = Tag {
-        label: "jj",
-        implies: &[VCS],
-        aliases: &["jujutsu"],
-        ..ROOT
-    };
-    const KERNEL: Tag = Tag {
-        label: "kernel",
-        ..ROOT
-    };
-    const UNIX: Tag = Tag {
-        label: "unix",
-        group: &OS,
-        ..ROOT
-    };
-    const LINUX: Tag = Tag {
-        label: "linux",
-        group: &OS,
-        implies: &[UNIX],
-        ..ROOT
-    };
-    const WINDOWS: Tag = Tag {
-        label: "windows",
-        group: &OS,
-        ..ROOT
-    };
-    const FAST: Tag = Tag {
-        label: "fast",
-        group: &SPEED,
-        ..ROOT
-    };
-    const SLOW: Tag = Tag {
-        label: "slow",
-        group: &SPEED,
-        ..ROOT
-    };
-    const EBPF: Tag = Tag {
-        label: "ebpf",
-        implies: &[LINUX, KERNEL],
-        ..ROOT
-    };
-    const DIAMOND: Tag = Tag {
-        label: "diamond",
-        implies: &[EBPF, LINUX],
-        ..ROOT
-    };
-    const PORTABLE: Tag = Tag {
-        label: "portable",
-        implies: &[LINUX, WINDOWS],
-        ..ROOT
-    };
-    const PORTABLE_TOOL: Tag = Tag {
-        label: "portable-tool",
-        implies: &[PORTABLE],
-        ..ROOT
-    };
-    const PORTABLE_CONFUSED: Tag = Tag {
-        label: "portable-confused",
-        implies: &[PORTABLE, FAST, SLOW],
-        ..ROOT
-    };
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::Any);
+    const OS: TagGroup = TagGroup::new("Operating system", Cardinality::AtMostOne);
+    const SPEED: TagGroup = TagGroup::new("Speed", Cardinality::ExactlyOne);
+    const OTHER_OS: TagGroup = TagGroup::new("Operating system", Cardinality::Any);
+    const LOWERCASE_OS: TagGroup = TagGroup::new("operating_system", Cardinality::AtMostOne);
+    const ROOT: Tag = Tag::new(&TOPIC, "root", "Root.");
+    const VCS: Tag = Tag::new(&TOPIC, "vcs", "Root.");
+    const JJ: Tag = Tag::new(&TOPIC, "jj", "Root.")
+        .with_implies(&[VCS])
+        .with_aliases(&["jujutsu"]);
+    const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Root.");
+    const UNIX: Tag = Tag::new(&OS, "unix", "Root.");
+    const LINUX: Tag = Tag::new(&OS, "linux", "Root.").with_implies(&[UNIX]);
+    const WINDOWS: Tag = Tag::new(&OS, "windows", "Root.");
+    const FAST: Tag = Tag::new(&SPEED, "fast", "Root.");
+    const SLOW: Tag = Tag::new(&SPEED, "slow", "Root.");
+    const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "Root.").with_implies(&[LINUX, KERNEL]);
+    const DIAMOND: Tag = Tag::new(&TOPIC, "diamond", "Root.").with_implies(&[EBPF, LINUX]);
+    const PORTABLE: Tag = Tag::new(&TOPIC, "portable", "Root.").with_implies(&[LINUX, WINDOWS]);
+    const PORTABLE_TOOL: Tag = Tag::new(&TOPIC, "portable-tool", "Root.").with_implies(&[PORTABLE]);
+    const PORTABLE_CONFUSED: Tag =
+        Tag::new(&TOPIC, "portable-confused", "Root.").with_implies(&[PORTABLE, FAST, SLOW]);
 
     fn vocabulary(tags: &[Tag]) -> Vocabulary {
         Vocabulary::new(tags.iter().copied()).unwrap()
     }
 
     fn labels(vocabulary: &Vocabulary, ids: impl IntoIterator<Item = TagId>) -> Vec<&str> {
-        ids.into_iter().map(|id| vocabulary.tag(id).label).collect()
+        ids.into_iter()
+            .map(|id| vocabulary.tag(id).label())
+            .collect()
     }
 
     #[test]
@@ -750,11 +678,8 @@ mod tests {
 
     #[test]
     fn duplicate_direct_parents_are_deduplicated_and_diamond_closures_wait_for_all_parents() {
-        const DUPLICATE_PARENT: Tag = Tag {
-            label: "dup-parent",
-            implies: &[VCS, KERNEL, VCS],
-            ..ROOT
-        };
+        const DUPLICATE_PARENT: Tag =
+            Tag::new(&TOPIC, "dup-parent", "Root.").with_implies(&[VCS, KERNEL, VCS]);
         let built = vocabulary(&[KERNEL, UNIX, DIAMOND, DUPLICATE_PARENT]);
         let [dup, vcs, ebpf, unix] =
             ["dup-parent", "vcs", "ebpf", "unix"].map(|label| built.id(label).unwrap());
@@ -826,7 +751,7 @@ mod tests {
     #[test]
     fn groups_are_listed_in_the_order_first_reached() {
         let built = vocabulary(&[JJ, LINUX]);
-        let groups: Vec<_> = built.groups().map(|group| group.name).collect();
+        let groups: Vec<_> = built.groups().map(TagGroup::name).collect();
         assert_eq!(groups, ["Topic", "Operating system"]);
     }
 
@@ -834,6 +759,7 @@ mod tests {
     fn labels_include_aliases_and_canonical_filter_excludes_aliases() {
         let built = vocabulary(&[JJ, LINUX]);
         let all_labels: Vec<_> = built.labels().collect();
+
         assert_eq!(all_labels, ["jj", "jujutsu", "linux", "unix", "vcs"]);
         assert_eq!(built.by_canonical_label("jj"), built.id("jujutsu"));
         assert_eq!(built.by_canonical_label("jujutsu"), None);
@@ -861,31 +787,31 @@ mod tests {
 
     #[rstest]
     #[case::two_tags_one_label(
-        &[VCS, Tag { description: "Other.", ..VCS }],
+        &[VCS, Tag::new(&TOPIC, "vcs", "Other.")],
         &["`vcs` names more than one tag, alias or group"]
     )]
     #[case::redefined_tag_in_implies(
-        &[JJ, Tag { description: "Other.", ..VCS }],
+        &[JJ, Tag::new(&TOPIC, "vcs", "Other.")],
         &["`vcs` names more than one tag, alias or group"]
     )]
     #[case::alias_is_a_label(
-        &[JJ, Tag { label: "jujutsu", ..ROOT }],
+        &[JJ, Tag::new(&TOPIC, "jujutsu", "Root.")],
         &["`jujutsu` names more than one tag, alias or group"]
     )]
     #[case::label_is_a_group_name(
-        &[LINUX, Tag { label: "operating-system", ..ROOT }],
+        &[LINUX, Tag::new(&TOPIC, "operating-system", "Root.")],
         &["`operating-system` names more than one tag, alias or group"]
     )]
     #[case::two_groups_one_name(
-        &[LINUX, Tag { label: "bsd", group: &OTHER_OS, ..ROOT }],
+        &[LINUX, Tag::new(&OTHER_OS, "bsd", "Root.")],
         &["`Operating system` names more than one tag, alias or group"]
     )]
     #[case::two_groups_loosely_one_name(
-        &[LINUX, Tag { label: "bsd", group: &LOWERCASE_OS, ..ROOT }],
+        &[LINUX, Tag::new(&LOWERCASE_OS, "bsd", "Root.")],
         &["`operating_system` names more than one tag, alias or group"]
     )]
     #[case::several_violations_in_label_order(
-        &[JJ, Tag { label: "jujutsu", ..ROOT }, VCS, Tag { description: "Other.", ..VCS }],
+        &[JJ, Tag::new(&TOPIC, "jujutsu", "Root."), VCS, Tag::new(&TOPIC, "vcs", "Other.")],
         &[
             "`jujutsu` names more than one tag, alias or group",
             "`vcs` names more than one tag, alias or group"
@@ -918,11 +844,7 @@ mod tests {
 
     #[test]
     fn chains_in_exclusive_and_non_exclusive_groups_are_satisfiable() {
-        let both = Tag {
-            label: "both",
-            implies: &[VCS, KERNEL],
-            ..ROOT
-        };
+        let both = Tag::new(&TOPIC, "both", "Root.").with_implies(&[VCS, KERNEL]);
         assert!(Vocabulary::new([LINUX, both]).is_ok());
     }
 }

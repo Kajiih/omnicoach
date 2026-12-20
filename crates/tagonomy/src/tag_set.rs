@@ -92,14 +92,14 @@ impl TagSet {
         let mut explicit = Vec::new();
         let mut repeated = FixedBitSet::with_capacity(vocabulary.tags().len());
         for tag in tags {
-            match vocabulary.by_canonical_label(tag.label) {
-                None => errors.push(TagSetError::UnknownTag { tag: tag.label }),
+            match vocabulary.by_canonical_label(tag.label()) {
+                None => errors.push(TagSetError::UnknownTag { tag: tag.label() }),
                 Some(id) if vocabulary.tag(id) != &tag => {
-                    errors.push(TagSetError::RedefinedTag { tag: tag.label });
+                    errors.push(TagSetError::RedefinedTag { tag: tag.label() });
                 }
                 Some(id) if explicit.contains(&id) => {
                     if !repeated.put(id.index()) {
-                        errors.push(TagSetError::RepeatedTag { tag: tag.label });
+                        errors.push(TagSetError::RepeatedTag { tag: tag.label() });
                     }
                 }
                 Some(id) => explicit.push(id),
@@ -111,8 +111,8 @@ impl TagSet {
                 .find(|&&other| other != tag && vocabulary.implies(other, tag))
             {
                 errors.push(TagSetError::RedundantTag {
-                    tag: vocabulary.tag(tag).label,
-                    implied_by: vocabulary.tag(narrower).label,
+                    tag: vocabulary.tag(tag).label(),
+                    implied_by: vocabulary.tag(narrower).label(),
                 });
             }
         }
@@ -126,13 +126,18 @@ impl TagSet {
                     .ones()
                     .any(|index| vocabulary.tag(TagId::new(index)).belongs_to(group))
             };
-            if group.cardinality.is_required() && !has_member() {
-                errors.push(TagSetError::MissingGroup { group: group.name });
+            if group.cardinality().is_required() && !has_member() {
+                errors.push(TagSetError::MissingGroup {
+                    group: group.name(),
+                });
             }
             if let Some([first, second]) = vocabulary.exclusive_conflict(&effective, group) {
                 errors.push(TagSetError::ExclusiveGroup {
-                    group: group.name,
-                    conflicting: [vocabulary.tag(first).label, vocabulary.tag(second).label],
+                    group: group.name(),
+                    conflicting: [
+                        vocabulary.tag(first).label(),
+                        vocabulary.tag(second).label(),
+                    ],
                 });
             }
         }
@@ -183,24 +188,12 @@ mod tests {
     use super::*;
     use crate::tag::{Cardinality, TagGroup};
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::AtLeastOne,
-    };
-    const CONSENSUS: TagGroup = TagGroup {
-        name: "Consensus",
-        cardinality: Cardinality::ExactlyOne,
-    };
-    const SCOPE: TagGroup = TagGroup {
-        name: "Scope",
-        cardinality: Cardinality::AtMostOne,
-    };
-    const FREE: TagGroup = TagGroup {
-        name: "Free",
-        cardinality: Cardinality::Any,
-    };
-    const VCS: Tag = Tag::new(&TOPIC, "vcs", "Version control.").aliases(&["version-control"]);
-    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").implies(&[VCS]);
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::AtLeastOne);
+    const CONSENSUS: TagGroup = TagGroup::new("Consensus", Cardinality::ExactlyOne);
+    const SCOPE: TagGroup = TagGroup::new("Scope", Cardinality::AtMostOne);
+    const FREE: TagGroup = TagGroup::new("Free", Cardinality::Any);
+    const VCS: Tag = Tag::new(&TOPIC, "vcs", "Version control.").with_aliases(&["version-control"]);
+    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").with_implies(&[VCS]);
     const TESTING: Tag = Tag::new(&TOPIC, "testing", "Testing.");
     const OPINIONATED: Tag = Tag::new(&CONSENSUS, "opinionated", "Opinionated.");
     const UNOPINIONATED: Tag = Tag::new(&CONSENSUS, "unopinionated", "Unopinionated.");
@@ -229,9 +222,9 @@ mod tests {
         let explicit_labels: Vec<_> = set
             .explicit()
             .iter()
-            .map(|&id| vocab.tag(id).label)
+            .map(|&id| vocab.tag(id).label())
             .collect();
-        let effective_labels: Vec<_> = set.effective().map(|id| vocab.tag(id).label).collect();
+        let effective_labels: Vec<_> = set.effective().map(|id| vocab.tag(id).label()).collect();
 
         assert_eq!(explicit_labels, ["tests-only", "jj", "opinionated"]);
         assert_eq!(effective_labels, ["jj", "opinionated", "tests-only", "vcs"]);
@@ -250,15 +243,15 @@ mod tests {
 
     #[rstest]
     #[case::unknown_tag(
-        &[JJ, OPINIONATED, Tag { label: "other", ..JJ }],
+        &[JJ, OPINIONATED, Tag::new(&TOPIC, "other", "Other.")],
         &["`other` is not a tag of the vocabulary"]
     )]
     #[case::unregistered_tag_sharing_alias_label_is_unknown_not_redefined(
-        &[JJ, OPINIONATED, Tag { label: "version-control", ..VCS }],
+        &[JJ, OPINIONATED, Tag::new(&TOPIC, "version-control", "Version control.")],
         &["`version-control` is not a tag of the vocabulary"]
     )]
     #[case::redefined_tag(
-        &[Tag { description: "Other.", ..JJ }, OPINIONATED],
+        &[Tag::new(&TOPIC, "jj", "Other.").with_implies(&[VCS]), OPINIONATED],
         &[
             "`jj` differs from the vocabulary's definition",
             "carries no tag of group `Topic`"

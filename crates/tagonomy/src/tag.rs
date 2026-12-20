@@ -42,42 +42,54 @@ impl Cardinality {
 /// selectors themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TagGroup {
+    name: &'static str,
+    cardinality: Cardinality,
+}
+
+impl TagGroup {
+    /// Creates a tag group named `name` with cardinality rule `cardinality`.
+    #[must_use]
+    pub const fn new(name: &'static str, cardinality: Cardinality) -> Self {
+        Self { name, cardinality }
+    }
+
     /// The group's display name, e.g. `Consensus`. Never a tag or selector.
-    pub name: &'static str,
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
     /// How many of the group's tags an item may carry.
-    pub cardinality: Cardinality,
+    #[must_use]
+    pub const fn cardinality(&self) -> Cardinality {
+        self.cardinality
+    }
 }
 
 /// A named tag that items can carry.
 ///
-/// A tag can imply broader tags via [`Tag::implies`], transitively: if `ebpf` implies `linux` and
-/// `linux` implies `unix`, then any item tagged `ebpf` automatically carries `linux` and `unix`
-/// too. A tag may imply more than one broader tag (for example, `ebpf` implying both `linux` and
-/// `kernel`).
+/// A tag can imply broader tags via [`Tag::with_implies`], transitively: if `ebpf` implies `linux`
+/// and `linux` implies `unix`, then any item tagged `ebpf` automatically carries `linux` and
+/// `unix` too. A tag may imply more than one broader tag (for example, `ebpf` implying both
+/// `linux` and `kernel`).
 ///
 /// Implication cycles fail to compile because tags are plain `const` values:
 ///
 /// ```compile_fail,E0391
 /// # use tagonomy::{Cardinality, Tag, TagGroup};
-/// const GROUP: TagGroup = TagGroup { name: "Group", cardinality: Cardinality::Any };
-/// const FIRST: Tag = Tag::new(&GROUP, "first", "First.").implies(&[SECOND]);
-/// const SECOND: Tag = Tag::new(&GROUP, "second", "Second.").implies(&[FIRST]);
+/// const GROUP: TagGroup = TagGroup::new("Group", Cardinality::Any);
+/// const FIRST: Tag = Tag::new(&GROUP, "first", "First.").with_implies(&[SECOND]);
+/// const SECOND: Tag = Tag::new(&GROUP, "second", "Second.").with_implies(&[FIRST]);
 /// # let _ = (FIRST, SECOND);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tag {
-    /// The canonical label: what users type and what is displayed.
-    pub label: &'static str,
-    /// The group the tag belongs to.
-    pub group: &'static TagGroup,
-    /// The broader tags this tag directly implies.
-    pub implies: &'static [Self],
-    /// Other labels that resolve to this tag. Only the canonical label is displayed.
-    pub aliases: &'static [&'static str],
-    /// One-line description.
-    pub description: &'static str,
-    /// What belongs under the tag and what does not.
-    pub scope_note: Option<&'static str>,
+    label: &'static str,
+    group: &'static TagGroup,
+    implies: &'static [Self],
+    aliases: &'static [&'static str],
+    description: &'static str,
+    scope_note: Option<&'static str>,
 }
 
 impl Tag {
@@ -100,23 +112,59 @@ impl Tag {
 
     /// Sets the broader tags this tag directly implies.
     #[must_use]
-    pub const fn implies(mut self, implies: &'static [Self]) -> Self {
+    pub const fn with_implies(mut self, implies: &'static [Self]) -> Self {
         self.implies = implies;
         self
     }
 
     /// Sets alternative labels that resolve to this tag (for example, `"bpf"` for `"ebpf"`).
     #[must_use]
-    pub const fn aliases(mut self, aliases: &'static [&'static str]) -> Self {
+    pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
         self.aliases = aliases;
         self
     }
 
     /// Sets a note explaining what belongs under this tag and what does not.
     #[must_use]
-    pub const fn scope_note(mut self, scope_note: &'static str) -> Self {
+    pub const fn with_scope_note(mut self, scope_note: &'static str) -> Self {
         self.scope_note = Some(scope_note);
         self
+    }
+
+    /// The canonical label: what users type and what is displayed.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// The group the tag belongs to.
+    #[must_use]
+    pub const fn group(&self) -> &'static TagGroup {
+        self.group
+    }
+
+    /// The broader tags this tag directly implies.
+    #[must_use]
+    pub const fn implies(&self) -> &'static [Self] {
+        self.implies
+    }
+
+    /// Alternative labels that resolve to this tag. Only the canonical label is displayed.
+    #[must_use]
+    pub const fn aliases(&self) -> &'static [&'static str] {
+        self.aliases
+    }
+
+    /// One-line description.
+    #[must_use]
+    pub const fn description(&self) -> &'static str {
+        self.description
+    }
+
+    /// What belongs under the tag and what does not.
+    #[must_use]
+    pub const fn scope_note(&self) -> Option<&'static str> {
+        self.scope_note
     }
 
     /// Whether the tag belongs to `group`.
@@ -132,14 +180,11 @@ mod tests {
 
     use super::*;
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::AtLeastOne,
-    };
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::AtLeastOne);
     const VCS: Tag = Tag::new(&TOPIC, "vcs", "Version control.")
-        .aliases(&["version-control"])
-        .scope_note("Generic VCS.");
-    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").implies(&[VCS]);
+        .with_aliases(&["version-control"])
+        .with_scope_note("Generic VCS.");
+    const JJ: Tag = Tag::new(&TOPIC, "jj", "Jujutsu.").with_implies(&[VCS]);
 
     #[rstest]
     #[case::identical("Topic", Cardinality::AtLeastOne, true)]
@@ -151,7 +196,7 @@ mod tests {
         #[case] cardinality: Cardinality,
         #[case] expected: bool,
     ) {
-        let group = TagGroup { name, cardinality };
+        let group = TagGroup::new(name, cardinality);
         assert_eq!(JJ.belongs_to(&group), expected);
     }
 
@@ -170,21 +215,29 @@ mod tests {
     }
 
     #[test]
-    fn builders_set_their_fields() {
+    fn group_getters_expose_name_and_cardinality() {
+        assert_eq!(TOPIC.name(), "Topic");
+        assert_eq!(TOPIC.cardinality(), Cardinality::AtLeastOne);
+    }
+
+    #[test]
+    fn builders_and_getters_round_trip_identity_and_docs() {
         let built = Tag::new(&TOPIC, "jj", "Jujutsu.")
-            .implies(&[VCS])
-            .aliases(&["jujutsu"])
-            .scope_note("Jujutsu only.");
-        assert_eq!(
-            built,
-            Tag {
-                label: "jj",
-                group: &TOPIC,
-                implies: &[VCS],
-                aliases: &["jujutsu"],
-                description: "Jujutsu.",
-                scope_note: Some("Jujutsu only."),
-            }
-        );
+            .with_implies(&[VCS])
+            .with_aliases(&["jujutsu"])
+            .with_scope_note("Jujutsu only.");
+        assert_eq!(built.label(), "jj");
+        assert_eq!(built.group(), &TOPIC);
+        assert_eq!(built.description(), "Jujutsu.");
+        assert_eq!(built.scope_note(), Some("Jujutsu only."));
+    }
+
+    #[test]
+    fn builders_and_getters_round_trip_edges_and_aliases() {
+        let built = Tag::new(&TOPIC, "jj", "Jujutsu.")
+            .with_implies(&[VCS])
+            .with_aliases(&["jujutsu"]);
+        assert_eq!(built.implies(), &[VCS]);
+        assert_eq!(built.aliases(), &["jujutsu"]);
     }
 }

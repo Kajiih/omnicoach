@@ -54,7 +54,7 @@ impl fmt::Display for TagConflictDisplay<'_> {
         write!(
             formatter,
             "`{}` cannot be both included and excluded",
-            self.vocabulary.tag(self.conflict.tag).label
+            self.vocabulary.tag(self.conflict.tag).label()
         )
     }
 }
@@ -390,18 +390,15 @@ mod tests {
     use super::*;
     use crate::tag::{Cardinality, Tag, TagGroup};
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::Any,
-    };
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::Any);
     const OS: Tag = Tag::new(&TOPIC, "os", "OS.");
-    const LINUX: Tag = Tag::new(&TOPIC, "linux", "Linux.").implies(&[OS]);
-    const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Kernel.").implies(&[OS]);
-    const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "eBPF.").implies(&[LINUX, KERNEL]);
-    const SUPER_EBPF: Tag = Tag::new(&TOPIC, "super-ebpf", "Super eBPF.").implies(&[EBPF]);
-    const SIBLING: Tag = Tag::new(&TOPIC, "sibling", "Sibling.").implies(&[OS]);
+    const LINUX: Tag = Tag::new(&TOPIC, "linux", "Linux.").with_implies(&[OS]);
+    const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Kernel.").with_implies(&[OS]);
+    const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "eBPF.").with_implies(&[LINUX, KERNEL]);
+    const SUPER_EBPF: Tag = Tag::new(&TOPIC, "super-ebpf", "Super eBPF.").with_implies(&[EBPF]);
+    const SIBLING: Tag = Tag::new(&TOPIC, "sibling", "Sibling.").with_implies(&[OS]);
     const SIBLING_CHILD: Tag =
-        Tag::new(&TOPIC, "sibling-child", "Sibling child.").implies(&[SIBLING]);
+        Tag::new(&TOPIC, "sibling-child", "Sibling child.").with_implies(&[SIBLING]);
     const OTHER: Tag = Tag::new(&TOPIC, "other", "Other.");
 
     fn vocabulary() -> Vocabulary {
@@ -590,16 +587,16 @@ mod tests {
         let root_slice: &'static [Tag] =
             Box::leak(vec![Tag::new(&TOPIC, "anime", "Root.")].into_boxed_slice());
         let branch_slice: &'static [Tag] = Box::leak(
-            vec![Tag::new(&TOPIC, "studio", "Branch.").implies(root_slice)].into_boxed_slice(),
+            vec![Tag::new(&TOPIC, "studio", "Branch.").with_implies(root_slice)].into_boxed_slice(),
         );
         let mut tags = vec![root_slice[0], branch_slice[0]];
         tags.extend((0..100).map(|index| {
             let label: &'static str = Box::leak(format!("studio-{index}").into_boxed_str());
-            Tag::new(&TOPIC, label, "Excluded leaf.").implies(branch_slice)
+            Tag::new(&TOPIC, label, "Excluded leaf.").with_implies(branch_slice)
         }));
         tags.extend((0..1_398).map(|index| {
             let label: &'static str = Box::leak(format!("title-{index}").into_boxed_str());
-            Tag::new(&TOPIC, label, "Included leaf.").implies(root_slice)
+            Tag::new(&TOPIC, label, "Included leaf.").with_implies(root_slice)
         }));
 
         let vocab = Vocabulary::new(tags.iter().copied()).unwrap();
@@ -657,7 +654,7 @@ mod tests {
             conflicts[0].display(&vocab).to_string(),
             format!(
                 "`{}` cannot be both included and excluded",
-                vocab.tag(conflicts[0].tag).label
+                vocab.tag(conflicts[0].tag).label()
             )
         );
         assert_eq!(

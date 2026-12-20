@@ -9,15 +9,15 @@
 //! ```
 //! use tagonomy::{Cardinality, Expr, Tag, TagGroup, TagSet, Vocabulary};
 //!
-//! const AREA: TagGroup = TagGroup { name: "Area", cardinality: Cardinality::AtLeastOne };
-//! const SPEED: TagGroup = TagGroup { name: "Speed", cardinality: Cardinality::ExactlyOne };
+//! const AREA: TagGroup = TagGroup::new("Area", Cardinality::AtLeastOne);
+//! const SPEED: TagGroup = TagGroup::new("Speed", Cardinality::ExactlyOne);
 //!
 //! const OS: Tag = Tag::new(&AREA, "os", "Operating-system behavior.");
-//! const LINUX: Tag = Tag::new(&AREA, "linux", "Linux.").implies(&[OS]);
-//! const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.").implies(&[OS]);
+//! const LINUX: Tag = Tag::new(&AREA, "linux", "Linux.").with_implies(&[OS]);
+//! const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.").with_implies(&[OS]);
 //! const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF programs.")
-//!     .implies(&[LINUX, KERNEL])
-//!     .aliases(&["bpf"]);
+//!     .with_implies(&[LINUX, KERNEL])
+//!     .with_aliases(&["bpf"]);
 //! const FAST: Tag = Tag::new(&SPEED, "fast", "Fast.");
 //! const SLOW: Tag = Tag::new(&SPEED, "slow", "Slow.");
 //!
@@ -45,13 +45,13 @@
 //! ```
 //! use tagonomy::{Cardinality, Catalog, Item, Reason, Selection, Tag, TagGroup, Verdict, Vocabulary};
 //!
-//! const AREA: TagGroup = TagGroup { name: "Area", cardinality: Cardinality::AtLeastOne };
-//! const SPEED: TagGroup = TagGroup { name: "Speed", cardinality: Cardinality::ExactlyOne };
+//! const AREA: TagGroup = TagGroup::new("Area", Cardinality::AtLeastOne);
+//! const SPEED: TagGroup = TagGroup::new("Speed", Cardinality::ExactlyOne);
 //!
 //! const OS: Tag = Tag::new(&AREA, "os", "Operating-system behavior.");
-//! const LINUX: Tag = Tag::new(&AREA, "linux", "Linux.").implies(&[OS]);
-//! const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.").implies(&[OS]);
-//! const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF programs.").implies(&[LINUX, KERNEL]);
+//! const LINUX: Tag = Tag::new(&AREA, "linux", "Linux.").with_implies(&[OS]);
+//! const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.").with_implies(&[OS]);
+//! const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF programs.").with_implies(&[LINUX, KERNEL]);
 //! const FAST: Tag = Tag::new(&SPEED, "fast", "Fast.");
 //! const SLOW: Tag = Tag::new(&SPEED, "slow", "Slow.");
 //!
@@ -97,7 +97,7 @@
 //! let chain: Vec<_> = vocabulary
 //!     .chain_through(source, tag)
 //!     .into_iter()
-//!     .map(|id| vocabulary.tag(id).label)
+//!     .map(|id| vocabulary.tag(id).label())
 //!     .collect();
 //! assert_eq!(chain, ["os", "kernel", "ebpf"]);
 //! ```

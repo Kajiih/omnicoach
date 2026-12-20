@@ -66,7 +66,7 @@ impl<T> fmt::Display for ConflictDisplay<'_, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self.conflict.selector {
             Selector::Item(item) => self.catalog.name(item),
-            Selector::Tag(tag) => self.catalog.vocabulary().tag(tag).label,
+            Selector::Tag(tag) => self.catalog.vocabulary().tag(tag).label(),
         };
         write!(formatter, "`{label}` cannot be both included and excluded")
     }
@@ -299,23 +299,17 @@ mod tests {
     use crate::tag::{Cardinality, Tag, TagGroup};
     use crate::vocabulary::Vocabulary;
 
-    const TOPIC: TagGroup = TagGroup {
-        name: "Topic",
-        cardinality: Cardinality::Any,
-    };
-    const CONSENSUS: TagGroup = TagGroup {
-        name: "Consensus",
-        cardinality: Cardinality::ExactlyOne,
-    };
+    const TOPIC: TagGroup = TagGroup::new("Topic", Cardinality::Any);
+    const CONSENSUS: TagGroup = TagGroup::new("Consensus", Cardinality::ExactlyOne);
     const PARENT: Tag = Tag::new(&TOPIC, "parent", "Parent.");
-    const CHILD: Tag = Tag::new(&TOPIC, "child", "Child.").implies(&[PARENT]);
-    const SIBLING: Tag = Tag::new(&TOPIC, "sibling", "Sibling.").implies(&[PARENT]);
+    const CHILD: Tag = Tag::new(&TOPIC, "child", "Child.").with_implies(&[PARENT]);
+    const SIBLING: Tag = Tag::new(&TOPIC, "sibling", "Sibling.").with_implies(&[PARENT]);
     const OTHER: Tag = Tag::new(&TOPIC, "other", "Other.");
     const OPINIONATED: Tag = Tag::new(&CONSENSUS, "opinionated", "Opinionated.");
     const OS: Tag = Tag::new(&TOPIC, "os", "OS.");
-    const LINUX: Tag = Tag::new(&TOPIC, "linux", "Linux.").implies(&[OS]);
-    const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Kernel.").implies(&[OS]);
-    const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "eBPF.").implies(&[LINUX, KERNEL]);
+    const LINUX: Tag = Tag::new(&TOPIC, "linux", "Linux.").with_implies(&[OS]);
+    const KERNEL: Tag = Tag::new(&TOPIC, "kernel", "Kernel.").with_implies(&[OS]);
+    const EBPF: Tag = Tag::new(&TOPIC, "ebpf", "eBPF.").with_implies(&[LINUX, KERNEL]);
 
     fn one_rule_catalog(tags: &[Tag]) -> Catalog {
         let vocabulary = Vocabulary::new(tags.iter().copied()).unwrap();
@@ -352,7 +346,7 @@ mod tests {
                 let labels: Vec<_> = vocabulary
                     .chain(source, tag)
                     .into_iter()
-                    .map(|id| vocabulary.tag(id).label)
+                    .map(|id| vocabulary.tag(id).label())
                     .collect();
                 labels.join(" > ")
             }

@@ -6,22 +6,13 @@ use strum::{EnumIter, EnumMessage, IntoStaticStr};
 use tagonomy::{Cardinality, Tag, TagGroup};
 
 /// The topic facet: a rule declares one or more topics.
-const TOPIC_GROUP: TagGroup = TagGroup {
-    name: "Topic",
-    cardinality: Cardinality::AtLeastOne,
-};
+const TOPIC_GROUP: TagGroup = TagGroup::new("Topic", Cardinality::AtLeastOne);
 
 /// The consensus facet: a rule declares exactly one value.
-const CONSENSUS_GROUP: TagGroup = TagGroup {
-    name: "Consensus",
-    cardinality: Cardinality::ExactlyOne,
-};
+const CONSENSUS_GROUP: TagGroup = TagGroup::new("Consensus", Cardinality::ExactlyOne);
 
 /// The impacted-quality facet: a rule declares exactly one value.
-const IMPACTED_QUALITY_GROUP: TagGroup = TagGroup {
-    name: "Impacted quality",
-    cardinality: Cardinality::ExactlyOne,
-};
+const IMPACTED_QUALITY_GROUP: TagGroup = TagGroup::new("Impacted quality", Cardinality::ExactlyOne);
 
 /// The subject of a rule: the only multi-valued, hierarchical facet.
 ///
@@ -56,7 +47,7 @@ impl Topic {
     #[must_use]
     pub const fn root(label: &'static str, doc: TopicDoc) -> Self {
         Self {
-            tag: Tag::new(&TOPIC_GROUP, label, doc.description).scope_note(doc.scope_note),
+            tag: Tag::new(&TOPIC_GROUP, label, doc.description).with_scope_note(doc.scope_note),
         }
     }
 
@@ -67,8 +58,8 @@ impl Topic {
     pub const fn sub(label: &'static str, parent: &'static Self, doc: TopicDoc) -> Self {
         Self {
             tag: Tag::new(&TOPIC_GROUP, label, doc.description)
-                .implies(core::slice::from_ref(&parent.tag))
-                .scope_note(doc.scope_note),
+                .with_implies(core::slice::from_ref(&parent.tag))
+                .with_scope_note(doc.scope_note),
         }
     }
 
@@ -81,7 +72,7 @@ impl Topic {
     #[must_use]
     pub const fn aliases(self, aliases: &'static [&'static str]) -> Self {
         Self {
-            tag: self.tag.aliases(aliases),
+            tag: self.tag.with_aliases(aliases),
         }
     }
 
@@ -94,13 +85,13 @@ impl Topic {
     /// The topic's canonical `kebab-case` label, e.g. `test-timing`.
     #[must_use]
     pub const fn label(self) -> &'static str {
-        self.tag.label
+        self.tag.label()
     }
 
     /// The broader topic, if any.
     #[must_use]
     pub const fn parent(self) -> Option<Self> {
-        match self.tag.implies {
+        match self.tag.implies() {
             [parent, ..] => Some(Self { tag: *parent }),
             [] => None,
         }
@@ -109,13 +100,13 @@ impl Topic {
     /// One-line description of the topic.
     #[must_use]
     pub const fn description(self) -> &'static str {
-        self.tag.description
+        self.tag.description()
     }
 
     /// What belongs under the topic and what does not.
     #[must_use]
     pub const fn scope_note(self) -> &'static str {
-        match self.tag.scope_note {
+        match self.tag.scope_note() {
             Some(note) => note,
             None => "",
         }
@@ -124,7 +115,7 @@ impl Topic {
     /// Other labels that select the same topic. Only the canonical label is ever displayed.
     #[must_use]
     pub const fn synonyms(self) -> &'static [&'static str] {
-        self.tag.aliases
+        self.tag.aliases()
     }
 }
 
@@ -583,6 +574,6 @@ mod tests {
         assert_eq!(Topic::JJ.description(), "Rules specific to Jujutsu.");
         assert!(Topic::JJ.scope_note().contains("Jujutsu"));
         assert_eq!(bare.scope_note(), "");
-        assert_ne!(Consensus::Opinionated.tag().description, "");
+        assert_ne!(Consensus::Opinionated.tag().description(), "");
     }
 }

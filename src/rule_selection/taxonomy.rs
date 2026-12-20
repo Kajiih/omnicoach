@@ -18,22 +18,13 @@ use crate::rule_declaration::{
 };
 
 /// The languages facet, derived from the languages a rule analyzes.
-const LANGUAGES_GROUP: TagGroup = TagGroup {
-    name: "Languages",
-    cardinality: Cardinality::Any,
-};
+const LANGUAGES_GROUP: TagGroup = TagGroup::new("Languages", Cardinality::Any);
 
 /// The analyzed-input facet, derived from the rule's registry.
-const INPUT_GROUP: TagGroup = TagGroup {
-    name: "Analyzed input",
-    cardinality: Cardinality::ExactlyOne,
-};
+const INPUT_GROUP: TagGroup = TagGroup::new("Analyzed input", Cardinality::ExactlyOne);
 
 /// The file-scope facet, derived from the rule's file target.
-const FILE_SCOPE_GROUP: TagGroup = TagGroup {
-    name: "File scope",
-    cardinality: Cardinality::AtMostOne,
-};
+const FILE_SCOPE_GROUP: TagGroup = TagGroup::new("File scope", Cardinality::AtMostOne);
 
 const PYTHON: Tag = Tag::new(&LANGUAGES_GROUP, "python", "Supports Python sources.");
 const RUST: Tag = Tag::new(&LANGUAGES_GROUP, "rust", "Supports Rust sources.");
@@ -116,11 +107,11 @@ impl RegisteredRule {
     #[must_use]
     pub(crate) fn language_or_input_labels(&self) -> Vec<&'static str> {
         if self.languages.is_empty() {
-            vec![input_tag(self.input).label]
+            vec![input_tag(self.input).label()]
         } else {
             self.languages
                 .iter()
-                .map(|&language| language_tag(language).label)
+                .map(|&language| language_tag(language).label())
                 .collect()
         }
     }
@@ -134,7 +125,7 @@ impl RegisteredRule {
             .groups()
             .filter_map(|group| {
                 let chains = facet_chains_in(vocabulary, tags, group);
-                (!chains.is_empty()).then_some((group.name, chains))
+                (!chains.is_empty()).then_some((group.name(), chains))
             })
             .collect()
     }
@@ -150,7 +141,7 @@ pub fn registered_topics() -> Vec<Topic> {
         vocabulary
             .root_chain(id)
             .into_iter()
-            .map(|step| vocabulary.tag(step).label)
+            .map(|step| vocabulary.tag(step).label())
             .collect::<Vec<_>>()
     });
     topics
@@ -210,7 +201,7 @@ pub fn find_architecture_check(label: &str) -> Option<ArchitectureCheck> {
 pub(super) fn selector_label<T>(catalog: &Catalog<T>, selector: Selector) -> &'static str {
     match selector {
         Selector::Item(item) => catalog.name(item),
-        Selector::Tag(tag) => catalog.vocabulary().tag(tag).label,
+        Selector::Tag(tag) => catalog.vocabulary().tag(tag).label(),
     }
 }
 
@@ -219,7 +210,7 @@ pub(super) fn group_values(group: &TagGroup) -> String {
     let vocabulary = CATALOG.vocabulary();
     let labels: Vec<_> = vocabulary
         .members(group)
-        .map(|id| vocabulary.tag(id).label)
+        .map(|id| vocabulary.tag(id).label())
         .collect();
     labels.join(", ")
 }
@@ -248,7 +239,7 @@ fn facet_chains_in(
             vocabulary
                 .root_chain(tag)
                 .into_iter()
-                .map(|step| vocabulary.tag(step).label)
+                .map(|step| vocabulary.tag(step).label())
                 .collect()
         })
         .collect()
@@ -280,7 +271,7 @@ fn build_rule_catalog(
         .flat_map(|topic| std::iter::successors(Some(topic), |current| current.parent()))
         .map(Topic::tag)
         .collect();
-    topics.sort_by_key(|topic| topic.label);
+    topics.sort_by_key(Tag::label);
     topics.dedup();
     let tags = topics
         .into_iter()
@@ -403,7 +394,7 @@ mod tests {
         let vocabulary = CATALOG.vocabulary();
         let empty: Vec<_> = CATALOG
             .unused_tags()
-            .map(|tag| vocabulary.tag(tag).label)
+            .map(|tag| vocabulary.tag(tag).label())
             .collect();
         assert!(empty.is_empty(), "no rule carries {empty:?}: remove them");
     }
@@ -442,7 +433,7 @@ mod tests {
     #[test]
     fn code_rules_and_only_code_rules_have_a_language() {
         let vocabulary = CATALOG.vocabulary();
-        let code = vocabulary.id(CODE.label).unwrap();
+        let code = vocabulary.id(CODE.label()).unwrap();
         // omni:ignore[logic-in-tests] -- verifies language facet invariant across all registered rules
         for item in CATALOG.items() {
             let has_language = vocabulary
