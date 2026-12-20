@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::tag::TagGroup;
 use crate::tag_set::TagSet;
-use crate::vocabulary::{TagId, TagLookupError, Vocabulary};
+use crate::vocabulary::{GroupPolicy, TagId, TagLookupError, Vocabulary};
 
 /// A boolean filter expression over a [`TagSet`], combining tags with `AND`, `OR`, and `NOT`.
 ///
@@ -171,7 +171,10 @@ impl Expr {
     /// tag under `vocabulary`.
     ///
     /// Negations are pushed inward first (for example, `!(fast & slow)` becomes `!fast | !slow`)
-    /// so negated expressions receive the same warnings as positive ones.
+    /// so negated expressions receive the same warnings as positive ones. Required-group checks
+    /// ([`ContradictionKind::RequiredGroup`] and [`TautologyKind::RequiredGroup`]) apply only to
+    /// [`GroupPolicy::Sealed`] required groups so warnings remain invariant under
+    /// [`Vocabulary::extend`].
     ///
     /// # Panics
     ///
@@ -184,6 +187,22 @@ impl Expr {
             normalized => {
                 let mut warnings = Vec::new();
                 lint_nnf(&normalized, vocabulary, &mut warnings);
+                if let Some(literal) = extract_literal(&normalized)
+                    && literal.scope == Scope::Effective
+                {
+                    for group in exhausted_required_groups(&[literal.tag], vocabulary) {
+                        warnings.push(match literal.polarity {
+                            Polarity::Positive => {
+                                ExprWarning::Tautology(TautologyKind::RequiredGroup { group })
+                            }
+                            Polarity::Negative => {
+                                ExprWarning::Contradiction(ContradictionKind::RequiredGroup {
+                                    group,
+                                })
+                            }
+                        });
+                    }
+                }
                 warnings
             }
         }
@@ -384,11 +403,11 @@ impl TagRef {
 /// A query-hygiene warning reported by [`Expr::lint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExprWarning {
-    /// An `AND` clause (or [`Expr::None`]) can never match any valid [`TagSet`] (for example,
-    /// `ebpf & !os` or `fast & slow`).
+    /// A clause or literal (or [`Expr::None`]) can never match any valid [`TagSet`] (for example,
+    /// `ebpf & !os`, `fast & slow`, or `!fast & !slow`).
     Contradiction(ContradictionKind),
-    /// An `OR` clause (or [`Expr::All`]) matches every valid [`TagSet`] (for example,
-    /// `os | !ebpf` or `!fast | !slow`).
+    /// A clause or literal (or [`Expr::All`]) matches every valid [`TagSet`] (for example,
+    /// `os | !ebpf`, `!fast | !slow`, or `fast | slow`).
     Tautology(TautologyKind),
     /// A tag in an `AND` or `OR` clause is already covered by another tag in the same clause (for
     /// example, `os` in `linux & os`, `linux` in `os | linux`, or `!=os` in `!os & !=os`).
@@ -429,33 +448,57 @@ pub struct ExprWarningDisplay<'a> {
 
 impl fmt::Display for ExprWarningDisplay<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let lit = |tag_ref, negated| LiteralDisplay {
-            tag_ref,
-            negated,
-            vocabulary: self.vocabulary,
-        };
         match self.warning {
-            ExprWarning::Contradiction(ContradictionKind::ConstantNone) => {
+            ExprWarning::Contradiction(kind) => self.fmt_contradiction(kind, formatter),
+            ExprWarning::Tautology(kind) => self.fmt_tautology(kind, formatter),
+            ExprWarning::Redundant {
+                redundant,
+                covered_by,
+                negated,
+            } => {
+                let red = self.literal(redundant, negated);
+                if redundant == covered_by {
+                    write!(formatter, "`{red}` is repeated")
+                } else {
+                    let cov = self.literal(covered_by, negated);
+                    write!(
+                        formatter,
+                        "`{red}` is redundant because `{cov}` already covers it"
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl<'a> ExprWarningDisplay<'a> {
+    fn fmt_contradiction(
+        &self,
+        kind: ContradictionKind,
+        formatter: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match kind {
+            ContradictionKind::ConstantNone => {
                 formatter.write_str("expression never matches (<none>)")
             }
-            ExprWarning::Contradiction(ContradictionKind::ImpliesNegated { positive, negated }) => {
-                let pos = lit(positive, false);
-                let neg = lit(negated, true);
+            ContradictionKind::ImpliesNegated { positive, negated } => {
+                let pos = self.literal(positive, false);
+                let neg = self.literal(negated, true);
                 if positive == negated {
                     write!(formatter, "`{pos}` and `{neg}` cannot both hold")
                 } else {
-                    let neg_plain = lit(negated, false);
+                    let neg_plain = self.literal(negated, false);
                     write!(
                         formatter,
                         "`{pos}` implies `{neg_plain}`, so `{pos}` and `{neg}` cannot both hold"
                     )
                 }
             }
-            ExprWarning::Contradiction(ContradictionKind::Antichain {
+            ContradictionKind::Antichain {
                 narrower,
                 explicit_broader,
-            }) => {
-                let narrow = lit(narrower, false);
+            } => {
+                let narrow = self.literal(narrower, false);
                 let broader = self.vocabulary.info(explicit_broader).label;
                 write!(
                     formatter,
@@ -463,38 +506,50 @@ impl fmt::Display for ExprWarningDisplay<'_> {
                      hold"
                 )
             }
-            ExprWarning::Contradiction(ContradictionKind::ExclusiveGroup {
+            ContradictionKind::ExclusiveGroup {
                 group,
                 conflicting: [first, second],
-            }) => write!(
+            } => write!(
                 formatter,
                 "`{}` and `{}` cannot both hold in exclusive group `{}`",
                 self.vocabulary.info(first).label,
                 self.vocabulary.info(second).label,
                 group.name()
             ),
-            ExprWarning::Tautology(TautologyKind::ConstantAll) => {
-                formatter.write_str("expression always matches (<all>)")
-            }
-            ExprWarning::Tautology(TautologyKind::ImpliesNegated { positive, negated }) => {
-                let pos = lit(positive, false);
-                let neg = lit(negated, true);
+            ContradictionKind::RequiredGroup { group } => write!(
+                formatter,
+                "every tag in required group `{}` is excluded",
+                group.name()
+            ),
+        }
+    }
+
+    fn fmt_tautology(
+        &self,
+        kind: TautologyKind,
+        formatter: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match kind {
+            TautologyKind::ConstantAll => formatter.write_str("expression always matches (<all>)"),
+            TautologyKind::ImpliesNegated { positive, negated } => {
+                let pos = self.literal(positive, false);
+                let neg = self.literal(negated, true);
                 if positive == negated {
                     write!(formatter, "`{pos}` or `{neg}` always holds")
                 } else {
-                    let neg_plain = lit(negated, false);
+                    let neg_plain = self.literal(negated, false);
                     write!(
                         formatter,
                         "`{neg_plain}` implies `{pos}`, so `{pos}` or `{neg}` always holds"
                     )
                 }
             }
-            ExprWarning::Tautology(TautologyKind::Antichain {
+            TautologyKind::Antichain {
                 narrower,
                 explicit_broader,
-            }) => {
-                let narrow = lit(narrower, false);
-                let neg_narrow = lit(narrower, true);
+            } => {
+                let narrow = self.literal(narrower, false);
+                let neg_narrow = self.literal(narrower, true);
                 let broader = self.vocabulary.info(explicit_broader).label;
                 write!(
                     formatter,
@@ -502,32 +557,29 @@ impl fmt::Display for ExprWarningDisplay<'_> {
                      holds"
                 )
             }
-            ExprWarning::Tautology(TautologyKind::ExclusiveGroup {
+            TautologyKind::ExclusiveGroup {
                 group,
                 conflicting: [first, second],
-            }) => write!(
+            } => write!(
                 formatter,
                 "`!{}` or `!{}` always holds because exclusive group `{}` forbids both",
                 self.vocabulary.info(first).label,
                 self.vocabulary.info(second).label,
                 group.name()
             ),
-            ExprWarning::Redundant {
-                redundant,
-                covered_by,
-                negated,
-            } => {
-                let red = lit(redundant, negated);
-                if redundant == covered_by {
-                    write!(formatter, "`{red}` is repeated")
-                } else {
-                    let cov = lit(covered_by, negated);
-                    write!(
-                        formatter,
-                        "`{red}` is redundant because `{cov}` already covers it"
-                    )
-                }
-            }
+            TautologyKind::RequiredGroup { group } => write!(
+                formatter,
+                "every tag in required group `{}` is covered",
+                group.name()
+            ),
+        }
+    }
+
+    const fn literal(&self, tag_ref: TagRef, negated: bool) -> LiteralDisplay<'a> {
+        LiteralDisplay {
+            tag_ref,
+            negated,
+            vocabulary: self.vocabulary,
         }
     }
 }
@@ -551,7 +603,7 @@ impl fmt::Display for LiteralDisplay<'_> {
     }
 }
 
-/// Why an `AND` clause in an [`Expr`] can never match any valid [`TagSet`].
+/// Why an `AND` clause (or literal) in an [`Expr`] can never match any valid [`TagSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContradictionKind {
     /// [`Expr::None`] (or `!Expr::All`) appeared in an `AND` clause or as the whole query.
@@ -581,6 +633,12 @@ pub enum ContradictionKind {
         /// Two conflicting tags in `group`.
         conflicting: [TagId; 2],
     },
+    /// Effective negations exclude every tag of a [`GroupPolicy::Sealed`] required group (for
+    /// example, `!fast & !slow`).
+    RequiredGroup {
+        /// The sealed required group whose members are all excluded.
+        group: &'static TagGroup,
+    },
 }
 
 impl ContradictionKind {
@@ -601,11 +659,12 @@ impl ContradictionKind {
             Self::ExclusiveGroup { group, conflicting } => {
                 TautologyKind::ExclusiveGroup { group, conflicting }
             }
+            Self::RequiredGroup { group } => TautologyKind::RequiredGroup { group },
         }
     }
 }
 
-/// Why an `OR` clause in an [`Expr`] matches every valid [`TagSet`].
+/// Why an `OR` clause (or literal) in an [`Expr`] matches every valid [`TagSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TautologyKind {
     /// [`Expr::All`] (or `!Expr::None`) appeared in an `OR` clause or as the whole query.
@@ -635,6 +694,12 @@ pub enum TautologyKind {
         group: &'static TagGroup,
         /// Two conflicting tags in `group`.
         conflicting: [TagId; 2],
+    },
+    /// Effective positive tags cover every tag of a [`GroupPolicy::Sealed`] required group (for
+    /// example, `fast | slow`).
+    RequiredGroup {
+        /// The sealed required group whose members are all covered.
+        group: &'static TagGroup,
     },
 }
 
@@ -956,13 +1021,15 @@ fn lint_clause(
     vocabulary: &Vocabulary,
     warnings: &mut Vec<ExprWarning>,
 ) {
-    let mut clause_warnings = Vec::new();
+    let mut findings = Vec::new();
     let absorbing = match mode {
         ClauseMode::Conjunction => Expr::None,
         ClauseMode::Disjunction => Expr::All,
     };
     if children.contains(&absorbing) {
-        clause_warnings.push(ExprWarning::Contradiction(ContradictionKind::ConstantNone));
+        findings.push(ClauseFinding::Contradiction(
+            ContradictionKind::ConstantNone,
+        ));
     }
     let literals: Vec<Literal> = match mode {
         ClauseMode::Conjunction => children.iter().filter_map(extract_literal).collect(),
@@ -972,25 +1039,55 @@ fn lint_clause(
             .map(Literal::negated)
             .collect(),
     };
-    analyze_conjunction(&literals, vocabulary, &mut clause_warnings);
-    match mode {
-        ClauseMode::Conjunction => warnings.extend(clause_warnings),
-        ClauseMode::Disjunction => {
-            warnings.extend(clause_warnings.into_iter().map(|warning| match warning {
-                ExprWarning::Contradiction(kind) => ExprWarning::Tautology(kind.into_tautology()),
-                ExprWarning::Redundant {
-                    redundant,
-                    covered_by,
-                    negated,
-                } => ExprWarning::Redundant {
-                    redundant,
-                    covered_by,
-                    negated: !negated,
-                },
-                ExprWarning::Tautology(kind) => ExprWarning::Tautology(kind),
-            }));
+    analyze_conjunction(&literals, vocabulary, &mut findings);
+    warnings.extend(findings.into_iter().map(|finding| match (mode, finding) {
+        (ClauseMode::Conjunction, ClauseFinding::Contradiction(kind)) => {
+            ExprWarning::Contradiction(kind)
         }
-    }
+        (ClauseMode::Disjunction, ClauseFinding::Contradiction(kind)) => {
+            ExprWarning::Tautology(kind.into_tautology())
+        }
+        (ClauseMode::Conjunction, ClauseFinding::TrivialLiteralGroup(group)) => {
+            ExprWarning::Tautology(TautologyKind::RequiredGroup { group })
+        }
+        (ClauseMode::Disjunction, ClauseFinding::TrivialLiteralGroup(group)) => {
+            ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group })
+        }
+        (
+            ClauseMode::Conjunction,
+            ClauseFinding::Redundant {
+                redundant,
+                covered_by,
+                negated,
+            },
+        ) => ExprWarning::Redundant {
+            redundant,
+            covered_by,
+            negated,
+        },
+        (
+            ClauseMode::Disjunction,
+            ClauseFinding::Redundant {
+                redundant,
+                covered_by,
+                negated,
+            },
+        ) => ExprWarning::Redundant {
+            redundant,
+            covered_by,
+            negated: !negated,
+        },
+    }));
+}
+
+enum ClauseFinding {
+    Contradiction(ContradictionKind),
+    TrivialLiteralGroup(&'static TagGroup),
+    Redundant {
+        redundant: TagRef,
+        covered_by: TagRef,
+        negated: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,7 +1160,7 @@ fn extract_literal(expression: &Expr) -> Option<Literal> {
 fn analyze_conjunction(
     literals: &[Literal],
     vocabulary: &Vocabulary,
-    warnings: &mut Vec<ExprWarning>,
+    findings: &mut Vec<ClauseFinding>,
 ) {
     for &first in literals {
         if first.polarity != Polarity::Positive {
@@ -1074,7 +1171,7 @@ fn analyze_conjunction(
                 (Polarity::Negative, Scope::Effective)
                     if vocabulary.implies(first.tag, second.tag) =>
                 {
-                    warnings.push(ExprWarning::Contradiction(
+                    findings.push(ClauseFinding::Contradiction(
                         ContradictionKind::ImpliesNegated {
                             positive: first.tag_ref(),
                             negated: second.tag_ref(),
@@ -1084,7 +1181,7 @@ fn analyze_conjunction(
                 (Polarity::Negative, Scope::Explicit)
                     if first.scope == Scope::Explicit && first.tag == second.tag =>
                 {
-                    warnings.push(ExprWarning::Contradiction(
+                    findings.push(ClauseFinding::Contradiction(
                         ContradictionKind::ImpliesNegated {
                             positive: first.tag_ref(),
                             negated: second.tag_ref(),
@@ -1094,7 +1191,7 @@ fn analyze_conjunction(
                 (Polarity::Positive, Scope::Explicit)
                     if first.tag != second.tag && vocabulary.implies(first.tag, second.tag) =>
                 {
-                    warnings.push(ExprWarning::Contradiction(ContradictionKind::Antichain {
+                    findings.push(ClauseFinding::Contradiction(ContradictionKind::Antichain {
                         narrower: first.tag_ref(),
                         explicit_broader: second.tag,
                     }));
@@ -1112,26 +1209,77 @@ fn analyze_conjunction(
     }
     for group in vocabulary.groups() {
         if let Some(conflicting) = vocabulary.exclusive_conflict(&positive_closure, group) {
-            warnings.push(ExprWarning::Contradiction(
+            findings.push(ClauseFinding::Contradiction(
                 ContradictionKind::ExclusiveGroup { group, conflicting },
             ));
         }
     }
 
-    collect_redundancies(literals, vocabulary, warnings);
+    let negated_effective: Vec<TagId> = literals
+        .iter()
+        .filter(|literal| {
+            literal.polarity == Polarity::Negative && literal.scope == Scope::Effective
+        })
+        .map(|literal| literal.tag)
+        .collect();
+    let clause_exhausted = exhausted_required_groups(&negated_effective, vocabulary);
+    for &group in &clause_exhausted {
+        findings.push(ClauseFinding::Contradiction(
+            ContradictionKind::RequiredGroup { group },
+        ));
+    }
+
+    let mut trivial_groups = Vec::new();
+    for &literal in literals {
+        if literal.polarity == Polarity::Positive && literal.scope == Scope::Effective {
+            for group in exhausted_required_groups(&[literal.tag], vocabulary) {
+                if !clause_exhausted.contains(&group) && !trivial_groups.contains(&group) {
+                    trivial_groups.push(group);
+                    findings.push(ClauseFinding::TrivialLiteralGroup(group));
+                }
+            }
+        }
+    }
+
+    collect_redundancies(literals, vocabulary, findings);
 }
 
-/// Emits at most one [`ExprWarning::Redundant`] per literal position.
+/// Sealed required groups whose every member implies at least one tag in `covering`.
+fn exhausted_required_groups(
+    covering: &[TagId],
+    vocabulary: &Vocabulary,
+) -> Vec<&'static TagGroup> {
+    if covering.is_empty() {
+        return Vec::new();
+    }
+    let mut covered = FixedBitSet::with_capacity(vocabulary.tags().len());
+    for &tag in covering {
+        covered.insert(tag.index());
+        covered.union_with(vocabulary.strict_narrower(tag));
+    }
+    vocabulary
+        .groups()
+        .filter(|group| {
+            group.cardinality().is_required()
+                && vocabulary.group_policy(group) == Some(GroupPolicy::Sealed)
+                && vocabulary
+                    .members(group)
+                    .all(|member| covered.contains(member.index()))
+        })
+        .collect()
+}
+
+/// Emits at most one [`ClauseFinding::Redundant`] per literal position.
 fn collect_redundancies(
     literals: &[Literal],
     vocabulary: &Vocabulary,
-    warnings: &mut Vec<ExprWarning>,
+    findings: &mut Vec<ClauseFinding>,
 ) {
     for (position, &candidate) in literals.iter().enumerate() {
         let negated = candidate.polarity == Polarity::Negative;
         if literals[..position].contains(&candidate) {
             let tag_ref = candidate.tag_ref();
-            warnings.push(ExprWarning::Redundant {
+            findings.push(ClauseFinding::Redundant {
                 redundant: tag_ref,
                 covered_by: tag_ref,
                 negated,
@@ -1149,7 +1297,7 @@ fn collect_redundancies(
             covered.then(|| other.tag_ref())
         });
         if let Some(covered_by) = subsuming {
-            warnings.push(ExprWarning::Redundant {
+            findings.push(ClauseFinding::Redundant {
                 redundant: candidate.tag_ref(),
                 covered_by,
                 negated,
@@ -1652,6 +1800,10 @@ mod tests {
         |vocab: &Vocabulary| Expr::parse(vocab, "fast & slow").unwrap(),
         &["`fast` and `slow` cannot both hold in exclusive group `Speed`"]
     )]
+    #[case::contradiction_required_group(
+        |vocab: &Vocabulary| Expr::parse(vocab, "!fast & !slow").unwrap(),
+        &["every tag in required group `Speed` is excluded"]
+    )]
     #[case::tautology_same_explicit(
         |vocab: &Vocabulary| Expr::parse(vocab, "=unix | !=unix").unwrap(),
         &["`=unix` or `!=unix` always holds"]
@@ -1667,6 +1819,10 @@ mod tests {
     #[case::tautology_exclusive_group(
         |vocab: &Vocabulary| Expr::parse(vocab, "!(fast & slow)").unwrap(),
         &["`!fast` or `!slow` always holds because exclusive group `Speed` forbids both"]
+    )]
+    #[case::tautology_required_group(
+        |vocab: &Vocabulary| Expr::parse(vocab, "fast | slow").unwrap(),
+        &["every tag in required group `Speed` is covered"]
     )]
     fn warning_display_formats_every_contradiction_and_tautology_kind(
         #[case] build: fn(&Vocabulary) -> Expr,
@@ -1694,6 +1850,189 @@ mod tests {
         assert_eq!(
             display.to_string(),
             "`fast` and `slow` cannot both hold in exclusive group `Speed`"
+        );
+    }
+
+    #[rstest]
+    #[case::flat_required_contradiction("!fast & !slow", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &SPEED })])]
+    #[case::flat_required_de_morgan_contradiction("!(fast | slow)", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &SPEED })])]
+    #[case::hierarchical_required_contradiction("!kernel & !userspace", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA })])]
+    #[case::flat_required_tautology("fast | slow", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &SPEED })])]
+    #[case::flat_required_de_morgan_tautology("!(!fast & !slow)", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &SPEED })])]
+    #[case::hierarchical_required_tautology("kernel | userspace", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA })])]
+    #[case::child_does_not_cover_uncovered_parent_contradiction("!ebpf & !userspace", &[])]
+    #[case::child_does_not_cover_uncovered_parent_tautology("ebpf | userspace", &[])]
+    #[case::nested_contradiction_in_disjunction("(!fast & !slow) | linux", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &SPEED })])]
+    #[case::nested_tautology_in_conjunction("(fast | slow) & linux", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &SPEED })])]
+    #[case::explicit_negations_do_not_exhaust_required_group("!=fast & !=slow", &[])]
+    #[case::explicit_positives_do_not_cover_required_group("=fast | =slow", &[])]
+    #[case::mixed_explicit_and_effective_do_not_cover_required_group("=fast | slow", &[])]
+    #[case::optional_group_is_never_exhausted("!unix & !windows", &[])]
+    #[case::optional_group_disjunction_is_not_tautology("unix | windows", &[])]
+    fn lint_detects_sealed_required_group_exhaustion_and_preserves_explicit_soundness(
+        #[case] query: &str,
+        #[case] expected: &[ExprWarning],
+    ) {
+        let vocab = vocabulary();
+        let warnings = Expr::parse(&vocab, query).unwrap().lint(&vocab);
+        assert_eq!(warnings, expected);
+    }
+
+    #[rstest]
+    #[case::top_level_positive("kernel", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA })])]
+    #[case::top_level_negative("!kernel", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA })])]
+    #[case::top_level_explicit_positive("=kernel", &[])]
+    #[case::top_level_explicit_negative("!=kernel", &[])]
+    #[case::nested_positive_in_conjunction("kernel & fast", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA })])]
+    #[case::nested_negative_in_disjunction("!kernel | !fast", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA })])]
+    #[case::de_morgan_negated_conjunction("!(kernel & fast)", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA })])]
+    #[case::de_morgan_negated_disjunction("!(!kernel | !fast)", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA })])]
+    #[case::strictly_narrower_child_does_not_cover_parent("ebpf", &[])]
+    #[case::strictly_narrower_child_negation_leaves_parent("!ebpf", &[])]
+    #[case::nested_explicit_in_conjunction("=kernel & fast", &[])]
+    #[case::nested_explicit_in_disjunction("!=kernel | !fast", &[])]
+    fn lint_handles_single_root_required_groups_compositionally(
+        #[case] query: &str,
+        #[case] expected: &[ExprWarning],
+    ) {
+        let vocab = Vocabulary::new([EBPF, FAST, SLOW]).unwrap();
+        let warnings = Expr::parse(&vocab, query).unwrap().lint(&vocab);
+        assert_eq!(warnings, expected);
+    }
+
+    #[rstest]
+    #[case::cross_group_parent_covers_required_group("unix", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA })])]
+    #[case::cross_group_parent_negated_excludes_required_group("!unix", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA })])]
+    fn lint_detects_required_group_exhaustion_through_cross_group_parent(
+        #[case] query: &str,
+        #[case] expected: &[ExprWarning],
+    ) {
+        const UNIX_KERNEL: Tag =
+            Tag::new(&AREA, "unix-kernel", "Unix kernel.").with_implies(&[LINUX]);
+        const UNIX_DRIVER: Tag =
+            Tag::new(&AREA, "unix-driver", "Unix driver.").with_implies(&[UNIX]);
+        let vocab = Vocabulary::new([UNIX_KERNEL, UNIX_DRIVER, WINDOWS, FAST, SLOW]).unwrap();
+        let warnings = Expr::parse(&vocab, query).unwrap().lint(&vocab);
+        assert_eq!(warnings, expected);
+    }
+
+    #[test]
+    fn lint_detects_required_group_exhaustion_across_multiple_cross_group_parents() {
+        const LINUX_MOD: Tag = Tag::new(&AREA, "linux-mod", "Linux module.").with_implies(&[LINUX]);
+        const WIN_MOD: Tag = Tag::new(&AREA, "win-mod", "Windows module.").with_implies(&[WINDOWS]);
+        let vocab = Vocabulary::new([LINUX_MOD, WIN_MOD, FAST, SLOW]).unwrap();
+
+        assert_eq!(
+            Expr::parse(&vocab, "!linux & !windows")
+                .unwrap()
+                .lint(&vocab),
+            [ExprWarning::Contradiction(
+                ContradictionKind::RequiredGroup { group: &AREA }
+            )]
+        );
+        assert_eq!(Expr::parse(&vocab, "!linux").unwrap().lint(&vocab), []);
+    }
+
+    #[test]
+    fn lint_deduplicates_single_root_required_group_warnings_in_clauses() {
+        let vocab = Vocabulary::new([EBPF, FAST, SLOW]).unwrap();
+        let kernel = vocab.id("kernel").unwrap();
+
+        assert_eq!(
+            Expr::parse(&vocab, "kernel & kernel").unwrap().lint(&vocab),
+            [
+                ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA }),
+                ExprWarning::Redundant {
+                    redundant: TagRef::effective(kernel),
+                    covered_by: TagRef::effective(kernel),
+                    negated: false,
+                },
+            ]
+        );
+        assert_eq!(
+            Expr::parse(&vocab, "kernel & !kernel")
+                .unwrap()
+                .lint(&vocab),
+            [
+                ExprWarning::Contradiction(ContradictionKind::ImpliesNegated {
+                    positive: TagRef::effective(kernel),
+                    negated: TagRef::effective(kernel),
+                }),
+                ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &AREA }),
+            ]
+        );
+        assert_eq!(
+            Expr::parse(&vocab, "kernel | !kernel")
+                .unwrap()
+                .lint(&vocab),
+            [
+                ExprWarning::Tautology(TautologyKind::ImpliesNegated {
+                    positive: TagRef::effective(kernel),
+                    negated: TagRef::effective(kernel),
+                }),
+                ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &AREA }),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::empty_open_required_group_single_negation("!fast")]
+    #[case::single_open_tag_positive("proj-a")]
+    #[case::single_open_tag_negative("!proj-a")]
+    #[case::single_open_tag_in_conjunction("proj-a & fast")]
+    #[case::all_open_tags_excluded("!proj-b & !proj-c")]
+    #[case::all_open_tags_covered("proj-b | proj-c")]
+    #[case::sealed_tags_in_opened_required_group_excluded("!fast & !slow")]
+    #[case::sealed_tags_in_opened_required_group_covered("fast | slow")]
+    fn lint_skips_required_group_checks_on_open_groups_for_extend_monotonicity(
+        #[case] query: &str,
+    ) {
+        use crate::vocabulary::{OpenTagSpec, VocabularyBuilder};
+
+        const EMPTY_OPEN_REQ: TagGroup = TagGroup::new("EmptyProject", Cardinality::AtLeastOne);
+        const ONE_OPEN_REQ: TagGroup = TagGroup::new("SingleProject", Cardinality::ExactlyOne);
+        const TWO_OPEN_REQ: TagGroup = TagGroup::new("MultiProject", Cardinality::AtLeastOne);
+
+        let vocab = VocabularyBuilder::from_sealed([EBPF, USERSPACE, FAST, SLOW])
+            .open_group(&SPEED)
+            .open_group(&EMPTY_OPEN_REQ)
+            .open_group(&ONE_OPEN_REQ)
+            .open_group(&TWO_OPEN_REQ)
+            .add_tags([
+                OpenTagSpec::new(&ONE_OPEN_REQ, "proj-a", "Project A."),
+                OpenTagSpec::new(&TWO_OPEN_REQ, "proj-b", "Project B."),
+                OpenTagSpec::new(&TWO_OPEN_REQ, "proj-c", "Project C."),
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(Expr::parse(&vocab, query).unwrap().lint(&vocab), []);
+    }
+
+    #[rstest]
+    #[case::contradiction("!fast & !slow", &[ExprWarning::Contradiction(ContradictionKind::RequiredGroup { group: &SPEED })])]
+    #[case::tautology("fast | slow", &[ExprWarning::Tautology(TautologyKind::RequiredGroup { group: &SPEED })])]
+    fn lint_sealed_required_group_warnings_are_invariant_under_extend(
+        #[case] query: &str,
+        #[case] expected: &[ExprWarning],
+    ) {
+        use crate::vocabulary::{OpenTagSpec, VocabularyBuilder};
+
+        const OPEN_TOPIC: TagGroup = TagGroup::new("OpenTopic", Cardinality::Any);
+        let base = VocabularyBuilder::from_sealed([EBPF, USERSPACE, FAST, SLOW])
+            .open_group(&OPEN_TOPIC)
+            .build()
+            .unwrap();
+        let extended = base
+            .extend([
+                OpenTagSpec::new(&OPEN_TOPIC, "custom-fast", "Custom fast.").with_implies(["fast"])
+            ])
+            .unwrap();
+
+        assert_eq!(Expr::parse(&base, query).unwrap().lint(&base), expected);
+        assert_eq!(
+            Expr::parse(&extended, query).unwrap().lint(&extended),
+            expected
         );
     }
 

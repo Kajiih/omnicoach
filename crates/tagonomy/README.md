@@ -25,11 +25,12 @@ const KERNEL: Tag = Tag::new(&AREA, "kernel", "Kernel.").with_implies(&[OS]);
 const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF programs.")
     .with_implies(&[LINUX, KERNEL])
     .with_aliases(&["bpf"]);
+const USERSPACE: Tag = Tag::new(&AREA, "userspace", "Userspace programs.");
 const FAST: Tag = Tag::new(&SPEED, "fast", "Fast.");
 const SLOW: Tag = Tag::new(&SPEED, "slow", "Slow.");
 
 // Implied tags (`linux`, `kernel`, `os`) are pulled into the vocabulary automatically.
-let vocab = Vocabulary::new([EBPF, FAST, SLOW]).unwrap();
+let vocab = Vocabulary::new([EBPF, USERSPACE, FAST, SLOW]).unwrap();
 let os = vocab.id("os").unwrap();
 
 // Validating an item's tags expands implied parents for fast lookup:

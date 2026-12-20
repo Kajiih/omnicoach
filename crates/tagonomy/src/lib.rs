@@ -18,10 +18,11 @@
 //! const EBPF: Tag = Tag::new(&AREA, "ebpf", "eBPF programs.")
 //!     .with_implies(&[LINUX, KERNEL])
 //!     .with_aliases(&["bpf"]);
+//! const USERSPACE: Tag = Tag::new(&AREA, "userspace", "Userspace programs.");
 //! const FAST: Tag = Tag::new(&SPEED, "fast", "Fast.");
 //! const SLOW: Tag = Tag::new(&SPEED, "slow", "Slow.");
 //!
-//! let vocabulary = Vocabulary::new([EBPF, FAST, SLOW]).unwrap();
+//! let vocabulary = Vocabulary::new([EBPF, USERSPACE, FAST, SLOW]).unwrap();
 //! let probe = TagSet::new(&vocabulary, [EBPF, SLOW]).unwrap();
 //! let syscall = TagSet::new(&vocabulary, [LINUX, FAST]).unwrap();
 //!
