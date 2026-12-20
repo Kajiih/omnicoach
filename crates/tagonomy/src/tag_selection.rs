@@ -32,6 +32,10 @@ pub struct TagConflict {
 impl TagConflict {
     /// Returns a [`fmt::Display`] adapter formatting this conflict with the tag's canonical label
     /// from `vocabulary`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when formatted if `self.tag` belongs to a different [`Vocabulary`].
     #[must_use]
     pub const fn display(self, vocabulary: &Vocabulary) -> TagConflictDisplay<'_> {
         TagConflictDisplay {
@@ -104,6 +108,10 @@ impl<'a> TagSelection<'a> {
     /// Builds a tag selection over `vocabulary` deciding `default` unless overridden by
     /// `directives`.
     ///
+    /// # Panics
+    ///
+    /// Panics if any [`TagId`] in `directives` belongs to a different [`Vocabulary`].
+    ///
     /// # Errors
     ///
     /// Returns every [`TagConflict`], ordered by [`TagId`], if any tag is given both
@@ -120,6 +128,7 @@ impl<'a> TagSelection<'a> {
         let mut conflicting = BTreeSet::new();
 
         for (tag, verdict) in directives {
+            vocabulary.assert_owns(tag);
             let index = tag.index();
             let (same, opposite) = match verdict {
                 Verdict::Include => (&mut included, &excluded),
@@ -156,6 +165,10 @@ impl<'a> TagSelection<'a> {
     /// still applies to the merged selection). Repeating the same verdict for a tag within
     /// `directives` is allowed.
     ///
+    /// # Panics
+    ///
+    /// Panics if any [`TagId`] in `directives` belongs to a different [`Vocabulary`].
+    ///
     /// # Errors
     ///
     /// Returns every [`TagConflict`], ordered by [`TagId`], if `directives` itself gives the same
@@ -169,12 +182,20 @@ impl<'a> TagSelection<'a> {
     }
 
     /// The selection's verdict on `tags`, and why.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tags` belongs to a different [`Vocabulary`].
     #[must_use]
     pub fn decide(&self, tags: &TagSet) -> TagDecision {
         self.decide_skipping(tags, None)
     }
 
     /// Whether `self` includes `tags` (`self.decide(tags).verdict == Verdict::Include`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tags` belongs to a different [`Vocabulary`].
     #[must_use]
     pub fn matches(&self, tags: &TagSet) -> bool {
         self.decide(tags).verdict == Verdict::Include
@@ -213,7 +234,7 @@ impl<'a> TagSelection<'a> {
                 let include_terms: Vec<Expr> = self
                     .maximal_members(&included)
                     .ones()
-                    .map(|index| Expr::Tag(TagId::new(index)))
+                    .map(|index| Expr::Tag(self.vocabulary.id_at(index)))
                     .collect();
                 Expr::any(include_terms) & !Expr::any(self.collapse_excluded(&excluded))
             }
@@ -250,12 +271,17 @@ impl<'a> TagSelection<'a> {
             } else {
                 Verdict::Include
             };
-            (TagId::new(index), verdict)
+            (self.vocabulary.id_at(index), verdict)
         })
     }
 
     /// Evaluates `tags` while ignoring `skipped` as if it had never been passed to [`Self::new`].
     pub(crate) fn decide_skipping(&self, tags: &TagSet, skipped: Option<TagId>) -> TagDecision {
+        assert_eq!(
+            tags.vocabulary_id(),
+            self.vocabulary.vocabulary_id(),
+            "TagSet belongs to a different Vocabulary"
+        );
         let skipped_index = skipped.map(TagId::index);
         let mut first_include = None;
         for &source in tags.explicit() {
@@ -280,7 +306,7 @@ impl<'a> TagSelection<'a> {
             if Some(index) == skipped {
                 continue;
             }
-            let tag = TagId::new(index);
+            let tag = self.vocabulary.id_at(index);
             if intersects_both_except(
                 &self.tagged,
                 closure,
@@ -311,7 +337,7 @@ impl<'a> TagSelection<'a> {
         for index in excluded.ones() {
             if self
                 .vocabulary
-                .strict_narrower(TagId::new(index))
+                .strict_narrower(self.vocabulary.id_at(index))
                 .is_subset(excluded)
             {
                 uniform.insert(index);
@@ -321,7 +347,7 @@ impl<'a> TagSelection<'a> {
         excluded
             .ones()
             .filter_map(|index| {
-                let tag = TagId::new(index);
+                let tag = self.vocabulary.id_at(index);
                 if maximal_uniform.contains(index) {
                     Some(Expr::Tag(tag))
                 } else if !uniform.contains(index) {
@@ -337,7 +363,7 @@ impl<'a> TagSelection<'a> {
     fn maximal_members(&self, set: &FixedBitSet) -> FixedBitSet {
         let mut maximal = FixedBitSet::with_capacity(self.vocabulary.tags().len());
         for index in set.ones() {
-            let closure = self.vocabulary.closure(TagId::new(index));
+            let closure = self.vocabulary.closure(self.vocabulary.id_at(index));
             if !intersects_both_except(set, closure, closure, Some(index)) {
                 maximal.insert(index);
             }
@@ -787,5 +813,24 @@ mod tests {
             ),
             expected
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn new_panics_on_tag_id_from_another_vocabulary() {
+        let vocab_a = vocabulary();
+        let vocab_b = vocabulary();
+        let foreign = vocab_b.id("linux").unwrap();
+        let _ = TagSelection::new(&vocab_a, Verdict::Include, [(foreign, Verdict::Exclude)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagSet belongs to a different Vocabulary")]
+    fn decide_panics_on_tag_set_from_another_vocabulary() {
+        let vocab_a = vocabulary();
+        let vocab_b = vocabulary();
+        let selection = TagSelection::new(&vocab_a, Verdict::Include, []).unwrap();
+        let foreign = TagSet::new(&vocab_b, [LINUX]).unwrap();
+        let _ = selection.decide(&foreign);
     }
 }

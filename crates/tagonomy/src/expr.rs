@@ -84,6 +84,11 @@ impl Expr {
     }
 
     /// Evaluates whether `tags` matches this expression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an evaluated [`TagId`] in `self` belongs to a different [`Vocabulary`] than
+    /// `tags`.
     #[must_use]
     pub fn matches(&self, tags: &TagSet) -> bool {
         match self {
@@ -150,6 +155,10 @@ impl Expr {
     /// Non-constant expressions use the same syntax [`Self::parse`] accepts (`=label` for
     /// [`Self::ExplicitTag`], `!`, `&`, `|`). [`Self::All`] and [`Self::None`] format as `<all>`
     /// and `<none>` for human diagnostics.
+    ///
+    /// # Panics
+    ///
+    /// Panics when formatted if any [`TagId`] in `self` belongs to a different [`Vocabulary`].
     #[must_use]
     pub const fn display<'a>(&'a self, vocabulary: &'a Vocabulary) -> ExprDisplay<'a> {
         ExprDisplay {
@@ -163,6 +172,10 @@ impl Expr {
     ///
     /// Negations are pushed inward first (for example, `!(fast & slow)` becomes `!fast | !slow`)
     /// so negated expressions receive the same warnings as positive ones.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any [`TagId`] in `self` belongs to a different [`Vocabulary`].
     #[must_use]
     pub fn lint(&self, vocabulary: &Vocabulary) -> Vec<ExprWarning> {
         match to_nnf(self, false) {
@@ -731,7 +744,9 @@ fn to_nnf(expression: &Expr, negated: bool) -> Expr {
 
 fn lint_nnf(expression: &Expr, vocabulary: &Vocabulary, warnings: &mut Vec<ExprWarning>) {
     match expression {
-        Expr::All | Expr::None | Expr::Tag(_) | Expr::ExplicitTag(_) | Expr::Not(_) => {}
+        Expr::All | Expr::None => {}
+        Expr::Tag(id) | Expr::ExplicitTag(id) => vocabulary.assert_owns(*id),
+        Expr::Not(inner) => lint_nnf(inner, vocabulary, warnings),
         Expr::And(children) => {
             for child in children {
                 lint_nnf(child, vocabulary, warnings);
@@ -1375,5 +1390,17 @@ mod tests {
             })
             .collect();
         assert_eq!(pairs, expected);
+    }
+
+    #[rstest]
+    #[case::single_tag(|id| Expr::Tag(id))]
+    #[case::negated_explicit(|id| !Expr::ExplicitTag(id))]
+    #[case::under_absorbing_none(|id| Expr::And(vec![Expr::None, Expr::Tag(id)]))]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn lint_panics_on_foreign_tag_id(#[case] build: fn(TagId) -> Expr) {
+        let first = vocabulary();
+        let second = vocabulary();
+        let foreign = second.id("linux").unwrap();
+        let _ = build(foreign).lint(&first);
     }
 }

@@ -122,5 +122,5 @@ pub use self::tag::{Cardinality, Tag, TagGroup};
 pub use self::tag_selection::{
     TagConflict, TagConflictDisplay, TagDecision, TagReason, TagSelection, Verdict,
 };
-pub use self::tag_set::{TagSet, TagSetError};
-pub use self::vocabulary::{TagId, TagLookupError, Vocabulary, VocabularyError};
+pub use self::tag_set::{NormalizedTagSet, PrunedTag, TagSet, TagSetError};
+pub use self::vocabulary::{TagId, TagLookupError, Vocabulary, VocabularyError, VocabularyId};

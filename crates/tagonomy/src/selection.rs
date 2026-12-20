@@ -19,6 +19,11 @@ pub struct Conflict {
 impl Conflict {
     /// Returns a [`fmt::Display`] adapter formatting this conflict with the selector's canonical
     /// name or tag label from `catalog`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when formatted if `self.selector` belongs to a different [`Catalog`] or
+    /// [`crate::Vocabulary`].
     #[must_use]
     pub const fn display<T>(self, catalog: &Catalog<T>) -> ConflictDisplay<'_, T> {
         ConflictDisplay {
@@ -129,6 +134,11 @@ impl<'a, T> Selection<'a, T> {
     /// Builds the selection over `catalog` deciding `default` unless overridden by
     /// `directives`.
     ///
+    /// # Panics
+    ///
+    /// Panics if any [`Selector`] in `directives` belongs to a different [`Catalog`] or
+    /// [`crate::Vocabulary`].
+    ///
     /// # Errors
     ///
     /// Returns every [`Conflict`], in selector order (items before tags, then by id), if any
@@ -145,7 +155,7 @@ impl<'a, T> Selection<'a, T> {
         for (selector, verdict) in directives {
             match selector {
                 Selector::Item(item) => {
-                    let _ = catalog.name(item);
+                    catalog.assert_owns(item);
                     if items
                         .insert(item, verdict)
                         .is_some_and(|existing| existing != verdict)
@@ -190,6 +200,11 @@ impl<'a, T> Selection<'a, T> {
     /// applies to the merged selection). Repeating the same verdict for a selector within
     /// `directives` is allowed.
     ///
+    /// # Panics
+    ///
+    /// Panics if any [`Selector`] in `directives` belongs to a different [`Catalog`] or
+    /// [`crate::Vocabulary`].
+    ///
     /// # Errors
     ///
     /// Returns every [`Conflict`], in selector order (items before tags, then by id), if
@@ -210,12 +225,20 @@ impl<'a, T> Selection<'a, T> {
     }
 
     /// The selection's verdict on `item`, and why.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item` belongs to a different [`Catalog`].
     #[must_use]
     pub fn decide(&self, item: ItemId) -> Decision {
         self.decide_skipping(item, None)
     }
 
     /// Whether `self` includes `item` (`self.decide(item).verdict == Verdict::Include`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item` belongs to a different [`Catalog`].
     #[must_use]
     pub fn matches(&self, item: ItemId) -> bool {
         self.decide(item).verdict == Verdict::Include
@@ -264,6 +287,7 @@ impl<'a, T> Selection<'a, T> {
     }
 
     fn decide_skipping(&self, item: ItemId, skipped: Option<Selector>) -> Decision {
+        self.catalog.assert_owns(item);
         if skipped != Some(Selector::Item(item))
             && let Some(&verdict) = self.items.get(&item)
         {
@@ -681,5 +705,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selection.clone().decide(rule), selection.decide(rule));
+    }
+
+    #[test]
+    #[should_panic(expected = "ItemId belongs to a different Catalog")]
+    fn new_panics_on_item_id_from_another_catalog() {
+        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let foreign = catalog_b.item("rule").unwrap();
+        let _ = Selection::new(
+            &catalog_a,
+            Verdict::Include,
+            [(Selector::Item(foreign), Verdict::Exclude)],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn new_panics_on_tag_id_from_another_catalog() {
+        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let foreign = catalog_b.vocabulary().id("child").unwrap();
+        let _ = Selection::new(
+            &catalog_a,
+            Verdict::Include,
+            [(Selector::Tag(foreign), Verdict::Exclude)],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ItemId belongs to a different Catalog")]
+    fn decide_panics_on_item_id_from_another_catalog() {
+        let catalog_a = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let catalog_b = one_rule_catalog(&[CHILD, OPINIONATED]);
+        let selection = Selection::new(&catalog_a, Verdict::Include, []).unwrap();
+        let foreign = catalog_b.item("rule").unwrap();
+        let _ = selection.decide(foreign);
     }
 }

@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::errors::Errors;
 use crate::tag::Tag;
-use crate::vocabulary::{TagId, Vocabulary};
+use crate::vocabulary::{TagId, Vocabulary, VocabularyId};
 
 /// Why a list of tags is not a valid [`TagSet`] under a [`Vocabulary`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -59,6 +59,28 @@ pub enum TagSetError {
     },
 }
 
+/// A redundant ancestor tag dropped by [`TagSet::normalize_ids`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PrunedTag {
+    /// The broader tag that was dropped.
+    pub redundant: TagId,
+    /// A narrower surviving tag that already implies `redundant`.
+    pub implied_by: TagId,
+}
+
+/// Output of [`TagSet::normalize_ids`]: the validated [`TagSet`] plus any repeated or redundant
+/// tags removed during normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedTagSet {
+    /// The validated, minimal-antichain tag set (preserving first-occurrence order).
+    pub tags: TagSet,
+    /// Tags that appeared more than once in the input (each reported once, in order of first
+    /// duplication).
+    pub duplicates: Vec<TagId>,
+    /// Broader tags pruned because another input tag already implies them (in input order).
+    pub pruned: Vec<PrunedTag>,
+}
+
 /// A single item's validated tags under a [`Vocabulary`].
 ///
 /// Every `TagSet` guarantees three properties:
@@ -70,10 +92,11 @@ pub enum TagSetError {
 /// - **Group rules satisfied**: every required group has at least one tag, and every exclusive
 ///   group has at most one tag (or one implication chain).
 ///
-/// A `TagSet` is only valid with the [`Vocabulary`] that created it: passing it to queries or
-/// selections built on another vocabulary can panic or return wrong results.
+/// A `TagSet` is bound to the [`Vocabulary`] that created it: passing a [`TagId`] from another
+/// vocabulary to [`Self::carries`] or [`Self::carries_explicit`] panics deterministically.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TagSet {
+    vocabulary_id: VocabularyId,
     explicit: Vec<TagId>,
     effective: FixedBitSet,
 }
@@ -90,7 +113,7 @@ impl TagSet {
     ) -> Result<Self, Errors<TagSetError>> {
         let mut errors = Vec::new();
         let mut explicit = Vec::new();
-        let mut repeated = FixedBitSet::with_capacity(vocabulary.tags().len());
+        let mut repeated = Vec::new();
         for tag in tags {
             match vocabulary.by_canonical_label(tag.label()) {
                 None => errors.push(TagSetError::UnknownTag { tag: tag.label() }),
@@ -98,86 +121,252 @@ impl TagSet {
                     errors.push(TagSetError::RedefinedTag { tag: tag.label() });
                 }
                 Some(id) if explicit.contains(&id) => {
-                    if !repeated.put(id.index()) {
+                    if !repeated.contains(&id) {
+                        repeated.push(id);
                         errors.push(TagSetError::RepeatedTag { tag: tag.label() });
                     }
                 }
                 Some(id) => explicit.push(id),
             }
         }
-        for &tag in &explicit {
-            if let Some(&narrower) = explicit
+        finalize_strict(vocabulary, explicit, errors)
+    }
+
+    /// Validates pre-resolved `ids` against `vocabulary`, rejecting repeated or redundant tags as
+    /// well as missing required groups and exclusive-group conflicts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any [`TagId`] in `ids` belongs to a different [`Vocabulary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`TagSetError`] found across `ids` and `vocabulary`'s group rules.
+    pub fn from_ids(
+        vocabulary: &Vocabulary,
+        ids: impl IntoIterator<Item = TagId>,
+    ) -> Result<Self, Errors<TagSetError>> {
+        let mut errors = Vec::new();
+        let mut explicit = Vec::new();
+        let mut repeated = Vec::new();
+        for id in ids {
+            vocabulary.assert_owns(id);
+            if explicit.contains(&id) {
+                if !repeated.contains(&id) {
+                    repeated.push(id);
+                    errors.push(TagSetError::RepeatedTag {
+                        tag: vocabulary.tag(id).label(),
+                    });
+                }
+            } else {
+                explicit.push(id);
+            }
+        }
+        finalize_strict(vocabulary, explicit, errors)
+    }
+
+    /// Deduplicates `ids` and prunes redundant ancestor tags into a minimal antichain while still
+    /// enforcing required and exclusive group rules.
+    ///
+    /// Surviving explicit tags preserve their first-occurrence order from `ids`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any [`TagId`] in `ids` belongs to a different [`Vocabulary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns every [`TagSetError::MissingGroup`] or [`TagSetError::ExclusiveGroup`] violation.
+    pub fn normalize_ids(
+        vocabulary: &Vocabulary,
+        ids: impl IntoIterator<Item = TagId>,
+    ) -> Result<NormalizedTagSet, Errors<TagSetError>> {
+        let mut unique = Vec::new();
+        let mut duplicates = Vec::new();
+        for id in ids {
+            vocabulary.assert_owns(id);
+            if unique.contains(&id) {
+                if !duplicates.contains(&id) {
+                    duplicates.push(id);
+                }
+            } else {
+                unique.push(id);
+            }
+        }
+
+        let mut explicit = Vec::with_capacity(unique.len());
+        let mut dropped = Vec::new();
+        for &tag in &unique {
+            if unique
                 .iter()
-                .find(|&&other| other != tag && vocabulary.implies(other, tag))
+                .any(|&other| other != tag && vocabulary.implies(other, tag))
             {
-                errors.push(TagSetError::RedundantTag {
-                    tag: vocabulary.tag(tag).label(),
-                    implied_by: vocabulary.tag(narrower).label(),
-                });
+                dropped.push(tag);
+            } else {
+                explicit.push(tag);
             }
         }
-        let mut effective = FixedBitSet::with_capacity(vocabulary.tags().len());
-        for &tag in &explicit {
-            effective.union_with(vocabulary.closure(tag));
-        }
-        for group in vocabulary.groups() {
-            let has_member = || {
-                effective
-                    .ones()
-                    .any(|index| vocabulary.tag(TagId::new(index)).belongs_to(group))
-            };
-            if group.cardinality().is_required() && !has_member() {
-                errors.push(TagSetError::MissingGroup {
-                    group: group.name(),
-                });
-            }
-            if let Some([first, second]) = vocabulary.exclusive_conflict(&effective, group) {
-                errors.push(TagSetError::ExclusiveGroup {
-                    group: group.name(),
-                    conflicting: [
-                        vocabulary.tag(first).label(),
-                        vocabulary.tag(second).label(),
-                    ],
-                });
-            }
-        }
+        let pruned = dropped
+            .into_iter()
+            .filter_map(|redundant| {
+                explicit
+                    .iter()
+                    .copied()
+                    .find(|&survivor| vocabulary.implies(survivor, redundant))
+                    .map(|implied_by| PrunedTag {
+                        redundant,
+                        implied_by,
+                    })
+            })
+            .collect();
+
+        let effective = compute_effective(vocabulary, &explicit);
+        let mut errors = Vec::new();
+        validate_groups(vocabulary, &effective, &mut errors);
         if errors.is_empty() {
-            Ok(Self {
-                explicit,
-                effective,
+            Ok(NormalizedTagSet {
+                tags: Self {
+                    vocabulary_id: vocabulary.vocabulary_id(),
+                    explicit,
+                    effective,
+                },
+                duplicates,
+                pruned,
             })
         } else {
             Err(Errors::new(errors))
         }
     }
 
-    /// The explicit tags, in the order given to [`Self::new`].
+    /// The explicit tags, in the order given to [`Self::new`] or [`Self::from_ids`].
     #[must_use]
     pub fn explicit(&self) -> &[TagId] {
         &self.explicit
     }
 
     /// Whether the set carries `tag`, explicitly or by implication.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tag` belongs to a different [`Vocabulary`].
     #[must_use]
     pub fn carries(&self, tag: TagId) -> bool {
+        self.assert_owns(tag);
         self.effective.contains(tag.index())
     }
 
     /// Whether `tag` was attached explicitly (rather than only implied by a narrower tag).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tag` belongs to a different [`Vocabulary`].
     #[must_use]
     pub fn carries_explicit(&self, tag: TagId) -> bool {
+        self.assert_owns(tag);
         self.explicit.contains(&tag)
     }
 
     /// Every tag carried explicitly or by implication, in vocabulary order.
     pub fn effective(&self) -> impl Iterator<Item = TagId> + '_ {
-        self.effective.ones().map(TagId::new)
+        let owner = self.vocabulary_id;
+        self.effective
+            .ones()
+            .map(move |index| TagId::new(owner, index))
     }
 
     /// Whether the set carries zero tags.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.explicit.is_empty()
+    }
+
+    /// The [`VocabularyId`] of the vocabulary this tag set belongs to.
+    #[must_use]
+    pub const fn vocabulary_id(&self) -> VocabularyId {
+        self.vocabulary_id
+    }
+
+    /// Structural equality comparing explicit tag indices regardless of vocabulary identity.
+    pub(crate) fn eq_structural(&self, other: &Self) -> bool {
+        self.explicit
+            .iter()
+            .map(|id| id.index())
+            .eq(other.explicit.iter().map(|id| id.index()))
+    }
+
+    fn assert_owns(&self, tag: TagId) {
+        assert_eq!(
+            tag.vocabulary_id(),
+            self.vocabulary_id,
+            "TagId belongs to a different Vocabulary"
+        );
+    }
+}
+
+fn finalize_strict(
+    vocabulary: &Vocabulary,
+    explicit: Vec<TagId>,
+    mut errors: Vec<TagSetError>,
+) -> Result<TagSet, Errors<TagSetError>> {
+    for &tag in &explicit {
+        if let Some(&narrower) = explicit
+            .iter()
+            .find(|&&other| other != tag && vocabulary.implies(other, tag))
+        {
+            errors.push(TagSetError::RedundantTag {
+                tag: vocabulary.tag(tag).label(),
+                implied_by: vocabulary.tag(narrower).label(),
+            });
+        }
+    }
+    let effective = compute_effective(vocabulary, &explicit);
+    validate_groups(vocabulary, &effective, &mut errors);
+    if errors.is_empty() {
+        Ok(TagSet {
+            vocabulary_id: vocabulary.vocabulary_id(),
+            explicit,
+            effective,
+        })
+    } else {
+        Err(Errors::new(errors))
+    }
+}
+
+fn compute_effective(vocabulary: &Vocabulary, explicit: &[TagId]) -> FixedBitSet {
+    let mut effective = FixedBitSet::with_capacity(vocabulary.tags().len());
+    for &tag in explicit {
+        effective.union_with(vocabulary.closure(tag));
+    }
+    effective
+}
+
+fn validate_groups(
+    vocabulary: &Vocabulary,
+    effective: &FixedBitSet,
+    errors: &mut Vec<TagSetError>,
+) {
+    let mut members_by_group: Vec<Vec<TagId>> = vec![Vec::new(); vocabulary.groups().len()];
+    for index in effective.ones() {
+        let id = vocabulary.id_at(index);
+        members_by_group[vocabulary.group_index(id)].push(id);
+    }
+    for (group, members) in vocabulary.groups().zip(&members_by_group) {
+        if group.cardinality().is_required() && members.is_empty() {
+            errors.push(TagSetError::MissingGroup {
+                group: group.name(),
+            });
+        }
+        if group.cardinality().is_exclusive()
+            && let Some([first, second]) = vocabulary.first_incomparable_pair(members)
+        {
+            errors.push(TagSetError::ExclusiveGroup {
+                group: group.name(),
+                conflicting: [
+                    vocabulary.tag(first).label(),
+                    vocabulary.tag(second).label(),
+                ],
+            });
+        }
     }
 }
 
@@ -282,5 +471,128 @@ mod tests {
         let errors = TagSet::new(&vocab, tags.iter().copied()).unwrap_err();
         let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn from_ids_accepts_valid_tags_in_input_order() {
+        let vocab = vocabulary();
+        let [tests_only, jj, vcs, opinionated] =
+            ["tests-only", "jj", "vcs", "opinionated"].map(|label| vocab.id(label).unwrap());
+
+        let valid = TagSet::from_ids(&vocab, [tests_only, jj, opinionated]).unwrap();
+        assert_eq!(valid.explicit(), [tests_only, jj, opinionated]);
+        assert_eq!(valid.vocabulary_id(), vocab.vocabulary_id());
+        assert!(valid.carries(vcs));
+    }
+
+    #[rstest]
+    #[case::two_copies(&["vcs", "jj", "jj", "opinionated", "unopinionated"])]
+    #[case::four_copies(&["vcs", "jj", "jj", "jj", "jj", "opinionated", "unopinionated"])]
+    fn from_ids_rejects_duplicates_redundancies_and_conflicts(#[case] input: &[&str]) {
+        let vocab = vocabulary();
+        let ids = input.iter().map(|label| vocab.id(label).unwrap());
+
+        let errors = TagSet::from_ids(&vocab, ids).unwrap_err();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "`jj` is listed more than once",
+                "remove `vcs`, it is implied by `jj`",
+                "carries both `opinionated` and `unopinionated`, which group `Consensus` allows only one of",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_ids_deduplicates_and_prunes_multi_level_ancestors_to_surviving_antichain() {
+        const JJ_WORKFLOW: Tag =
+            Tag::new(&TOPIC, "jj-workflow", "JJ workflow.").with_implies(&[JJ]);
+        let vocab = Vocabulary::new([JJ_WORKFLOW, TESTING, OPINIONATED, UNOPINIONATED]).unwrap();
+        let [testing, vcs, jj, workflow, opinionated] =
+            ["testing", "vcs", "jj", "jj-workflow", "opinionated"]
+                .map(|label| vocab.id(label).unwrap());
+
+        let normalized = TagSet::normalize_ids(
+            &vocab,
+            [
+                testing,
+                vcs,
+                jj,
+                vcs,
+                opinionated,
+                workflow,
+                testing,
+                testing,
+            ],
+        )
+        .unwrap();
+        let expected = NormalizedTagSet {
+            tags: TagSet::from_ids(&vocab, [testing, opinionated, workflow]).unwrap(),
+            duplicates: vec![vcs, testing],
+            pruned: vec![
+                PrunedTag {
+                    redundant: vcs,
+                    implied_by: workflow,
+                },
+                PrunedTag {
+                    redundant: jj,
+                    implied_by: workflow,
+                },
+            ],
+        };
+
+        assert_eq!(normalized, expected);
+    }
+
+    #[rstest]
+    #[case::missing_required_group(&["opinionated"], &["carries no tag of group `Topic`"])]
+    #[case::exclusive_conflict(
+        &["vcs", "jj", "opinionated", "unopinionated"],
+        &["carries both `opinionated` and `unopinionated`, which group `Consensus` allows only one of"]
+    )]
+    fn normalize_ids_still_enforces_group_cardinality(
+        #[case] input: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let vocab = vocabulary();
+        let ids = input.iter().map(|label| vocab.id(label).unwrap());
+        let errors = TagSet::normalize_ids(&vocab, ids).unwrap_err();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn from_ids_panics_on_foreign_tag_id() {
+        let first = vocabulary();
+        let second = vocabulary();
+        let _ = TagSet::from_ids(&first, [second.id("jj").unwrap()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn normalize_ids_panics_on_foreign_tag_id() {
+        let first = vocabulary();
+        let second = vocabulary();
+        let _ = TagSet::normalize_ids(&first, [second.id("jj").unwrap()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn carries_panics_on_foreign_tag_id() {
+        let first = vocabulary();
+        let second = vocabulary();
+        let set = TagSet::new(&first, [JJ, OPINIONATED]).unwrap();
+        let _ = set.carries(second.id("jj").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn carries_explicit_panics_on_foreign_tag_id() {
+        let first = vocabulary();
+        let second = vocabulary();
+        let set = TagSet::new(&first, [JJ, OPINIONATED]).unwrap();
+        let _ = set.carries_explicit(second.id("jj").unwrap());
     }
 }

@@ -1,25 +1,39 @@
 //! Catalogs of named items with validated [`TagSet`]s and a shared item/tag selector namespace.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 
 use thiserror::Error;
 
 use crate::errors::Errors;
 use crate::tag::{Tag, TagGroup};
 use crate::tag_set::{TagSet, TagSetError};
-use crate::vocabulary::{TagId, TagLookupError, Vocabulary};
+use crate::vocabulary::{TagId, TagLookupError, Vocabulary, next_owner_id};
 
-/// Compact handle for an item inside a [`Catalog`].
+/// Compact, 8-byte handle for an item inside a [`Catalog`].
 ///
-/// An `ItemId` is only valid with the [`Catalog`] that created it (and selections built from that
-/// catalog). Passing it to a different catalog can panic or return the wrong item.
+/// An `ItemId` is bound to the [`Catalog`] that created it (and selections built from that
+/// catalog). Passing it to a different catalog panics deterministically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ItemId(usize);
+pub struct ItemId {
+    index: u32,
+    owner: NonZeroU32,
+}
 
 impl ItemId {
-    /// The id's position.
-    pub(crate) const fn index(self) -> usize {
-        self.0
+    /// The item's zero-based index in its owning [`Catalog`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.index as usize
+    }
+
+    fn new(owner: NonZeroU32, index: usize) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "tagonomy catalogs contain fewer than u32::MAX items"
+        )]
+        let index = u32::try_from(index).expect("catalog item count exceeded u32::MAX");
+        Self { index, owner }
     }
 }
 
@@ -111,13 +125,30 @@ pub enum CatalogError {
 ///
 /// Every item's tags form a valid [`TagSet`], and names are unique across items, tag labels,
 /// aliases, and group names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Catalog<T = ()> {
+    id: NonZeroU32,
     vocabulary: Vocabulary,
     entries: Vec<Entry>,
     values: Vec<T>,
     names: BTreeMap<&'static str, ItemId>,
 }
+
+impl<T: PartialEq> PartialEq for Catalog<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.vocabulary == other.vocabulary
+            && self.values == other.values
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(left, right)| {
+                    left.name == right.name && left.tags.eq_structural(&right.tags)
+                })
+    }
+}
+
+impl<T: Eq> Eq for Catalog<T> {}
 
 impl<T> Catalog<T> {
     /// Builds the catalog of `items`, in order, tagged from `vocabulary`.
@@ -147,13 +178,14 @@ impl<T> Catalog<T> {
         items: impl IntoIterator<Item = Item<S>>,
         mut build: impl FnMut(ItemId, &TagSet, S) -> T,
     ) -> Result<Self, Errors<CatalogError>> {
+        let owner = next_owner_id();
         let mut errors = Vec::new();
         let mut names = BTreeMap::new();
         let mut reported_collisions = BTreeSet::new();
         let mut validated = Vec::new();
 
         for (index, item) in items.into_iter().enumerate() {
-            let id = ItemId(index);
+            let id = ItemId::new(owner, index);
             let name_taken = names.insert(item.name, id).is_some()
                 || vocabulary.id(item.name).is_some()
                 || vocabulary.group(item.name).is_some();
@@ -181,11 +213,12 @@ impl<T> Catalog<T> {
         let mut entries = Vec::with_capacity(validated.len());
         let mut values = Vec::with_capacity(validated.len());
         for (index, (name, tags, seed)) in validated.into_iter().enumerate() {
-            let id = ItemId(index);
+            let id = ItemId::new(owner, index);
             values.push(build(id, &tags, seed));
             entries.push(Entry { name, tags });
         }
         Ok(Self {
+            id: owner,
             vocabulary,
             entries,
             values,
@@ -201,7 +234,8 @@ impl<T> Catalog<T> {
 
     /// Every item, in catalog order.
     pub fn items(&self) -> impl ExactSizeIterator<Item = ItemId> + use<T> {
-        (0..self.entries.len()).map(ItemId)
+        let owner = self.id;
+        (0..self.entries.len()).map(move |index| ItemId::new(owner, index))
     }
 
     /// Every item's domain payload, in catalog order.
@@ -211,15 +245,25 @@ impl<T> Catalog<T> {
     }
 
     /// The item's domain payload.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item` belongs to a different [`Catalog`].
     #[must_use]
     pub fn value(&self, item: ItemId) -> &T {
-        &self.values[item.0]
+        self.assert_owns(item);
+        &self.values[item.index()]
     }
 
     /// The item's name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item` belongs to a different [`Catalog`].
     #[must_use]
     pub fn name(&self, item: ItemId) -> &'static str {
-        self.entries[item.0].name
+        self.assert_owns(item);
+        self.entries[item.index()].name
     }
 
     /// The item named `name`.
@@ -229,17 +273,30 @@ impl<T> Catalog<T> {
     }
 
     /// The item's validated [`TagSet`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `item` belongs to a different [`Catalog`].
     #[must_use]
     pub fn tags(&self, item: ItemId) -> &TagSet {
-        &self.entries[item.0].tags
+        self.assert_owns(item);
+        &self.entries[item.index()].tags
     }
 
     /// Whether `selector` selects `item`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `selector` or `item` belongs to a different [`Catalog`] or [`Vocabulary`].
     #[must_use]
     pub fn selects(&self, selector: Selector, item: ItemId) -> bool {
+        self.assert_owns(item);
         match selector {
-            Selector::Item(selected) => selected == item,
-            Selector::Tag(tag) => self.entries[item.0].tags.carries(tag),
+            Selector::Item(selected) => {
+                self.assert_owns(selected);
+                selected == item
+            }
+            Selector::Tag(tag) => self.entries[item.index()].tags.carries(tag),
         }
     }
 
@@ -267,9 +324,13 @@ impl<T> Catalog<T> {
         }
     }
 
-    /// Every label [`Self::resolve`] accepts: item names, tag labels, and aliases.
+    /// Every label [`Self::resolve`] accepts: item names, tag labels, and active aliases.
     pub fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.names.keys().copied().chain(self.vocabulary.labels())
+    }
+
+    pub(crate) fn assert_owns(&self, item: ItemId) {
+        assert_eq!(item.owner, self.id, "ItemId belongs to a different Catalog");
     }
 }
 
@@ -277,7 +338,7 @@ impl<T> std::ops::Index<ItemId> for Catalog<T> {
     type Output = T;
 
     fn index(&self, item: ItemId) -> &Self::Output {
-        &self.values[item.0]
+        self.value(item)
     }
 }
 
@@ -482,5 +543,74 @@ mod tests {
         let errors = build_catalog(items.iter().cloned()).unwrap_err();
         let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn item_id_is_eight_bytes_with_niche() {
+        assert_eq!(size_of::<ItemId>(), 8);
+        assert_eq!(size_of::<Option<ItemId>>(), 8);
+    }
+
+    #[test]
+    fn catalog_equality_is_structural_across_names_and_tags() {
+        let first = valid_catalog();
+        let second = valid_catalog();
+        let renamed = build_catalog([
+            item("other-check", &[JJ, UNOPINIONATED]),
+            item("sleep-check", &[TESTING, OPINIONATED, TESTS_ONLY]),
+        ])
+        .unwrap();
+        let retagged = build_catalog([
+            item("commit-check", &[TESTING, UNOPINIONATED]),
+            item("sleep-check", &[TESTING, OPINIONATED, TESTS_ONLY]),
+        ])
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert_ne!(first, renamed);
+        assert_ne!(first, retagged);
+    }
+
+    #[test]
+    fn catalog_equality_distinguishes_vocabularies_and_payload_values() {
+        let make = |value: u32, extra_tag: bool| {
+            let mut tags = vec![JJ, UNOPINIONATED];
+            if extra_tag {
+                tags.push(TESTING);
+            }
+            let vocabulary = Vocabulary::new(tags).unwrap();
+            Catalog::new(vocabulary, [Item::new("check", [JJ, UNOPINIONATED], value)]).unwrap()
+        };
+
+        assert_ne!(make(1, false), make(2, false));
+        assert_ne!(make(1, false), make(1, true));
+    }
+
+    #[test]
+    #[should_panic(expected = "ItemId belongs to a different Catalog")]
+    fn catalog_name_panics_on_item_id_from_another_catalog() {
+        let first = valid_catalog();
+        let second = valid_catalog();
+        let _ = first.name(second.item("commit-check").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "ItemId belongs to a different Catalog")]
+    fn catalog_selects_panics_on_foreign_selector_item() {
+        let first = valid_catalog();
+        let second = valid_catalog();
+        let item = first.item("commit-check").unwrap();
+        let foreign = Selector::Item(second.item("commit-check").unwrap());
+        let _ = first.selects(foreign, item);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn catalog_selects_panics_on_foreign_selector_tag() {
+        let first = valid_catalog();
+        let second = valid_catalog();
+        let item = first.item("commit-check").unwrap();
+        let foreign = Selector::Tag(second.vocabulary().id("jj").unwrap());
+        let _ = first.selects(foreign, item);
     }
 }
