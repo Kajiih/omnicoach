@@ -4,8 +4,8 @@
 
 - **Pit of success — sealed by default, explicitly open at named group boundaries**: `Vocabulary::new` stays a compile-time sealed taxonomy (`const` `Tag` and `TagGroup`, `E0391` compile-time cycle rejection), while `VocabularyBuilder` and `Vocabulary::extend` let consumers mark specific `TagGroup`s as `Open` for runtime user-defined tags (`100s–5,000` works, characters, or projects) that parse into the same unified DAG and `FixedBitSet` engine (`2` dependencies: `fixedbitset` and `thiserror`, zero `unsafe`).
 - **Soundness & scale fixes**: Replace recursive 2-color DFS (`visit_post_order`) with an iterative 3-color DFS / Kahn topological sort with cycle reporting, and replace per-tag `ExplicitTag` enumeration in `TagSelection::to_expr()` with an exact poset collapse (reducing `--select=anime --ignore=studio` across `1,500` descendants from `1,499` branches to `2` checks).
-- **Consolidated pre-`0.2` API cleanup**: Encapsulate `Tag` and `TagGroup` behind `const fn` constructors (`with_*` builders + `const fn` getters) to support sealed `deprecated_aliases`, adopt `LabelKind` (`Canonical | Alias | DeprecatedAlias`), wrap multi-errors in `Errors<E>`, upgrade `TagId` / `ItemId` to single-owner 8-byte handles, add `TagTable<V>` + `TagSet::{from_ids, normalize_ids}`, and expose `=explicit` query syntax with accurate `Display` adapters.
-- **Explicit boundary**: Rich entity own-properties, non-propagating cross-domain links (`derived_from`, `see_also`), and role-bearing resource edges (`creator` vs. `depicts`) stay **outside `0.2`** behind `TagId` / `TagTable<V>` sidecar hooks so single-poset soundness holds.
+- **Consolidated pre-`0.2` API cleanup**: Encapsulate `Tag` and `TagGroup` behind `const fn` constructors (`with_*` builders + `const fn` getters) so future additive fields never break struct literals, wrap multi-errors in `Errors<E>`, upgrade `TagId` / `ItemId` to single-owner 8-byte handles (`TagId::index`, `TagId::vocabulary_id`, `Vocabulary::vocabulary_id`, `TagSet::vocabulary_id`), add `TagSet::{from_ids, normalize_ids}`, and expose `=explicit` query syntax with accurate `Display` adapters.
+- **Explicit boundary**: Rich entity own-properties, non-propagating cross-domain links (`derived_from`, `see_also`), and role-bearing resource edges (`creator` vs. `depicts`) stay **outside `0.2`** behind owner-bound `TagId` / `VocabularyId` sidecar hooks so single-poset soundness holds.
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
             OPEN -- "implies (one-way)" --> SEALED
         end
         ENGINE["Unified DAG Engine\nIterative cycle check\nTagSet normalization\n=explicit queries\nCollapsed to_expr()"]
-        HOOK["Sidecar Bridge\nSingle-owner TagId +\nTagTable and VocabularyId"]
+        HOOK["Sidecar Bridge\nSingle-owner TagId +\nindex() and VocabularyId"]
 
         INPUTS --> ENGINE --> HOOK
     end
@@ -65,34 +65,33 @@ flowchart LR
   - `Vocabulary::group_policy(&self, group: &TagGroup) -> Option<GroupPolicy>` reports the policy for any registered group.
 - **Internal representation (`TagRecord`):**
   - Replace `tags: Vec<Tag>` in [vocabulary.rs](../../../crates/tagonomy/src/vocabulary.rs) with internal `TagRecord` entries holding either a sealed `Tag` (zero heap allocations via `Cow::Borrowed`) or an owned open record (`Cow<'static, str>` for `label`, `description`, optional `scope_note`, plus `group: &'static TagGroup`).
-  - Expose `Vocabulary::info(&self, id: TagId) -> TagInfo<'_>` (borrowing `&'_ str` from `&self`, so `&'static Vocabulary` still yields `&'static str`) and `Vocabulary::static_tag(&self, id: TagId) -> Option<&Tag>` for sealed-only callers (such as `omnicoach`'s `registered_topics()`).
-  - `VocabularyError` and `TagSetError` own their string fields (`String` / `Cow<'static, str>`) instead of requiring `&'static str`.
+  - Expose `Vocabulary::info(&self, id: TagId) -> TagInfo<'_>` (`#[non_exhaustive]`, borrowing `&'_ str` from `&self` so `&'static Vocabulary` still yields `&'static str`) and `Vocabulary::static_tag(&self, id: TagId) -> Option<&Tag>` for sealed-only callers (such as `omnicoach`'s `registered_topics()`), which also distinguishes compile-time vs. runtime tags without duplicating a boolean field on `TagInfo`.
+  - `VocabularyError` and `TagSetError` own their string fields (`Cow<'static, str>` / `String`) instead of requiring `&'static str`.
 - **Invariants enforced by construction and validation:**
-  1. **Sealed ID prefix:** Sealed tags always occupy indices `0..sealed_len`.
+  1. **Stable tag prefix:** Sealed tags occupy the leading prefix in discovery order before any runtime open tags, and `Vocabulary::extend` preserves all existing tag indices.
   2. **Allowed implication directions:** Both acyclic `Open → Open` and `Open → Sealed` implications are allowed; `Sealed → Open` edges and mutations to sealed tags are unrepresentable in the append-only `OpenTagSpec` API.
-  3. **Ordered multi-pass ingest:** Pass 1 validates `ClosedGroup` and `DuplicateLabel` (across canonical labels, active aliases, deprecated aliases, and loosely equal group names). Pass 2 resolves `OpenTagSpec::parents` (supporting forward references within the batch, resolving aliases and deprecated aliases so user configs survive sealed renames, deduplicating repeated parents, and reporting `UnknownParent`). Pass 3 runs iterative cycle detection (`VocabularyError::Cycle { cycle: Vec<String> }`, trimmed to the cycle itself and canonicalized by starting node). Pass 4 computes closures (growing all `FixedBitSet`s to `total_len`), `strict_narrower`, precomputed `children`, and unified post-closure `Unsatisfiable` checks.
+  3. **Ordered multi-pass ingest:** Pass 1 validates `ClosedGroup` and `DuplicateLabel` (across canonical labels, aliases, and loosely equal group names). Pass 2 resolves `OpenTagSpec::parents` (supporting forward references within the batch, resolving aliases, deduplicating repeated parents, and reporting `UnknownParent`). Pass 3 builds precomputed `children` and runs Kahn's topological sort to compute `FixedBitSet` `closures` (`total_len` bits each); if residual unvisited nodes remain, iterative three-color DFS extracts `VocabularyError::Cycle { cycle: Vec<String> }`, trimmed to the cycle itself and rotated to its lexicographically smallest label. Pass 4 computes `strict_narrower` and runs unified post-closure `Unsatisfiable` checks across exclusive groups.
   4. **Persistence contract:** Persisted consumer storage (frontmatter, TOML, SQLite) must store canonical string labels, never positional `TagId` indices. Consumers rewriting user files should preserve unrecognized tags rather than silently stripping them.
 
-### 2.2 `Tag` / `TagGroup` Encapsulation & `LabelKind` Provenance
+### 2.2 `Tag` & `TagGroup` Encapsulation
 
 - **Encapsulated compile-time declarations ([tag.rs](../../../crates/tagonomy/src/tag.rs)):**
-  - Make `Tag` and `TagGroup` fields private so future additions never break struct literals.
+  - Make `Tag` and `TagGroup` fields private so future additions (such as hidden search aliases or deprecation metadata) never break struct literals.
   - Provide `TagGroup::new(name, cardinality)` and `const fn` getters (`name()`, `cardinality()`).
-  - Rename `Tag`'s `const fn` builders to `with_implies`, `with_aliases`, `with_deprecated_aliases`, and `with_scope_note`, freeing `label()`, `group()`, `implies()`, `aliases()`, `deprecated_aliases()`, `description()`, and `scope_note()` as `const fn` getters. Both sealed and open tags share full deprecated-alias parity.
-- **`LabelKind` (W3C SKOS §5 alignment):**
-  - Store `BTreeMap<Cow<'static, str>, LabelEntry>` where `LabelEntry { id: TagId, kind: LabelKind }` and `LabelKind = Canonical | Alias | DeprecatedAlias`.
-  - Keep `Vocabulary::resolve(&str) -> Result<TagId, TagLookupError>` intact; add `resolve_detailed(&str) -> Result<TagResolution, TagLookupError>`, `canonical_labels()`, and `deprecated_aliases() -> impl Iterator<Item = (&str, TagId)>`.
-  - Exclude `DeprecatedAlias` from `Vocabulary::labels()` and `Catalog::labels()` (widened to `&str`) so autocomplete and typo suggestions never recommend deprecated labels (SKOS `hiddenLabel`).
+  - Rename `Tag`'s `const fn` builders to `with_implies`, `with_aliases`, and `with_scope_note`, freeing `label()`, `group()`, `implies()`, `aliases()`, `description()`, and `scope_note()` as `const fn` getters.
+- **Label lookup & listings:**
+  - Store `BTreeMap<Cow<'static, str>, TagId>` mapping canonical labels and aliases to their `TagId` (`by_canonical_label` checks `self.info(id).label == label`).
+  - Keep `Vocabulary::resolve(&str) -> Result<TagId, TagLookupError>` intact and widen `Vocabulary::labels()` and `Catalog::labels()` from `&'static str` to `&str`.
 
 ### 2.3 Single-Owner 8-Byte `TagId` / `ItemId` & Sidecar Bridge
 
 - **Single-owner handles (`8` bytes, `Copy`, lifetime-free):**
-  - `TagId { index: u32, vocab_id: NonZeroU32 }` (`index` declared first so derived `Ord` matches vocabulary order) and symmetric `ItemId { index: u32, catalog_id: NonZeroU32 }`.
+  - `TagId { index: u32, owner: VocabularyId }` (`index` declared first so derived `Ord` matches vocabulary order) and symmetric `ItemId { index: u32, owner: NonZeroU32 }` (kept private since `Catalog<T>` stores payloads inline and needs no external sidecar guard).
   - Every `Vocabulary::new`, `VocabularyBuilder::build`, and `Vocabulary::extend` mints a fresh `VocabularyId(NonZeroU32)` (preserved across `Clone`).
   - **Why single-owner rather than split-owner (`sealed_id` + `open_id`):** Allowing a `TagId` from `v1` to pass validation on `v2 = v1.extend(...)` silently misclassifies items when a `v1`-lowered `Expr` (such as `!ExplicitTag(anime)` from `--ignore=anime --select=studio`) runs against a `TagSet` carrying a new open child of `anime` (`v2`), causes data-dependent short-circuit panics in `Expr::matches`, creates asymmetric behavior on chained `v0.extend(a)?.extend(b)?`, and forces `TagSet` to store `16` extra bytes to reconstruct `effective()`. Single-owner `TagId` adds only `4–8` bytes to `TagSet`, catches stale queries deterministically, and matches `ItemId`.
   - Implement structural `PartialEq` on `Vocabulary` and `Catalog<T>` (comparing indices/labels, ignoring instance IDs) so identical builds remain equal.
 - **Zero-generics sidecar hooks:**
-  - Expose `TagId::index(self) -> usize`, `Vocabulary::id(&self) -> VocabularyId`, and a small `TagTable<V>` secondary map (`vocab_id: VocabularyId`, `entries: Vec<Option<V>>`, zero `unsafe`). `TagTable::get(id)` panics on wrong `vocab_id` and returns `Option<&V>` for valid IDs. Consumers with sparse per-facet metadata use `BTreeMap<TagId, V>` directly without paying dense `Vec<Option<V>>` memory.
+  - Expose `TagId::index(self) -> usize`, `TagId::vocabulary_id(self) -> VocabularyId`, `Vocabulary::vocabulary_id(&self) -> VocabularyId`, and `TagSet::vocabulary_id(&self) -> VocabularyId`. Consumers with sparse per-facet metadata use `BTreeMap<TagId, V>` directly, while dense consumers can index a `Vec<Option<V>>` via `TagId::index()` guarded by `VocabularyId`.
 
 ### 2.4 Exact `TagSelection::to_expr()` Poset Collapse
 
@@ -168,12 +167,15 @@ Keeping `0.2` lean avoids speculative abstractions and preserves RICR:
 
 | Item | Status | Rationale / Concrete Revisit Trigger |
 | :--- | :--- | :--- |
+| **Hidden search aliases (W3C SKOS `hiddenLabel`)** | Deferred | Accepts permanent unlisted terms (alternate romanizations, common misspellings) on input while omitting them from `labels()` without implying retirement. Keep strictly separate from schema deprecation; add `with_hidden_aliases` additively once a consumer needs unlisted search synonyms. |
+| **Schema deprecation lifecycle (`deprecated_aliases` + warning channels)** | Deferred | Temporary soft-migration aliases require warning channels across `Vocabulary`, `Catalog`, and `Expr::parse`, not just one lookup method. Keep strictly separate from hidden search aliases; add only when a consumer needs non-breaking config renames rather than clean migrations. |
+| **Dense sidecar container (`TagTable<V>`)** | Deferred | Sparse consumers use `BTreeMap<TagId, V>` directly, while dense consumers can wrap `Vec<Option<V>>` using `TagId::index()` and `Vocabulary::vocabulary_id()`. Add a dedicated container only if ≥2 consumers duplicate dense owner-checked per-tag tables. |
 | **Dynamic runtime `TagGroup`s (`GroupId`)** | Deferred | Neither static catalogs nor two-speed personal organizers need config-created groups; replacing `&'static TagGroup` breaks standalone `Display` across 6 error/warning enums. Revisit if a consumer requires user-defined groups at runtime. |
 | **Graduation / upgrade `CollisionPolicy`** | Deferred | Silent or heuristic merging of an open tag with a newly added sealed tag risks semantic hijacking (RFC 6648 App. B). Fail loudly on `DuplicateLabel` in `0.2`; revisit when a consumer hits real schema-upgrade collisions. Never require syntactic `x-` prefixes on open tags. |
 | **Optional `serde` feature (`DeserializeSeed`)** | Deferred | `TagSet` and `Expr` store IDs rather than strings, so `serde` requires wrapper/seed boilerplate that ~3 lines of `info(id).label` + `normalize_ids` already replace. Revisit if consumers show real serialization friction. |
-| **`TagSet::from_labels` / `normalize_labels` & `Expr::parse_with_warnings`** | Deferred | Consumers already resolve strings via `resolve_detailed` to emit tailored unknown/group/deprecation diagnostics. Add only if repeated boilerplate emerges across ≥2 consumers. |
+| **`TagSet::from_labels` / `normalize_labels`** | Deferred | Consumers already resolve strings via `Vocabulary::resolve` to emit tailored unknown/group diagnostics. Add only if repeated boilerplate emerges across ≥2 consumers. |
 | **Open-tag items in `Catalog<T>`** | Deferred | `Catalog<T>` serves compile-time named selector registries (`omnicoach`). Keep `Catalog` sealed-tag-only in `0.2` (widening `Catalog::labels()` to `&str`). |
-| **Post-`0.2` entities, non-propagating links, & edge roles** | Out of scope for `0.2` | Prototype separately after `0.2` sidecars are battle-tested. Per-facet sidecars (`TagTable<V>` / `BTreeMap<TagId, V>`) avoid generic `Vocabulary<M>` virality; inert `related` edges (`see_also` for `omnicoach` `scope_note`s + `derived_from` for media graphs) are the main candidate to evaluate later; role-bearing resource links (`creator` vs. `about`) stay outside `TagSet`. Do not evolve `tagonomy` into an archetype ECS, OWL triple store, or eager file rewriter. |
+| **Post-`0.2` entities, non-propagating links, & edge roles** | Out of scope for `0.2` | Prototype separately after `0.2` sidecars are battle-tested. Per-facet sidecars (`BTreeMap<TagId, V>` or `TagId::index()` + `VocabularyId` tables) avoid generic `Vocabulary<M>` virality; inert `related` edges (`see_also` for `omnicoach` `scope_note`s + `derived_from` for media graphs) are the main candidate to evaluate later; role-bearing resource links (`creator` vs. `about`) stay outside `TagSet`. Do not evolve `tagonomy` into an archetype ECS, OWL triple store, or eager file rewriter. |
 
 ---
 
@@ -186,17 +188,18 @@ Each stage leaves `cargo test`, `cargo clippy --all-targets`, `cargo mutants --i
    - Precomputed traversal methods on `Vocabulary` (`direct_parents`, `direct_children`, `ancestors`, `descendants`, `is_root`, `is_leaf`).
    - Internal iterative topological sort replacing recursive `visit_post_order` (no new public error variants yet).
    - Leading-prefix `=explicit` syntax in `Expr::parse` (preserving internal `=`) and `Expr::display(&vocab)`.
-2. **Stage 2 — Consolidated `0.2` Breaking API & Hybrid Engine (landed as atomic commits):**
-   - `Tag` / `TagGroup` encapsulation (`TagGroup::new`, `Tag::with_*` builders, `const fn` getters, `with_deprecated_aliases`) + `LabelKind` (`resolve_detailed`, `canonical_labels`, `deprecated_aliases`, active-only `labels()`).
-   - `Errors<E>` wrapper (`Display`, `Error` with `source() -> None`, `Deref`, `IntoIterator`) + `Display`/`Error` on `TagConflict` and `Conflict`.
-   - `TagRecord` (`Cow<'static, str>`), `GroupPolicy`, `OpenTagSpec`, `VocabularyBuilder`, `Vocabulary::extend()`, iterative cycle detection returning `VocabularyError::Cycle`, `UnknownParent`, `ClosedGroup`, `Vocabulary::info` + `static_tag`.
-   - Single-owner 8-byte `TagId` / `ItemId`, `VocabularyId`, `TagTable<V>`, structural `PartialEq` on `Vocabulary` and `Catalog`, and `TagSet::{from_ids, normalize_ids}` with single-pass group validation.
-   - Two-sided `TagRef` + `Redundant` polarity + `Display` adapters for `ExprWarning`, `TagConflict`, and `Conflict`.
+2. **Stage 2 — Consolidated `0.2` Breaking API & Runtime Vocabulary Engine (landed as atomic commits):**
+   - `Errors<E>` wrapper (`Display`, `Error` with `source() -> None`, `Deref`, `IntoIterator`) + `Display`/`Error` on `TagConflict` and `Conflict` + conflict `Display` adapters.
+   - `Tag` / `TagGroup` encapsulation (`TagGroup::new`, `Tag::with_*` builders, `const fn` getters).
+   - Single-owner 8-byte `TagId` / `ItemId`, `VocabularyId`, `TagId::{index, vocabulary_id}`, `TagSet::vocabulary_id`, structural `PartialEq` on `Vocabulary` and `Catalog`, and `TagSet::{from_ids, normalize_ids}` with single-pass group validation.
+   - `TagRecord` (`Cow<'static, str>`), `GroupPolicy`, `OpenTagSpec`, `VocabularyBuilder`, `Vocabulary::extend()`, iterative cycle detection returning `VocabularyError::Cycle`, `UnknownParent`, `ClosedGroup`, `#[non_exhaustive] TagInfo<'a>`, `Vocabulary::info`, `static_tag`, and `group_policy`.
+   - Two-sided `TagRef` + `Redundant` polarity + `ExprWarning::display(&vocab)`.
    - Single-pass `omnicoach` migration ([rule_declaration/taxonomy.rs](../../../src/rule_declaration/taxonomy.rs), [rule_selection/taxonomy.rs](../../../src/rule_selection/taxonomy.rs), [rule_selection.rs](../../../src/rule_selection.rs)).
 3. **Stage 3 — Pre-`0.2` Followups (before tagging `0.2.0`):**
    - Evaluate and land owned `TagSelection` and `Selection` (replacing `From<TagSelection> for Expr` with `to_expr(&vocab)` so runtime-vocabulary consumers can store selections alongside `Vocabulary`).
    - Stronger `Expr::lint` checks for exhausted required groups (guarding `!members.is_empty()` for empty open required groups and restricting to effective negations so cross-group implications like `!=unix & !=linux` with `ebpf → linux` are not false positives).
-   - Re-check deferred items (`from_labels`, `serde`, graduation collision policy) against real consumer integration before tagging `0.2.0`.
+   - Re-check deferred items (`from_labels`, `serde`, graduation collision policy, hidden search aliases, deprecation lifecycle, `TagTable<V>`) against real consumer integration.
+   - **Cold-reader user-facing docs pass (`crates/tagonomy`):** Rewrite `Cargo.toml`, `README.md`, `lib.rs`, and public rustdoc from a cold-reader perspective once the `0.2` API settles, replacing internal enum jargon (such as `"Hybrid sealed/open"`) with plain compile-time/runtime descriptions.
 
 ---
 
