@@ -5,14 +5,14 @@
   ],
   "packageRules": [
     {
-      "description": "Keep unicode-ident capped at <1.0.25 until ra-ap-rustc_lexer / unicode-properties catch up (see Cargo.toml).",
+      "description": "Hold ra_ap_syntax PRs for manual approval until upstream moves off pre-release rowan 0.18.0-alpha.2 onto stable rowan 0.18 and ra-ap-rustc_unicode (see ROADMAP.md).",
       "matchManagers": [
         "cargo"
       ],
       "matchPackageNames": [
-        "unicode-ident"
+        "ra_ap_syntax"
       ],
-      "enabled": false
+      "dependencyDashboardApproval": true
     },
     {
       "description": "Update lockstep Ruff Python AST/parser crates together so workspace builds stay compilable.",
