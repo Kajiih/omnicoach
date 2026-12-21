@@ -1,6 +1,6 @@
 [package]
 name = "tagonomy"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 description = "Compile-time and runtime tag vocabularies, faceted tag sets, boolean queries, and specificity-ordered selection"
 readme = "README.md"
