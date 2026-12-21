@@ -572,7 +572,11 @@ impl Vocabulary {
         &self.children[id.index()]
     }
 
-    /// Every strictly broader tag that `id` implies (excluding `id` itself), in vocabulary order.
+    /// Every strictly broader tag that `id` implies across all groups (excluding `id` itself), in
+    /// vocabulary order.
+    ///
+    /// Includes cross-group implications. To restrict to `id`'s own group, filter with
+    /// `self.info(other).belongs_to(self.info(id).group)`.
     ///
     /// # Panics
     ///
@@ -587,7 +591,11 @@ impl Vocabulary {
             .map(move |other| TagId::new(owner, other))
     }
 
-    /// Every strictly narrower tag that implies `id` (excluding `id` itself), in vocabulary order.
+    /// Every strictly narrower tag that implies `id` across all groups (excluding `id` itself), in
+    /// vocabulary order.
+    ///
+    /// Includes cross-group implications. To restrict to `id`'s own group, filter with
+    /// `self.info(other).belongs_to(self.info(id).group)`.
     ///
     /// # Panics
     ///
@@ -600,7 +608,9 @@ impl Vocabulary {
             .map(move |other| TagId::new(owner, other))
     }
 
-    /// Whether `id` implies no broader tags.
+    /// Whether `id` implies no broader tags in any group.
+    ///
+    /// Considers cross-group implications as well as same-group parents.
     ///
     /// # Panics
     ///
@@ -611,7 +621,10 @@ impl Vocabulary {
         self.parents[id.index()].is_empty()
     }
 
-    /// Whether no narrower tag implies `id`.
+    /// Whether no narrower tag in any group implies `id`.
+    ///
+    /// Considers cross-group implications—for example, a tag in a sealed group is no longer a
+    /// full-graph leaf once a runtime tag in an open group implies it.
     ///
     /// # Panics
     ///

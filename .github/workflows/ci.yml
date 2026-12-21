@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@15a24e061f3e09073d17eac1a62c585088c9727d # v0.3.2
+    uses: Kajiih/CrabForge/.github/workflows/rust-ci.yml@645387f21ac6766a8406fa5c7adbd981f63e56b7 # v0.6.0
     permissions:
       contents: read
     with:
@@ -23,6 +23,8 @@ jobs:
       check_musl: true
       check_publish: false
       check_omnicoach: false
+      check_omnicoach_arch: false
+      check_deny: false
       extra_test_tools: "jj-cli@0.46.0"
 
   omnicoach-checks:

@@ -26,7 +26,7 @@ env:
 # (`zizmor` cache-poisoning rule).
 jobs:
   build:
-    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@15a24e061f3e09073d17eac1a62c585088c9727d # v0.3.2
+    uses: Kajiih/CrabForge/.github/workflows/rust-release-artifacts.yml@645387f21ac6766a8406fa5c7adbd981f63e56b7 # v0.6.0
     permissions:
       contents: read
     with:
