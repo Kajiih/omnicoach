@@ -17,7 +17,7 @@ pub(super) use self::context::{
 #[cfg(test)]
 pub(super) use self::foundation::CrossModuleRefFact;
 pub(crate) use self::foundation::{
-    ArchitectureConfig, ProjectConfigScope, ProjectTomlError, compile_glob,
+    ArchitectureConfig, ProjectConfigScope, ProjectTomlError, compile_glob, normalize_path_for_glob,
 };
 pub(super) use self::foundation::{
     ComponentFact, InvalidArchitectureComponentKind, ModuleFact, OverlayFileSource, ProjectFacts,

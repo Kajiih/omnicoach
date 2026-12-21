@@ -26,8 +26,7 @@ use crate::rule_catalog::{
     DiscoveryArgs, architecture_report_footer, code_report_footer, command_report_footer,
 };
 use crate::rule_selection::{
-    ConfigOverrides, load_architecture_config_for_paths, load_command_config, load_config,
-    load_config_for_paths,
+    ConfigOverrides, load_architecture_config_for_paths, load_command_config, load_config_for_paths,
 };
 
 /// Exit status returned when all checks succeed, `arch --if-configured` finds no declared
@@ -96,19 +95,151 @@ struct CliArgs {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Plain)]
     format: OutputFormat,
 
-    /// Run linter only on files/lines changed in VCS
-    #[arg(long)]
-    diff: bool,
-
-    /// Run linter comparing against a custom revision/commit (implies --diff)
-    #[arg(long)]
-    diff_rev: Option<String>,
+    #[command(flatten)]
+    diff: DiffArgs,
 
     #[command(flatten)]
-    config_overrides: ConfigOverrides,
+    config: ConfigPathArgs,
+
+    #[command(flatten)]
+    selection: RuleSelectionArgs,
 
     #[command(flatten)]
     discovery: DiscoveryArgs,
+}
+
+fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
+    let format = cli.format;
+    let discovery = cli.discovery;
+    let command = resolve_command(cli.subcommand, cli.config, cli.selection, cli.diff)?;
+    if let Some(output) = discovery.render(&command.discovery_overrides()) {
+        write_stdout_ignoring_broken_pipe(output?.as_bytes())?;
+        return Ok(EXIT_SUCCESS);
+    }
+
+    match command {
+        ResolvedCommand::Architecture {
+            paths,
+            config_path,
+            empty_policy,
+        } => {
+            let project_config = load_architecture(&paths, config_path.as_deref())?;
+            run_architecture(&paths, &project_config, format, empty_policy)
+        }
+        ResolvedCommand::Hook { agent } => {
+            match agent {
+                HookAgent::Antigravity { event } => {
+                    run_hook(|input| run_antigravity_hook(event, input))?;
+                }
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        ResolvedCommand::Code { options, overrides } => {
+            let config = load(
+                |effective| load_config_for_paths(&options.paths, effective),
+                &overrides,
+            )?;
+            run_code(&options, &config, format)
+        }
+        ResolvedCommand::Command {
+            cmd,
+            bypass_sandbox,
+            scratch_dir,
+            overrides,
+        } => {
+            let config = load(load_command_config, &overrides)?;
+            let Some(command) = cmd else {
+                return Err(anyhow::anyhow!(
+                    "missing required `--cmd` argument for `command`"
+                ));
+            };
+            let sandbox_mode = if bypass_sandbox {
+                SandboxMode::Bypassed
+            } else {
+                SandboxMode::Sandboxed
+            };
+            run_command_check(
+                &command,
+                sandbox_mode,
+                scratch_dir.as_deref(),
+                &config,
+                format,
+            )
+        }
+        ResolvedCommand::Graph { query, config_path } => {
+            let overrides = ConfigOverrides {
+                config_path,
+                ..ConfigOverrides::default()
+            };
+            let config = load(
+                |effective| load_config_for_paths(query.target_paths(), effective),
+                &overrides,
+            )?;
+            run_graph(query, &config.project.as_code_project_config())
+        }
+    }
+}
+
+enum ResolvedCommand {
+    Architecture {
+        paths: Vec<PathBuf>,
+        config_path: Option<PathBuf>,
+        empty_policy: EmptyArchitecturePolicy,
+    },
+    Code {
+        options: LintOptions,
+        overrides: ConfigOverrides,
+    },
+    Command {
+        cmd: Option<String>,
+        bypass_sandbox: bool,
+        scratch_dir: Option<PathBuf>,
+        overrides: ConfigOverrides,
+    },
+    Graph {
+        query: ResolvedGraphQuery,
+        config_path: Option<PathBuf>,
+    },
+    Hook {
+        agent: HookAgent,
+    },
+}
+
+impl ResolvedCommand {
+    fn discovery_overrides(&self) -> ConfigOverrides {
+        match self {
+            Self::Code { overrides, .. } | Self::Command { overrides, .. } => overrides.clone(),
+            Self::Architecture { config_path, .. } | Self::Graph { config_path, .. } => {
+                ConfigOverrides {
+                    config_path: config_path.clone(),
+                    ..ConfigOverrides::default()
+                }
+            }
+            Self::Hook { .. } => ConfigOverrides::default(),
+        }
+    }
+}
+
+enum ResolvedGraphQuery {
+    Overview(GraphOptions),
+    Find(FindQueryOptions),
+    Slice(SliceQueryOptions),
+}
+
+impl ResolvedGraphQuery {
+    fn target_paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Overview(options) => &options.paths,
+            Self::Find(options) => &options.paths,
+            Self::Slice(options) => &options.paths,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyArchitecturePolicy {
+    FailClosed,
+    Skip,
 }
 
 #[derive(Subcommand, Debug)]
@@ -145,17 +276,17 @@ enum HookAgent {
 }
 
 /// Arguments for `omnicoach arch`.
-///
-/// Global `--select` and `--ignore` flags are rejected because `arch` always evaluates every
-/// architecture check across the full enclosing project.
 #[derive(Args, Debug)]
 struct ArchitectureArgs {
     /// Paths to verify (expands to each enclosing project)
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
 
+    #[command(flatten)]
+    config: ConfigPathArgs,
+
     /// Skip and exit 0 with a note in plain output when no architecture declaration is found (conflicts with `--config`)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "config_path")]
     if_configured: bool,
 }
 
@@ -165,13 +296,14 @@ struct CodeArgs {
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
 
-    /// Run linter only on files/lines changed in VCS
-    #[arg(long)]
-    diff: bool,
+    #[command(flatten)]
+    diff: DiffArgs,
 
-    /// Run linter comparing against a custom revision/commit (implies --diff)
-    #[arg(long)]
-    diff_rev: Option<String>,
+    #[command(flatten)]
+    config: ConfigPathArgs,
+
+    #[command(flatten)]
+    selection: RuleSelectionArgs,
 }
 
 #[derive(Args, Debug)]
@@ -187,6 +319,12 @@ struct CommandArgs {
     /// Active session scratch directory for scratch-scoped command rules
     #[arg(long, value_name = "PATH")]
     scratch_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    config: ConfigPathArgs,
+
+    #[command(flatten)]
+    selection: RuleSelectionArgs,
 }
 
 #[derive(Args, Debug)]
@@ -207,6 +345,9 @@ struct GraphArgs {
     /// Omit language signatures and emit compact bidirectional nodes (`F2` instead of `F3`)
     #[arg(long)]
     no_signatures: bool,
+
+    #[command(flatten)]
+    config: ConfigPathArgs,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +380,9 @@ struct FindArgs {
     /// Maximum number of matches to return
     #[arg(long, default_value_t = 20)]
     limit: usize,
+
+    #[command(flatten)]
+    config: ConfigPathArgs,
 }
 
 #[derive(Args, Debug)]
@@ -258,43 +402,89 @@ struct SliceArgs {
     /// Approximate total token budget for the slice invocation (`1 token ~= 4 bytes`)
     #[arg(long, default_value_t = 2000)]
     budget: usize,
+
+    #[command(flatten)]
+    config: ConfigPathArgs,
 }
 
-fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
-    if let Some(output) = cli.discovery.render(&cli.config_overrides) {
-        write_stdout_ignoring_broken_pipe(output?.as_bytes())?;
-        return Ok(EXIT_SUCCESS);
+#[derive(Args, Debug, Default, Clone)]
+struct DiffArgs {
+    /// Run linter only on files/lines changed in VCS
+    #[arg(long)]
+    diff: bool,
+
+    /// Run linter comparing against a custom revision/commit (implies --diff)
+    #[arg(long)]
+    diff_rev: Option<String>,
+}
+
+impl DiffArgs {
+    const fn has_any(&self) -> bool {
+        self.diff || self.diff_rev.is_some()
     }
 
-    let Some(subcommand) = cli.subcommand else {
-        let config = load(load_config, &cli.config_overrides)?;
-        let options = LintOptions {
-            paths: vec![PathBuf::from(".")],
-            diff: cli.diff,
-            diff_rev: cli.diff_rev,
-        };
-        return run_code(&options, &config, cli.format);
+    fn into_lint_options(self, paths: Vec<PathBuf>, top: Self) -> LintOptions {
+        LintOptions {
+            paths,
+            diff: self.diff || top.diff,
+            diff_rev: self.diff_rev.or(top.diff_rev),
+        }
+    }
+}
+
+#[derive(Args, Debug, Default, Clone)]
+struct ConfigPathArgs {
+    /// Path to the configuration file (overrides `.omnicoach.toml` discovery)
+    #[arg(long = "config", value_name = "PATH")]
+    config_path: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Default, Clone)]
+struct RuleSelectionArgs {
+    /// Comma-separated rule or tag selectors to enable (overrides `select` and `ignore` in `.omnicoach.toml`)
+    #[arg(long, value_delimiter = ',', value_name = "SELECTOR")]
+    select: Option<Vec<String>>,
+
+    /// Comma-separated rule or tag selectors to disable
+    #[arg(long, value_delimiter = ',', value_name = "SELECTOR")]
+    ignore: Vec<String>,
+}
+
+impl RuleSelectionArgs {
+    const fn has_any(&self) -> bool {
+        self.select.is_some() || !self.ignore.is_empty()
+    }
+}
+
+fn resolve_command(
+    subcommand: Option<DomainCommand>,
+    top_config: ConfigPathArgs,
+    top_selection: RuleSelectionArgs,
+    top_diff: DiffArgs,
+) -> anyhow::Result<ResolvedCommand> {
+    let Some(subcommand) = subcommand else {
+        return Ok(ResolvedCommand::Code {
+            options: top_diff.into_lint_options(vec![PathBuf::from(".")], DiffArgs::default()),
+            overrides: ConfigOverrides {
+                config_path: top_config.config_path,
+                select: top_selection.select,
+                ignore: top_selection.ignore,
+            },
+        });
     };
 
     match subcommand {
         DomainCommand::Architecture(args) => {
-            if cli.config_overrides.select.is_some()
-                || !cli.config_overrides.ignore.is_empty()
-                || cli.diff
-                || cli.diff_rev.is_some()
-            {
+            if top_selection.has_any() || top_diff.has_any() {
                 anyhow::bail!(
                     "`omnicoach arch` always checks the full project with all architecture checks \
                      and does not accept `--select`, `--ignore`, `--diff`, or `--diff-rev`"
                 );
             }
-            // Enforced here rather than via `clap`'s `conflicts_with` because `--config` is a
-            // global arg on `CliArgs` and `clap` validates subcommands before propagating parent
-            // globals (`omnicoach --config <path> arch --if-configured` would bypass it).
-            let empty_policy = match (
-                cli.config_overrides.config_path.is_some(),
-                args.if_configured,
-            ) {
+            let config_path = merge_config_path(top_config.config_path, args.config.config_path)?;
+            let empty_policy = match (config_path.is_some(), args.if_configured) {
+                // `ArchitectureArgs::if_configured` rejects subcommand `--config` in clap; this
+                // branch guards top-level `--config <PATH> arch --if-configured`.
                 (true, true) => {
                     anyhow::bail!(
                         "`omnicoach arch` does not accept `--if-configured` together with `--config`"
@@ -303,67 +493,129 @@ fn dispatch(cli: CliArgs) -> anyhow::Result<u8> {
                 (false, true) => EmptyArchitecturePolicy::Skip,
                 (_, false) => EmptyArchitecturePolicy::FailClosed,
             };
-            let config = load(
-                |effective| load_architecture_config_for_paths(&args.paths, effective),
-                &cli.config_overrides,
-            )?;
-            run_architecture(&args.paths, &config.project, cli.format, empty_policy)
+            Ok(ResolvedCommand::Architecture {
+                paths: args.paths,
+                config_path,
+                empty_policy,
+            })
         }
         DomainCommand::Hook(args) => {
-            match args.agent {
-                HookAgent::Antigravity { event } => {
-                    run_hook(|input| run_antigravity_hook(event, input))?;
-                }
+            if top_config.config_path.is_some() || top_selection.has_any() || top_diff.has_any() {
+                anyhow::bail!(
+                    "`omnicoach hook` does not accept `--config`, `--select`, `--ignore`, \
+                     `--diff`, or `--diff-rev`"
+                );
             }
-            Ok(EXIT_SUCCESS)
+            Ok(ResolvedCommand::Hook { agent: args.agent })
         }
         DomainCommand::Code(args) => {
-            let options = build_code_lint_options(args, cli.diff, cli.diff_rev);
-            let config = load(
-                |overrides| load_config_for_paths(&options.paths, overrides),
-                &cli.config_overrides,
-            )?;
-            run_code(&options, &config, cli.format)
+            let overrides =
+                merge_config_overrides(top_config, args.config, top_selection, args.selection)?;
+            let options = args.diff.into_lint_options(args.paths, top_diff);
+            Ok(ResolvedCommand::Code { options, overrides })
         }
         DomainCommand::Command(args) => {
-            let config = load(load_command_config, &cli.config_overrides)?;
-            let Some(command) = args.cmd else {
-                return Err(anyhow::anyhow!(
-                    "missing required `--cmd` argument for `command`"
-                ));
-            };
-            let sandbox_mode = if args.bypass_sandbox {
-                SandboxMode::Bypassed
-            } else {
-                SandboxMode::Sandboxed
-            };
-            run_command_check(
-                &command,
-                sandbox_mode,
-                args.scratch_dir.as_deref(),
-                &config,
-                cli.format,
-            )
+            if top_diff.has_any() {
+                anyhow::bail!("`omnicoach command` does not accept `--diff` or `--diff-rev`");
+            }
+            let overrides =
+                merge_config_overrides(top_config, args.config, top_selection, args.selection)?;
+            Ok(ResolvedCommand::Command {
+                cmd: args.cmd,
+                bypass_sandbox: args.bypass_sandbox,
+                scratch_dir: args.scratch_dir,
+                overrides,
+            })
         }
         DomainCommand::Graph(args) => {
-            let config = load(
-                |overrides| load_config_for_paths(graph_target_paths(&args), overrides),
-                &cli.config_overrides,
-            )?;
-            run_graph(args, &config)
+            if top_selection.has_any() || top_diff.has_any() {
+                anyhow::bail!(
+                    "`omnicoach graph` does not accept `--select`, `--ignore`, `--diff`, or \
+                     `--diff-rev`"
+                );
+            }
+            resolve_graph_command(args, top_config.config_path)
         }
     }
 }
 
-fn build_code_lint_options(
-    args: CodeArgs,
-    top_diff: bool,
-    top_diff_rev: Option<String>,
-) -> LintOptions {
-    LintOptions {
-        paths: args.paths,
-        diff: args.diff || top_diff,
-        diff_rev: args.diff_rev.or(top_diff_rev),
+fn resolve_graph_command(
+    args: GraphArgs,
+    top_config_path: Option<PathBuf>,
+) -> anyhow::Result<ResolvedCommand> {
+    let (query, sub_config_path) = match args.query {
+        None => (
+            ResolvedGraphQuery::Overview(GraphOptions {
+                paths: args.paths,
+                depth: args.depth.map(|depth| match depth {
+                    GraphDepthArg::Module => ProjectDepth::ModuleOnly,
+                    GraphDepthArg::Public => ProjectDepth::PublicSurface,
+                    GraphDepthArg::Full => ProjectDepth::Full,
+                }),
+                format: if args.no_signatures {
+                    GraphOutputFormat::CompactBi
+                } else {
+                    GraphOutputFormat::AnnotatedStubs
+                },
+            }),
+            args.config.config_path,
+        ),
+        Some(GraphQueryCommand::Find(find_args)) => (
+            ResolvedGraphQuery::Find(FindQueryOptions {
+                pattern: find_args.pattern,
+                paths: find_args.paths,
+                limit: find_args.limit,
+            }),
+            find_args.config.config_path,
+        ),
+        Some(GraphQueryCommand::Slice(slice_args)) => (
+            ResolvedGraphQuery::Slice(SliceQueryOptions {
+                symbols: slice_args.symbols,
+                paths: slice_args.paths,
+                hops: slice_args.hops,
+                budget: slice_args.budget,
+            }),
+            slice_args.config.config_path,
+        ),
+    };
+    let config_path = merge_config_path(top_config_path, sub_config_path)?;
+    Ok(ResolvedCommand::Graph { query, config_path })
+}
+
+fn merge_config_overrides(
+    top_config: ConfigPathArgs,
+    sub_config: ConfigPathArgs,
+    top_selection: RuleSelectionArgs,
+    sub_selection: RuleSelectionArgs,
+) -> anyhow::Result<ConfigOverrides> {
+    let config_path = merge_config_path(top_config.config_path, sub_config.config_path)?;
+    let select = match (top_selection.select, sub_selection.select) {
+        (Some(mut top), Some(sub)) => {
+            top.extend(sub);
+            Some(top)
+        }
+        (Some(selected), None) | (None, Some(selected)) => Some(selected),
+        (None, None) => None,
+    };
+    let mut ignore = top_selection.ignore;
+    ignore.extend(sub_selection.ignore);
+    Ok(ConfigOverrides {
+        config_path,
+        select,
+        ignore,
+    })
+}
+
+fn merge_config_path(
+    top: Option<PathBuf>,
+    sub: Option<PathBuf>,
+) -> anyhow::Result<Option<PathBuf>> {
+    match (top, sub) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("`--config` cannot be specified both before and after a subcommand")
+        }
+        (Some(path), None) | (None, Some(path)) => Ok(Some(path)),
+        (None, None) => Ok(None),
     }
 }
 
@@ -374,10 +626,24 @@ fn load<E: std::fmt::Display>(
 ) -> anyhow::Result<Config> {
     let config = loader(overrides)
         .map_err(|error| anyhow::anyhow!("Failed to load configuration: {error}"))?;
-    for warning in &config.warnings {
+    print_config_warnings(&config.warnings);
+    Ok(config)
+}
+
+fn load_architecture(
+    paths: &[PathBuf],
+    config_path: Option<&Path>,
+) -> anyhow::Result<ProjectConfig> {
+    let loaded = load_architecture_config_for_paths(paths, config_path)
+        .map_err(|error| anyhow::anyhow!("Failed to load configuration: {error}"))?;
+    print_config_warnings(&loaded.warnings);
+    Ok(loaded.project)
+}
+
+fn print_config_warnings(warnings: &[String]) {
+    for warning in warnings {
         let _ = writeln!(io::stderr().lock(), "Warning: {warning}");
     }
-    Ok(config)
 }
 
 /// Reads the hook payload from stdin and prints the response, failing open (no output) on any
@@ -414,12 +680,6 @@ fn run_hook_io<R: io::Read, W: io::Write, E: std::fmt::Display>(
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EmptyArchitecturePolicy {
-    FailClosed,
-    Skip,
 }
 
 fn run_architecture(
@@ -613,49 +873,11 @@ fn render_command_diagnostics(
     Ok(EXIT_SUCCESS)
 }
 
-fn graph_target_paths(args: &GraphArgs) -> &[PathBuf] {
-    match &args.query {
-        None => &args.paths,
-        Some(GraphQueryCommand::Find(find_args)) => &find_args.paths,
-        Some(GraphQueryCommand::Slice(slice_args)) => &slice_args.paths,
-    }
-}
-
-fn run_graph(args: GraphArgs, config: &Config) -> anyhow::Result<u8> {
-    let output = match args.query {
-        None => {
-            let options = GraphOptions {
-                paths: args.paths,
-                depth: args.depth.map(|depth| match depth {
-                    GraphDepthArg::Module => ProjectDepth::ModuleOnly,
-                    GraphDepthArg::Public => ProjectDepth::PublicSurface,
-                    GraphDepthArg::Full => ProjectDepth::Full,
-                }),
-                format: if args.no_signatures {
-                    GraphOutputFormat::CompactBi
-                } else {
-                    GraphOutputFormat::AnnotatedStubs
-                },
-            };
-            generate_graph(&options, &config.project)?
-        }
-        Some(GraphQueryCommand::Find(find_args)) => run_find_query(
-            &FindQueryOptions {
-                pattern: find_args.pattern,
-                paths: find_args.paths,
-                limit: find_args.limit,
-            },
-            &config.project,
-        )?,
-        Some(GraphQueryCommand::Slice(slice_args)) => run_slice_query(
-            &SliceQueryOptions {
-                symbols: slice_args.symbols,
-                paths: slice_args.paths,
-                hops: slice_args.hops,
-                budget: slice_args.budget,
-            },
-            &config.project,
-        )?,
+fn run_graph(query: ResolvedGraphQuery, project_config: &ProjectConfig) -> anyhow::Result<u8> {
+    let output = match query {
+        ResolvedGraphQuery::Overview(options) => generate_graph(&options, project_config)?,
+        ResolvedGraphQuery::Find(options) => run_find_query(&options, project_config)?,
+        ResolvedGraphQuery::Slice(options) => run_slice_query(&options, project_config)?,
     };
     write_stdout_ignoring_broken_pipe(output.as_bytes())?;
     Ok(EXIT_SUCCESS)
@@ -704,8 +926,8 @@ mod tests {
     };
 
     use super::{
-        CliArgs, CodeArgs, EXIT_ERROR, EXIT_SUCCESS, EXIT_VIOLATIONS, build_code_lint_options,
-        handle_clap_error, map_clap_exit_code, render_command_diagnostics, run_from_args,
+        CliArgs, DiffArgs, EXIT_ERROR, EXIT_SUCCESS, EXIT_VIOLATIONS, dispatch, handle_clap_error,
+        map_clap_exit_code, render_command_diagnostics, resolve_command, run_from_args,
         run_hook_io, write_ignoring_broken_pipe, write_line_ignoring_broken_pipe,
     };
 
@@ -760,12 +982,12 @@ mod tests {
     #[case::clean_json("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "--format", "json", "code"], EXIT_SUCCESS)]
     #[case::violation_plain("k = 1\n", &["--select", "single-letter-name", "code"], EXIT_VIOLATIONS)]
     #[case::violation_json("k = 1\n", &["--select", "single-letter-name", "--format", "json", "code"], EXIT_VIOLATIONS)]
-    #[case::graph_default("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph"], EXIT_SUCCESS)]
-    #[case::graph_module("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph", "--depth", "module"], EXIT_SUCCESS)]
-    #[case::graph_public_compact("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph", "--depth", "public", "--no-signatures"], EXIT_SUCCESS)]
-    #[case::graph_full("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph", "--depth", "full"], EXIT_SUCCESS)]
-    #[case::graph_find("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph", "find", "compute_total"], EXIT_SUCCESS)]
-    #[case::graph_slice("def compute_total() -> int:\n    return 0\n", &["--select", "single-letter-name", "graph", "slice", "compute_total", "--path"], EXIT_SUCCESS)]
+    #[case::graph_default("def compute_total() -> int:\n    return 0\n", &["graph"], EXIT_SUCCESS)]
+    #[case::graph_module("def compute_total() -> int:\n    return 0\n", &["graph", "--depth", "module"], EXIT_SUCCESS)]
+    #[case::graph_public_compact("def compute_total() -> int:\n    return 0\n", &["graph", "--depth", "public", "--no-signatures"], EXIT_SUCCESS)]
+    #[case::graph_full("def compute_total() -> int:\n    return 0\n", &["graph", "--depth", "full"], EXIT_SUCCESS)]
+    #[case::graph_find("def compute_total() -> int:\n    return 0\n", &["graph", "find", "compute_total"], EXIT_SUCCESS)]
+    #[case::graph_slice("def compute_total() -> int:\n    return 0\n", &["graph", "slice", "compute_total", "--path"], EXIT_SUCCESS)]
     fn run_from_args_reports_file_and_graph_outcomes(
         #[case] source: &str,
         #[case] prefix_args: &[&str],
@@ -921,7 +1143,7 @@ mod tests {
     #[case::subcommand_diff_only(true, false, Some("sub"), None, true, Some("sub"))]
     #[case::toplevel_diff_only(false, true, None, Some("top"), true, Some("top"))]
     #[case::both_diffs_subcommand_rev_wins(true, true, Some("sub"), Some("top"), true, Some("sub"))]
-    fn build_code_lint_options_merges_subcommand_and_toplevel_diff_flags(
+    fn diff_args_merges_subcommand_and_toplevel_diff_flags(
         #[case] sub_diff: bool,
         #[case] top_diff: bool,
         #[case] sub_rev: Option<&str>,
@@ -929,15 +1151,238 @@ mod tests {
         #[case] expected_diff: bool,
         #[case] expected_rev: Option<&str>,
     ) {
-        let code_args = CodeArgs {
-            paths: vec![PathBuf::from("src")],
+        let sub = DiffArgs {
             diff: sub_diff,
             diff_rev: sub_rev.map(str::to_owned),
         };
-        let options = build_code_lint_options(code_args, top_diff, top_rev.map(str::to_owned));
+        let top = DiffArgs {
+            diff: top_diff,
+            diff_rev: top_rev.map(str::to_owned),
+        };
+        let options = sub.into_lint_options(vec![PathBuf::from("src")], top);
 
         assert_eq!(options.diff, expected_diff);
         assert_eq!(options.diff_rev.as_deref(), expected_rev);
+    }
+
+    #[rstest::rstest]
+    #[case::arch(&["omnicoach", "arch", "--help"], true, false)]
+    #[case::graph(&["omnicoach", "graph", "--help"], true, false)]
+    #[case::graph_find(&["omnicoach", "graph", "find", "--help"], true, false)]
+    #[case::graph_slice(&["omnicoach", "graph", "slice", "--help"], true, false)]
+    #[case::hook(&["omnicoach", "hook", "--help"], false, false)]
+    #[case::hook_antigravity(&["omnicoach", "hook", "antigravity", "--help"], false, false)]
+    #[case::code(&["omnicoach", "code", "--help"], true, true)]
+    #[case::command(&["omnicoach", "command", "--help"], true, true)]
+    fn subcommand_help_scopes_config_and_rule_selection_flags(
+        #[case] args: &[&str],
+        #[case] expect_config: bool,
+        #[case] expect_selection: bool,
+    ) {
+        let rendered = clap::Parser::try_parse_from(args)
+            .map(|_: CliArgs| ())
+            .unwrap_err()
+            .render()
+            .to_string();
+
+        assert_eq!(
+            rendered.contains("--config <PATH>"),
+            expect_config,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.contains("--select <SELECTOR>"),
+            expect_selection,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.contains("--ignore <SELECTOR>"),
+            expect_selection,
+            "{rendered}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::graph_sub_select(&["omnicoach", "graph", "--select", "naming"], "unexpected argument")]
+    #[case::graph_sub_ignore(&["omnicoach", "graph", "--ignore", "naming"], "unexpected argument")]
+    #[case::hook_sub_config(&["omnicoach", "hook", "--config", "a.toml", "antigravity", "pre-tool-use"], "unexpected argument")]
+    #[case::hook_sub_select(&["omnicoach", "hook", "--select", "naming", "antigravity", "pre-tool-use"], "unexpected argument")]
+    #[case::arch_sub_select(&["omnicoach", "arch", "--select", "naming"], "unexpected argument")]
+    #[case::arch_sub_ignore(&["omnicoach", "arch", "--ignore", "naming"], "unexpected argument")]
+    #[case::arch_sub_config_conflicts_with_if_configured(&["omnicoach", "arch", "--config", "a.toml", "--if-configured"], "cannot be used with")]
+    fn cli_args_rejects_out_of_scope_subcommand_flags_at_parse_time(
+        #[case] args: &[&str],
+        #[case] expected_fragment: &str,
+    ) {
+        let error = clap::Parser::try_parse_from(args)
+            .map(|_: CliArgs| ())
+            .unwrap_err()
+            .render()
+            .to_string();
+
+        assert!(error.contains(expected_fragment), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::graph_top_select(&["omnicoach", "--select", "naming", "graph"], "`omnicoach graph` does not accept")]
+    #[case::graph_top_diff(&["omnicoach", "--diff", "graph"], "`omnicoach graph` does not accept")]
+    #[case::command_top_diff(&["omnicoach", "--diff", "command", "--cmd", "cargo test"], "`omnicoach command` does not accept")]
+    #[case::command_top_diff_rev(&["omnicoach", "--diff-rev", "@-", "command", "--cmd", "cargo test"], "`omnicoach command` does not accept")]
+    #[case::hook_top_config(&["omnicoach", "--config", "a.toml", "hook", "antigravity", "pre-tool-use"], "`omnicoach hook` does not accept")]
+    #[case::hook_top_select(&["omnicoach", "--select", "naming", "hook", "antigravity", "pre-tool-use"], "`omnicoach hook` does not accept")]
+    #[case::hook_top_diff(&["omnicoach", "--diff", "hook", "antigravity", "pre-tool-use"], "`omnicoach hook` does not accept")]
+    #[case::code_duplicate_config(&["omnicoach", "--config", "a.toml", "code", "--config", "b.toml"], "cannot be specified both before and after")]
+    #[case::command_duplicate_config(&["omnicoach", "--config", "a.toml", "command", "--config", "b.toml", "--cmd", "cargo test"], "cannot be specified both before and after")]
+    #[case::arch_duplicate_config(&["omnicoach", "--config", "a.toml", "arch", "--config", "b.toml"], "cannot be specified both before and after")]
+    #[case::graph_duplicate_top_and_sub_config(&["omnicoach", "--config", "a.toml", "graph", "--config", "b.toml"], "cannot be specified both before and after")]
+    #[case::graph_duplicate_top_and_find_config(&["omnicoach", "--config", "a.toml", "graph", "find", "--config", "b.toml", "compute_total"], "cannot be specified both before and after")]
+    #[case::graph_duplicate_top_and_slice_config(&["omnicoach", "--config", "a.toml", "graph", "slice", "--config", "b.toml", "compute_total"], "cannot be specified both before and after")]
+    #[case::arch_top_select_with_explain(&["omnicoach", "--select", "naming", "arch", "--explain", "single-letter-name"], "`omnicoach arch` always checks")]
+    #[case::arch_top_config_with_if_configured_and_list(&["omnicoach", "--config", "a.toml", "arch", "--if-configured", "--list-rules"], "does not accept `--if-configured` together with `--config`")]
+    fn dispatch_rejects_incompatible_and_duplicate_flags(
+        #[case] args: &[&str],
+        #[case] expected_fragment: &str,
+    ) {
+        let parsed: CliArgs = clap::Parser::try_parse_from(args).expect("parse cli args");
+        let error = dispatch(parsed).expect_err("dispatch should reject incompatible flags");
+
+        assert!(error.to_string().contains(expected_fragment), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::bare_top_level(
+        &["omnicoach", "--config", "top.toml", "--select", "naming", "--ignore", "testing"],
+        Some("top.toml"),
+        Some(&["naming"][..]),
+        &["testing"][..],
+    )]
+    #[case::code_combines_top_and_sub_selection(
+        &["omnicoach", "--config", "cfg.toml", "--select", "naming", "--ignore", "opinionated", "code", "--select", "testing", "--ignore", "safety"],
+        Some("cfg.toml"),
+        Some(&["naming", "testing"][..]),
+        &["opinionated", "safety"][..],
+    )]
+    #[case::code(
+        &["omnicoach", "code", "--config", "code.toml", "--select", "naming", "--ignore", "testing"],
+        Some("code.toml"),
+        Some(&["naming"][..]),
+        &["testing"][..],
+    )]
+    #[case::command(
+        &["omnicoach", "command", "--config", "cmd.toml", "--select", "command", "--list-rules"],
+        Some("cmd.toml"),
+        Some(&["command"][..]),
+        &[][..],
+    )]
+    #[case::arch(
+        &["omnicoach", "arch", "--config", "arch.toml", "--explain", "single-letter-name"],
+        Some("arch.toml"),
+        None,
+        &[][..],
+    )]
+    #[case::graph(
+        &["omnicoach", "graph", "--config", "graph.toml", "--explain", "single-letter-name"],
+        Some("graph.toml"),
+        None,
+        &[][..],
+    )]
+    #[case::graph_find(
+        &["omnicoach", "graph", "find", "--config", "find.toml", "item"],
+        Some("find.toml"),
+        None,
+        &[][..],
+    )]
+    #[case::graph_slice(
+        &["omnicoach", "graph", "slice", "--config", "slice.toml", "item"],
+        Some("slice.toml"),
+        None,
+        &[][..],
+    )]
+    #[case::hook(
+        &["omnicoach", "hook", "antigravity", "pre-tool-use", "--list-rules"],
+        None,
+        None,
+        &[][..],
+    )]
+    fn resolved_command_discovery_overrides_forwards_subcommand_flags(
+        #[case] args: &[&str],
+        #[case] expected_config: Option<&str>,
+        #[case] expected_select: Option<&[&str]>,
+        #[case] expected_ignore: &[&str],
+    ) {
+        let parsed: CliArgs = clap::Parser::try_parse_from(args).expect("parse cli args");
+        let resolved = resolve_command(
+            parsed.subcommand,
+            parsed.config,
+            parsed.selection,
+            parsed.diff,
+        )
+        .expect("resolve command");
+        let overrides = resolved.discovery_overrides();
+
+        assert_eq!(
+            overrides.config_path.as_deref(),
+            expected_config.map(std::path::Path::new)
+        );
+        assert_eq!(
+            overrides.select,
+            expected_select.map(|items| items.iter().copied().map(str::to_owned).collect())
+        );
+        assert_eq!(
+            overrides.ignore,
+            expected_ignore
+                .iter()
+                .copied()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::top_config_graph(&["--config", "{cfg}", "graph", "{target}"], EXIT_SUCCESS)]
+    #[case::graph_config(&["graph", "--config", "{cfg}", "{target}"], EXIT_SUCCESS)]
+    #[case::top_config_graph_find(&["--config", "{cfg}", "graph", "find", "compute_total", "{target}"], EXIT_SUCCESS)]
+    #[case::graph_find_config(&["graph", "find", "--config", "{cfg}", "compute_total", "{target}"], EXIT_SUCCESS)]
+    #[case::top_config_graph_slice(&["--config", "{cfg}", "graph", "slice", "compute_total", "--path", "{target}"], EXIT_SUCCESS)]
+    #[case::graph_slice_config(&["graph", "slice", "--config", "{cfg}", "compute_total", "--path", "{target}"], EXIT_SUCCESS)]
+    #[case::code_subcommand_config_overrides_broken_repo_and_ignores_rule(&["code", "--config", "{cfg}", "{violation_target}"], EXIT_SUCCESS)]
+    #[case::code_subcommand_select_overrides_config_ignore(&["code", "--config", "{cfg}", "--select", "single-letter-name", "{violation_target}"], EXIT_VIOLATIONS)]
+    #[case::code_subcommand_ignore_suppresses_selected_tag(&["code", "--config", "{cfg}", "--select", "naming", "--ignore", "single-letter-name", "{violation_target}"], EXIT_SUCCESS)]
+    #[case::command_subcommand_config_ignores_rule(&["command", "--config", "{cfg}", "--scratch-dir", "/session/scratch", "--cmd", "rm -f /session/scratch/status.txt"], EXIT_SUCCESS)]
+    #[case::command_subcommand_select_overrides_config_ignore(&["command", "--config", "{cfg}", "--select", "rm-in-scratch", "--scratch-dir", "/session/scratch", "--cmd", "rm -f /session/scratch/status.txt"], EXIT_VIOLATIONS)]
+    #[case::command_subcommand_ignore_suppresses_selected_tag(&["command", "--config", "{cfg}", "--select", "command", "--ignore", "rm-in-scratch", "--scratch-dir", "/session/scratch", "--cmd", "rm -f /session/scratch/status.txt"], EXIT_SUCCESS)]
+    fn run_from_args_accepts_scoped_config_placements(
+        #[case] template: &[&str],
+        #[case] expected: u8,
+    ) {
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_path = config_dir.path().join("override.toml");
+        std::fs::write(
+            &config_path,
+            "ignore = [\"single-letter-name\", \"rm-in-scratch\"]\n",
+        )
+        .unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            target_dir.path().join(".omnicoach.toml"),
+            "select = [\"nonexistent-rule\"]\n",
+        )
+        .unwrap();
+        let target = target_dir.path().join("sample.py");
+        std::fs::write(&target, "def compute_total() -> int:\n    return 0\n").unwrap();
+        let violation_target = target_dir.path().join("violation.py");
+        std::fs::write(&violation_target, "k = 1\n").unwrap();
+        let config_arg = config_path.display().to_string();
+        let target_path = target.display().to_string();
+        let violation_path = violation_target.display().to_string();
+        let mut args = vec!["omnicoach".to_owned()];
+        args.extend(template.iter().map(|part| {
+            part.replace("{cfg}", &config_arg)
+                .replace("{target}", &target_path)
+                .replace("{violation_target}", &violation_path)
+        }));
+
+        assert_eq!(run_from_args(args), expected);
     }
 
     #[rstest::rstest]

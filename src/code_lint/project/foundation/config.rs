@@ -187,15 +187,12 @@ pub enum ProjectTomlError {
 }
 
 /// Whether a [`ProjectConfig`] applies only to projects under its `root_dir` (respecting
-/// closer `.omnicoach.toml` files), came from user-global fallback configuration, or overrides
-/// discovery for every evaluated project.
+/// closer `.omnicoach.toml` files) or overrides discovery for every evaluated project.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectConfigScope {
     /// Discovered from repository configuration or defaults.
     #[default]
     Discovered,
-    /// Loaded from user-global configuration when no repository `.omnicoach.toml` was found.
-    Global,
     /// Supplied explicitly, overriding closer `.omnicoach.toml` files for every evaluated project.
     Explicit,
 }
@@ -286,13 +283,19 @@ impl ProjectConfig {
     }
 
     pub(crate) fn normalize_path_for_glob(&self, path: &Path) -> String {
-        let needs_cwd = self.root_dir.as_deref().map_or_else(
-            || is_rooted_path(path),
-            |root| !is_rooted_path(path) || !path.starts_with(root),
-        );
-        let cwd = needs_cwd.then_some(CACHED_CURRENT_DIR.as_deref()).flatten();
-        normalize_path_with_roots(path, self.root_dir.as_deref(), cwd)
+        normalize_path_for_glob(path, self.root_dir.as_deref())
     }
+}
+
+/// Normalizes `path` relative to `root_dir` (or the process working directory) for glob matching.
+#[must_use]
+pub fn normalize_path_for_glob(path: &Path, root_dir: Option<&Path>) -> String {
+    let needs_cwd = root_dir.map_or_else(
+        || is_rooted_path(path),
+        |root| !is_rooted_path(path) || !path.starts_with(root),
+    );
+    let cwd = needs_cwd.then_some(CACHED_CURRENT_DIR.as_deref()).flatten();
+    normalize_path_with_roots(path, root_dir, cwd)
 }
 
 /// Discovered project root directory paired with the optional caller working directory used to

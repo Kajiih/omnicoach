@@ -19,7 +19,7 @@ pub(in crate::code_lint::project) use self::config::{
     ArchitectureComponentConfig, ArchitectureSubmoduleConfig, WorkspaceAnchor,
     normalize_relative_path,
 };
-pub use self::config::{ProjectConfigScope, ProjectTomlError};
+pub use self::config::{ProjectConfigScope, ProjectTomlError, normalize_path_for_glob};
 pub(in crate::code_lint) use self::facts::{
     ComponentFact, CrossModuleRefFact, ModuleFact, ProjectFacts, ProjectSourceFile,
 };

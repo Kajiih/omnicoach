@@ -2014,8 +2014,10 @@ fn test_architecture_shared_toml_monorepo_expands_siblings_and_skips_closer_conf
     );
 }
 
-#[test]
-fn test_architecture_explicit_config_in_sibling_directory_anchors_to_repo() {
+#[rstest::rstest]
+#[case::top_level_config(&["--config", "../cfg/architecture.toml", "arch", "."])]
+#[case::subcommand_config(&["arch", "--config", "../cfg/architecture.toml", "."])]
+fn test_architecture_explicit_config_in_sibling_directory_anchors_to_repo(#[case] args: &[&str]) {
     let temp = tempfile::tempdir().unwrap();
     write_fixture_files(
         temp.path(),
@@ -2039,10 +2041,7 @@ fn test_architecture_explicit_config_in_sibling_directory_anchors_to_repo() {
     );
     fs::write(temp.path().join("cfg/sibling.py"), [0xff_u8, 0xfe_u8]).unwrap();
 
-    let output = run_cli_output(
-        &["--config", "../cfg/architecture.toml", "arch", "."],
-        &temp.path().join("repo"),
-    );
+    let output = run_cli_output(args, &temp.path().join("repo"));
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
         output.stdout.contains("undeclared-component-dependency"),
@@ -2595,23 +2594,27 @@ fn test_architecture_ignores_config_ignore_and_per_file_ignores() {
 #[case::top_diff_rev(&["--diff-rev", "@-", "arch"], "does not accept")]
 #[case::sub_diff(&["arch", "--diff"], "unexpected argument")]
 #[case::sub_diff_rev(&["arch", "--diff-rev", "@-"], "unexpected argument")]
-#[case::sub_select(&["arch", "--select", "testing"], "does not accept")]
-#[case::sub_ignore(&["arch", "--ignore", "opinionated"], "does not accept")]
+#[case::sub_select(&["arch", "--select", "testing"], "unexpected argument")]
+#[case::sub_ignore(&["arch", "--ignore", "opinionated"], "unexpected argument")]
 #[case::global_config_with_if_configured(
     &["--config", "missing.toml", "arch", "--if-configured"],
     "does not accept `--if-configured` together with `--config`"
 )]
 #[case::sub_config_before_if_configured(
     &["arch", "--config", "missing.toml", "--if-configured"],
-    "does not accept `--if-configured` together with `--config`"
+    "cannot be used with"
 )]
 #[case::sub_config_after_if_configured(
     &["arch", "--if-configured", "--config", "missing.toml"],
-    "does not accept `--if-configured` together with `--config`"
+    "cannot be used with"
 )]
 #[case::global_existing_config_with_if_configured(
     &["--config", "existing.toml", "arch", "--if-configured"],
     "does not accept `--if-configured` together with `--config`"
+)]
+#[case::duplicate_top_and_sub_config(
+    &["--config", "existing.toml", "arch", "--config", "existing.toml"],
+    "cannot be specified both before and after"
 )]
 fn test_architecture_rejects_incompatible_flags(
     #[case] args: &[&str],

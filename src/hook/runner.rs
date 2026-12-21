@@ -1661,7 +1661,7 @@ mod tests {
                 },
             },
             |_, config, _| {
-                seen_root = config.project.root_dir.clone();
+                seen_root = config.project.root_dir().map(Path::to_path_buf);
                 Vec::new()
             },
         );

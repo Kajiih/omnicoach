@@ -6,8 +6,8 @@ use crate::code_lint::ast::{self, ParsedFile};
 use crate::code_lint::contract::{AnyCodeRule, RuleTarget};
 use crate::code_lint::project::{
     ArchitectureError, ArchitectureSourceFile, ArchitectureTargets, DiskFileSource, FileSource,
-    OverlayFileSource, ProjectConfig, ProjectConfigScope, ProjectContext, ProjectDiscovery,
-    ProjectIndex, ProjectTomlError, discover_architecture_targets,
+    OverlayFileSource, ProjectConfig, ProjectContext, ProjectDiscovery, ProjectIndex,
+    ProjectTomlError, discover_architecture_targets,
 };
 use crate::code_lint::rules::{ARCHITECTURE_RULES, CODE_RULES};
 use crate::code_lint::semantic::may_contain_suppression_directive;
@@ -15,7 +15,7 @@ use crate::code_lint::suppression::{
     FILE_LEVEL_ARCHITECTURE_SUPPRESSION, FilteredDiagnostics, MISSING_SUPPRESSION_REASON,
     RuleAuditScope, SUPPRESSION_AUDITS, SuppressionTracker, UNUSED_SUPPRESSION,
 };
-use crate::config::Config;
+use crate::config::{Config, ResolvedProjectConfig};
 use crate::diagnostic::{Diagnostic, Language, RuleName, SourceSpan};
 use crate::paths::{
     canonicalize_existing_prefix, is_rooted_path, lexical_normalize, resolve_canonical_against_cwd,
@@ -320,8 +320,9 @@ pub fn run_code_lint(options: &LintOptions, config: &Config) -> anyhow::Result<L
     let mut discovery = ProjectDiscovery::new(&DiskFileSource);
     let mut target_project_idx: Vec<Option<usize>> = Vec::with_capacity(targets.len());
     if has_project_rules {
+        let code_project = config.project.as_code_project_config();
         for target in &targets {
-            let index_pos = discovery.insert_or_merge(&target.path, &config.project)?;
+            let index_pos = discovery.insert_or_merge(&target.path, &code_project)?;
             target_project_idx.push(Some(index_pos));
         }
     } else {
@@ -373,20 +374,13 @@ pub fn run_architecture_check(
     project_config: &ProjectConfig,
 ) -> anyhow::Result<ArchitectureReport> {
     let working_dir = std::env::current_dir().ok();
-    let default_config;
-    let repository_config = if project_config.scope == ProjectConfigScope::Global {
-        default_config = ProjectConfig::default();
-        &default_config
-    } else {
-        project_config
-    };
     let ArchitectureTargets {
         indices,
         files,
         project_count,
         component_count,
         unconfigured_roots,
-    } = discover_architecture_targets(paths, repository_config)?;
+    } = discover_architecture_targets(paths, project_config)?;
     let project_contexts: Vec<ProjectContext<'_>> =
         indices.iter().map(ProjectContext::new).collect();
     let results: Vec<Result<FilteredDiagnostics, UnreadableFile>> = files
@@ -425,19 +419,15 @@ pub fn run_architecture_check(
 
 fn canonical_virtual_config(config: &Config, fallback_root: PathBuf, cwd: Option<&Path>) -> Config {
     let mut updated = config.clone();
-    let resolved_root = updated
-        .project
-        .root_dir
-        .as_deref()
-        .map_or(fallback_root, |root| {
-            resolve_canonical_against_cwd(root, cwd)
-        });
-    updated.project.root_dir = Some(resolved_root);
+    let resolved_root = updated.project.root_dir().map_or(fallback_root, |root| {
+        resolve_canonical_against_cwd(root, cwd)
+    });
+    updated.project.set_root_dir(resolved_root);
     updated
 }
 
 fn canonicalize_config_root<'a>(config: &'a Config, cwd: Option<&Path>) -> Cow<'a, Config> {
-    let Some(root) = config.project.root_dir.as_deref() else {
+    let Some(root) = config.project.root_dir() else {
         return Cow::Borrowed(config);
     };
     let canonical = resolve_canonical_against_cwd(root, cwd);
@@ -445,7 +435,7 @@ fn canonicalize_config_root<'a>(config: &'a Config, cwd: Option<&Path>) -> Cow<'
         return Cow::Borrowed(config);
     }
     let mut updated = config.clone();
-    updated.project.root_dir = Some(canonical);
+    updated.project.set_root_dir(canonical);
     Cow::Owned(updated)
 }
 
@@ -506,31 +496,36 @@ impl<'s> VirtualIndices<'s> {
     fn open(
         resolved_target: &Path,
         source: &'s dyn FileSource,
-        code_project: &ProjectConfig,
+        code_project: &ResolvedProjectConfig,
         needs_code: bool,
         needs_architecture: bool,
     ) -> Result<Self, ProjectTomlError> {
-        if code_project.scope != ProjectConfigScope::Global {
-            let index = ProjectIndex::discover_with_config(resolved_target, source, code_project)?;
-            return Ok(Self::Shared(Box::new(index)));
+        match code_project {
+            ResolvedProjectConfig::Repository(repo) => {
+                let index = ProjectIndex::discover_with_config(resolved_target, source, repo)?;
+                Ok(Self::Shared(Box::new(index)))
+            }
+            ResolvedProjectConfig::Global { .. } => {
+                let code_config = code_project.as_code_project_config();
+                let code = needs_code
+                    .then(|| {
+                        ProjectIndex::discover_with_config(resolved_target, source, &code_config)
+                            .map(Box::new)
+                    })
+                    .transpose()?;
+                let architecture = needs_architecture
+                    .then(|| {
+                        ProjectIndex::discover_with_config(
+                            resolved_target,
+                            source,
+                            &ProjectConfig::default(),
+                        )
+                        .map(Box::new)
+                    })
+                    .transpose()?;
+                Ok(Self::Separate { code, architecture })
+            }
         }
-        let code = needs_code
-            .then(|| {
-                ProjectIndex::discover_with_config(resolved_target, source, code_project)
-                    .map(Box::new)
-            })
-            .transpose()?;
-        let architecture = needs_architecture
-            .then(|| {
-                ProjectIndex::discover_with_config(
-                    resolved_target,
-                    source,
-                    &ProjectConfig::default(),
-                )
-                .map(Box::new)
-            })
-            .transpose()?;
-        Ok(Self::Separate { code, architecture })
     }
 
     fn code(&self) -> Option<&ProjectIndex<'s>> {
@@ -1044,7 +1039,7 @@ fn filter_diagnostics_by_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_lint::project::ProjectLayout;
+    use crate::code_lint::project::{ProjectConfigScope, ProjectLayout};
     use crate::code_lint::rules;
     use crate::diagnostic::RuleName;
     use crate::rule_declaration::RuleOverrides;
@@ -1858,7 +1853,7 @@ mod tests {
         .expect("write nested service");
 
         let mut config = config_enabling(&["uninherited-protocol"]);
-        config.project.root_dir = Some(outer.to_path_buf());
+        config.project.set_root_dir(outer.to_path_buf());
         let report = run_code_lint(
             &LintOptions {
                 paths: vec![outer.to_path_buf()],
@@ -2204,25 +2199,26 @@ mod tests {
         .expect("write handler.py");
         let engine_py = app_src.join("core/engine.py");
         fs::write(&engine_py, "from app.api.handler import handle\n").expect("write engine.py");
-        let mut config = config_enabling(&["undeclared-component-dependency"]);
-        config.project.root_dir = Some(root.to_path_buf());
-        config.project.architecture = Some(
-            toml::from_str(indoc::indoc! {r#"
-                source-roots = ["packages/app/src"]
+        let architecture = toml::from_str(indoc::indoc! {r#"
+            source-roots = ["packages/app/src"]
 
-                [[components]]
-                name = "Core"
-                roots = ["app.core"]
+            [[components]]
+            name = "Core"
+            roots = ["app.core"]
 
-                [[components]]
-                name = "Api"
-                roots = ["app.api"]
-                depends-on = ["Core"]
-            "#})
-            .expect("valid architecture config"),
-        );
+            [[components]]
+            name = "Api"
+            roots = ["app.api"]
+            depends-on = ["Core"]
+        "#})
+        .expect("valid architecture config");
 
-        let report = run_architecture_check(&[engine_py], &config.project)
+        let repository_config = ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            architecture: Some(architecture),
+            ..ProjectConfig::default()
+        };
+        let report = run_architecture_check(&[engine_py], &repository_config)
             .expect("run_architecture_check on a sub-package under the configuration root");
 
         assert_eq!(
@@ -2256,31 +2252,34 @@ mod tests {
 
         let mut config =
             config_enabling(&["unowned-external-dependency", "private-component-import"]);
-        config.project.root_dir = Some(root.to_path_buf());
-        config.project.architecture = Some(
-            toml::from_str(indoc::indoc! {r#"
-                [[components]]
-                name = "HttpA"
-                roots = ["pkg.http_a"]
-                owns-external = ["httpx"]
+        config.project = ResolvedProjectConfig::Repository(ProjectConfig {
+            root_dir: Some(root.to_path_buf()),
+            architecture: Some(
+                toml::from_str(indoc::indoc! {r#"
+                    [[components]]
+                    name = "HttpA"
+                    roots = ["pkg.http_a"]
+                    owns-external = ["httpx"]
 
-                [[components]]
-                name = "HttpB"
-                roots = ["pkg.http_b"]
-                owns-external = ["httpx"]
+                    [[components]]
+                    name = "HttpB"
+                    roots = ["pkg.http_b"]
+                    owns-external = ["httpx"]
 
-                [[components]]
-                name = "Auth"
-                roots = ["pkg.auth"]
-                public-exports = ["verify_token"]
+                    [[components]]
+                    name = "Auth"
+                    roots = ["pkg.auth"]
+                    public-exports = ["verify_token"]
 
-                [[components]]
-                name = "Api"
-                roots = ["pkg.api"]
-                depends-on = ["HttpA", "HttpB", "Auth"]
-            "#})
-            .expect("valid architecture config"),
-        );
+                    [[components]]
+                    name = "Api"
+                    roots = ["pkg.api"]
+                    depends-on = ["HttpA", "HttpB", "Auth"]
+                "#})
+                .expect("valid architecture config"),
+            ),
+            ..ProjectConfig::default()
+        });
 
         let diagnostics = evaluate_virtual_file(root, &api_path, api_source, &config, None)
             .expect("evaluate_virtual_file should succeed")
@@ -2413,7 +2412,7 @@ mod tests {
         symlink(&ignored_real, real_repo.join("checked/alias.py")).expect("symlink file");
 
         let mut config = config_enabling(&["single-letter-name"]);
-        config.project.root_dir = Some(link_repo);
+        config.project.set_root_dir(link_repo);
         config.per_file_ignores = vec![(
             compile_glob("ignored/**").unwrap().compile_matcher(),
             HashSet::from([RuleName("single-letter-name")]),
@@ -2464,7 +2463,7 @@ mod tests {
         )
         .expect("write pkg_b");
 
-        let mut config = ProjectConfig::from_toml_str(indoc::indoc! {r#"
+        let mut repository_config = ProjectConfig::from_toml_str(indoc::indoc! {r#"
             [context]
             source-roots = ["packages/a/src", "packages/b/src"]
 
@@ -2477,10 +2476,10 @@ mod tests {
             roots = ["pkg_b"]
         "#})
         .expect("parse arch config");
-        config.root_dir = Some(link_repo.clone());
-        config.scope = ProjectConfigScope::Explicit;
+        repository_config.root_dir = Some(link_repo.clone());
+        repository_config.scope = ProjectConfigScope::Explicit;
 
-        let report = run_architecture_check(&[real_repo, link_repo], &config)
+        let report = run_architecture_check(&[real_repo, link_repo], &repository_config)
             .expect("run_architecture_check");
         assert_eq!(report.project_count, 1);
         assert_eq!(report.component_count, 2);
@@ -2530,7 +2529,7 @@ mod tests {
         let (_temp, real_repo, link_repo) = create_symlinked_repo_pair();
 
         let mut config = config_enabling(&["single-letter-name"]);
-        config.project.root_dir = Some(link_repo.clone());
+        config.project.set_root_dir(link_repo.clone());
         config.per_file_ignores = vec![(
             compile_glob("ignored/**").unwrap().compile_matcher(),
             HashSet::from([RuleName("single-letter-name")]),

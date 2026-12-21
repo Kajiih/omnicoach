@@ -11,7 +11,7 @@ omnicoach_arch::architecture_component!(RuleSelection);
 
 mod taxonomy;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,7 @@ use crate::code_lint::project::{
     ArchitectureConfig, ArchitectureConfigError, CONFIG_FILE_NAME, ContextConfig, ProjectConfig,
     ProjectConfigScope, compile_glob,
 };
-use crate::config::{Config, HookConfig};
+use crate::config::{Config, HookConfig, ResolvedProjectConfig};
 use crate::diagnostic::RuleName;
 use crate::diff::detect_vcs_at;
 use crate::paths::{canonicalize_existing_prefix, resolve_canonical_against_cwd};
@@ -45,19 +45,25 @@ pub(crate) enum ExplainRule {
 
 /// Command-line overrides for configuration loading and rule selection: `--config`, `--select`
 /// and `--ignore`.
-#[derive(Debug, Default, Clone, clap::Args)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConfigOverrides {
-    /// Path to the configuration file (overrides `.omnicoach.toml` discovery)
-    #[arg(long = "config", global = true, value_name = "PATH")]
+    /// Path to the configuration file (overrides `.omnicoach.toml` discovery).
     pub config_path: Option<PathBuf>,
 
-    /// Comma-separated rule or tag selectors to enable (overrides `select` and `ignore` in `.omnicoach.toml`)
-    #[arg(long, global = true, value_delimiter = ',', value_name = "SELECTOR")]
+    /// Rule or tag selectors to enable (overrides `select` and `ignore` in `.omnicoach.toml`).
     pub select: Option<Vec<String>>,
 
-    /// Comma-separated rule or tag selectors to disable
-    #[arg(long, global = true, value_delimiter = ',', value_name = "SELECTOR")]
+    /// Rule or tag selectors to disable.
     pub ignore: Vec<String>,
+}
+
+/// Repository-only project configuration loaded for `omnicoach arch`, paired with any non-fatal
+/// warnings emitted while validating `.omnicoach.toml`.
+pub(crate) struct LoadedArchitectureConfig {
+    /// Repository-scoped project settings (never originating from user-global configuration).
+    pub(crate) project: ProjectConfig,
+    /// Non-fatal warnings emitted while validating the loaded configuration file.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Where in the config an entry was written.
@@ -289,8 +295,12 @@ pub fn load_config_for_paths(
     paths: &[PathBuf],
     overrides: &ConfigOverrides,
 ) -> Result<Config, ConfigError> {
-    let global_config_path = default_global_config_path();
-    load_code_config_for_paths(paths, overrides, global_config_path.as_deref())
+    if overrides.config_path.is_some() || paths.is_empty() {
+        return load_config(overrides);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let start_directory = resolve_target_config_start_directory(&cwd, paths);
+    load_domain_config(&start_directory, overrides, AnalyzedInput::Code)
 }
 
 /// Loads repository-only configuration for `omnicoach arch`, honoring an explicit `--config` or the
@@ -302,9 +312,10 @@ pub fn load_config_for_paths(
 /// parsed.
 pub(crate) fn load_architecture_config_for_paths(
     paths: &[PathBuf],
-    overrides: &ConfigOverrides,
-) -> Result<Config, ConfigError> {
-    load_code_config_for_paths(paths, overrides, None)
+    config_path: Option<&Path>,
+) -> Result<LoadedArchitectureConfig, ConfigError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    load_architecture_config_from(&cwd, paths, config_path)
 }
 
 /// Loads configuration for the command workflow safety domain.
@@ -423,66 +434,14 @@ pub fn parse_config_with_overrides(
     config_toml: &str,
     overrides: &ConfigOverrides,
 ) -> Result<Config, ConfigError> {
-    let raw: RawConfig = toml::from_str(config_toml)?;
-    if let Some(ref architecture) = raw.architecture {
-        architecture.validate()?;
-    }
-    let file = parse_selection(raw.select.as_deref(), &raw.ignore)?;
-    let warnings = ineffective_selector_warnings(file.duplicates, &file.selection);
-    let selection = apply_overrides(file.selection, overrides)?;
-    let disabled_rules = rule_names(|item| !selection.matches(&CATALOG, item));
-    let per_file_ignores = raw
-        .per_file_ignores
-        .into_iter()
-        .map(|(pattern, labels)| {
-            let selectors = resolve_all(&labels, &Location::PerFile(pattern.clone()))?;
-            let matcher = compile_glob(&pattern)
-                .map_err(|source| ConfigError::Glob { pattern, source })?
-                .compile_matcher();
-            let rules = rule_names(|item| {
-                selectors
-                    .iter()
-                    .any(|&selector| CATALOG.selects(selector, item))
-            });
-            Ok((matcher, rules))
-        })
-        .collect::<Result<_, ConfigError>>()?;
-    let rule_overrides = raw
-        .rules
-        .iter()
-        .map(|(name, value)| {
-            let rule = CATALOG
-                .item(name)
-                .map(|item| &CATALOG[item])
-                .ok_or_else(|| {
-                    find_architecture_check(name).map_or_else(
-                        || ConfigError::UnknownRule {
-                            name: name.clone(),
-                            suggestion: taxonomy::closest_rule_name(name),
-                        },
-                        |entry| ConfigError::ArchitectureCheckNotSelectable {
-                            label: name.clone(),
-                            location: Location::Rules,
-                            kind: entry.kind,
-                        },
-                    )
-                })?;
-            let overrides = RuleOverrides::parse(name, &rule.options, rule.languages, value)?;
-            Ok((rule.name, overrides))
-        })
-        .collect::<Result<_, ConfigError>>()?;
+    let parsed = parse_repository_config(config_toml, overrides)?;
     Ok(Config {
-        disabled_rules,
-        rule_overrides,
-        project: ProjectConfig {
-            context: raw.context,
-            root_dir: None,
-            architecture: raw.architecture,
-            scope: ProjectConfigScope::Discovered,
-        },
-        hook: raw.hook,
-        per_file_ignores,
-        warnings,
+        disabled_rules: parsed.disabled_rules,
+        rule_overrides: parsed.rule_overrides,
+        project: ResolvedProjectConfig::Repository(parsed.project),
+        hook: parsed.hook,
+        per_file_ignores: parsed.per_file_ignores,
+        warnings: parsed.warnings,
     })
 }
 
@@ -532,23 +491,51 @@ impl fmt::Display for RuleStatus {
 const GLOBAL_CONFIG_RELATIVE_PATH: &str = "omnicoach/config.toml";
 const DEFAULT_CONFIG_DIR_NAME: &str = ".config";
 
-fn load_code_config_for_paths(
+fn load_architecture_config_from(
+    cwd: &Path,
     paths: &[PathBuf],
-    overrides: &ConfigOverrides,
-    global_config_path: Option<&Path>,
-) -> Result<Config, ConfigError> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let start_directory = if overrides.config_path.is_some() {
-        cwd
+    config_path: Option<&Path>,
+) -> Result<LoadedArchitectureConfig, ConfigError> {
+    let (content, root_dir, scope) = if let Some(explicit_path) = config_path {
+        let explicit = resolve_explicit_config(cwd, explicit_path)?;
+        (
+            explicit.content,
+            explicit.root_dir,
+            ProjectConfigScope::Explicit,
+        )
     } else {
-        resolve_target_config_start_directory(&cwd, paths)
+        let start_directory = resolve_target_config_start_directory(cwd, paths);
+        let candidate = discover_local_config_candidate(&start_directory);
+        let local_content = candidate
+            .config_path
+            .as_deref()
+            .map(read_optional_config_at)
+            .transpose()?
+            .flatten();
+        match local_content {
+            Some(content) => (content, candidate.root_dir, ProjectConfigScope::Discovered),
+            None => {
+                return Ok(LoadedArchitectureConfig {
+                    project: ProjectConfig {
+                        root_dir: Some(candidate.root_dir),
+                        ..ProjectConfig::default()
+                    },
+                    warnings: Vec::new(),
+                });
+            }
+        }
     };
-    load_domain_config_with(
-        &start_directory,
-        overrides,
-        AnalyzedInput::Code,
-        global_config_path,
-    )
+
+    let mut parsed = parse_repository_config(&content, &ConfigOverrides::default())?;
+    parsed.project.root_dir = Some(root_dir);
+    parsed.project.scope = scope;
+    if scope == ProjectConfigScope::Discovered {
+        strip_repository_hook_config(&mut parsed);
+    }
+    Ok(LoadedArchitectureConfig {
+        project: parsed.project,
+        warnings: parsed.warnings,
+    })
 }
 
 fn resolve_target_config_start_directory(cwd: &Path, paths: &[PathBuf]) -> PathBuf {
@@ -598,30 +585,133 @@ fn load_domain_config_with(
 ) -> Result<Config, ConfigError> {
     let resolved =
         resolve_domain_config_with(start_directory, overrides, domain, global_config_path)?;
-    let mut config = parse_config_with_overrides(&resolved.content, overrides)?;
-    config.project.root_dir = Some(resolved.root_dir);
-    config.project.scope = match resolved.origin {
-        ConfigOrigin::Explicit => ProjectConfigScope::Explicit,
-        ConfigOrigin::Global => ProjectConfigScope::Global,
-        ConfigOrigin::Repository | ConfigOrigin::None => ProjectConfigScope::Discovered,
+    let mut parsed = parse_repository_config(&resolved.content, overrides)?;
+    let project = match resolved.origin {
+        ConfigOrigin::Explicit => {
+            parsed.project.root_dir = Some(resolved.root_dir);
+            parsed.project.scope = ProjectConfigScope::Explicit;
+            ResolvedProjectConfig::Repository(parsed.project)
+        }
+        ConfigOrigin::Repository => {
+            strip_repository_hook_config(&mut parsed);
+            parsed.project.root_dir = Some(resolved.root_dir);
+            parsed.project.scope = ProjectConfigScope::Discovered;
+            ResolvedProjectConfig::Repository(parsed.project)
+        }
+        ConfigOrigin::None => {
+            parsed.project.root_dir = Some(resolved.root_dir);
+            parsed.project.scope = ProjectConfigScope::Discovered;
+            ResolvedProjectConfig::Repository(parsed.project)
+        }
+        ConfigOrigin::Global => {
+            if parsed.project.architecture.is_some() {
+                parsed.warnings.push(
+                    "`[architecture]` settings in user-global `config.toml` are ignored; \
+                     configure them in repository `.omnicoach.toml` or `src/architecture.rs`"
+                        .to_owned(),
+                );
+            }
+            ResolvedProjectConfig::Global {
+                context: parsed.project.context,
+                root_dir: Some(resolved.root_dir),
+            }
+        }
     };
-    if resolved.origin == ConfigOrigin::Repository && config.hook != HookConfig::default() {
-        config.hook = HookConfig::default();
-        config.warnings.push(
+    Ok(Config {
+        disabled_rules: parsed.disabled_rules,
+        rule_overrides: parsed.rule_overrides,
+        project,
+        hook: parsed.hook,
+        per_file_ignores: parsed.per_file_ignores,
+        warnings: parsed.warnings,
+    })
+}
+
+struct ParsedConfig {
+    disabled_rules: HashSet<RuleName>,
+    rule_overrides: HashMap<RuleName, RuleOverrides>,
+    project: ProjectConfig,
+    hook: HookConfig,
+    per_file_ignores: Vec<(globset::GlobMatcher, HashSet<RuleName>)>,
+    warnings: Vec<String>,
+}
+
+fn parse_repository_config(
+    config_toml: &str,
+    overrides: &ConfigOverrides,
+) -> Result<ParsedConfig, ConfigError> {
+    let raw: RawConfig = toml::from_str(config_toml)?;
+    if let Some(ref architecture) = raw.architecture {
+        architecture.validate()?;
+    }
+    let file = parse_selection(raw.select.as_deref(), &raw.ignore)?;
+    let warnings = ineffective_selector_warnings(file.duplicates, &file.selection);
+    let selection = apply_overrides(file.selection, overrides)?;
+    let disabled_rules = rule_names(|item| !selection.matches(&CATALOG, item));
+    let per_file_ignores = raw
+        .per_file_ignores
+        .into_iter()
+        .map(|(pattern, labels)| {
+            let selectors = resolve_all(&labels, &Location::PerFile(pattern.clone()))?;
+            let matcher = compile_glob(&pattern)
+                .map_err(|source| ConfigError::Glob { pattern, source })?
+                .compile_matcher();
+            let rules = rule_names(|item| {
+                selectors
+                    .iter()
+                    .any(|&selector| CATALOG.selects(selector, item))
+            });
+            Ok((matcher, rules))
+        })
+        .collect::<Result<_, ConfigError>>()?;
+    let rule_overrides = raw
+        .rules
+        .iter()
+        .map(|(name, value)| {
+            let rule = CATALOG
+                .item(name)
+                .map(|item| &CATALOG[item])
+                .ok_or_else(|| {
+                    find_architecture_check(name).map_or_else(
+                        || ConfigError::UnknownRule {
+                            name: name.clone(),
+                            suggestion: taxonomy::closest_rule_name(name),
+                        },
+                        |entry| ConfigError::ArchitectureCheckNotSelectable {
+                            label: name.clone(),
+                            location: Location::Rules,
+                            kind: entry.kind,
+                        },
+                    )
+                })?;
+            let overrides = RuleOverrides::parse(name, &rule.options, rule.languages, value)?;
+            Ok((rule.name, overrides))
+        })
+        .collect::<Result<_, ConfigError>>()?;
+    Ok(ParsedConfig {
+        disabled_rules,
+        rule_overrides,
+        project: ProjectConfig {
+            context: raw.context,
+            root_dir: None,
+            architecture: raw.architecture,
+            scope: ProjectConfigScope::Discovered,
+        },
+        hook: raw.hook,
+        per_file_ignores,
+        warnings,
+    })
+}
+
+fn strip_repository_hook_config(parsed: &mut ParsedConfig) {
+    if parsed.hook != HookConfig::default() {
+        parsed.hook = HookConfig::default();
+        parsed.warnings.push(
             "`[hook]` settings in repository `.omnicoach.toml` are ignored; configure them in \
              `~/.config/omnicoach/config.toml`"
                 .to_owned(),
         );
     }
-    if resolved.origin == ConfigOrigin::Global && config.project.architecture.is_some() {
-        config.project.architecture = None;
-        config.warnings.push(
-            "`[architecture]` settings in user-global `config.toml` are ignored; configure them \
-             in repository `.omnicoach.toml` or `src/architecture.rs`"
-                .to_owned(),
-        );
-    }
-    Ok(config)
 }
 
 struct ResolvedDomainConfig {
@@ -688,50 +778,34 @@ fn resolve_domain_config_with(
     global_config_path: Option<&Path>,
 ) -> Result<ResolvedDomainConfig, ConfigError> {
     if let Some(explicit_path) = overrides.config_path.as_deref() {
-        let content = read_config_at(explicit_path)?;
-        let raw_parent = explicit_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let base = std::env::current_dir()
-            .unwrap_or_else(|_| canonicalize_existing_prefix(start_directory));
-        let root_dir = resolve_canonical_against_cwd(raw_parent, Some(&base));
+        let explicit = resolve_explicit_config(start_directory, explicit_path)?;
         return Ok(ResolvedDomainConfig {
-            content,
-            root_dir,
+            content: explicit.content,
+            root_dir: explicit.root_dir,
             origin: ConfigOrigin::Explicit,
         });
     }
 
-    let canonical_start = canonicalize_existing_prefix(start_directory);
-    let discovered_root = if start_directory.as_os_str().is_empty() {
-        None
-    } else {
-        discover_project_root_canonical(&canonical_start)
-    };
-    let local_config_path = discovered_root
-        .as_deref()
-        .map(|root| root.join(CONFIG_FILE_NAME));
-    let root_dir = discovered_root.unwrap_or(canonical_start);
+    let candidate = discover_local_config_candidate(start_directory);
 
     let candidates: &[(Option<&Path>, ConfigOrigin)] = match domain {
         AnalyzedInput::Code => &[
-            (local_config_path.as_deref(), ConfigOrigin::Repository),
+            (candidate.config_path.as_deref(), ConfigOrigin::Repository),
             (global_config_path, ConfigOrigin::Global),
         ],
         AnalyzedInput::Command => &[
             (global_config_path, ConfigOrigin::Global),
-            (local_config_path.as_deref(), ConfigOrigin::Repository),
+            (candidate.config_path.as_deref(), ConfigOrigin::Repository),
         ],
     };
 
-    for &(candidate, origin) in candidates {
-        if let Some(path) = candidate
+    for &(candidate_path, origin) in candidates {
+        if let Some(path) = candidate_path
             && let Some(content) = read_optional_config_at(path)?
         {
             return Ok(ResolvedDomainConfig {
                 content,
-                root_dir,
+                root_dir: candidate.root_dir,
                 origin,
             });
         }
@@ -739,9 +813,51 @@ fn resolve_domain_config_with(
 
     Ok(ResolvedDomainConfig {
         content: String::new(),
-        root_dir,
+        root_dir: candidate.root_dir,
         origin: ConfigOrigin::None,
     })
+}
+
+struct ExplicitConfigFile {
+    content: String,
+    root_dir: PathBuf,
+}
+
+fn resolve_explicit_config(
+    start_directory: &Path,
+    explicit_path: &Path,
+) -> Result<ExplicitConfigFile, ConfigError> {
+    let content = read_config_at(explicit_path)?;
+    let raw_parent = explicit_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base =
+        std::env::current_dir().unwrap_or_else(|_| canonicalize_existing_prefix(start_directory));
+    let root_dir = resolve_canonical_against_cwd(raw_parent, Some(&base));
+    Ok(ExplicitConfigFile { content, root_dir })
+}
+
+struct LocalConfigCandidate {
+    root_dir: PathBuf,
+    config_path: Option<PathBuf>,
+}
+
+fn discover_local_config_candidate(start_directory: &Path) -> LocalConfigCandidate {
+    let canonical_start = canonicalize_existing_prefix(start_directory);
+    let discovered_root = if start_directory.as_os_str().is_empty() {
+        None
+    } else {
+        discover_project_root_canonical(&canonical_start)
+    };
+    let config_path = discovered_root
+        .as_deref()
+        .map(|root| root.join(CONFIG_FILE_NAME));
+    let root_dir = discovered_root.unwrap_or(canonical_start);
+    LocalConfigCandidate {
+        root_dir,
+        config_path,
+    }
 }
 
 fn read_config_at(path: &Path) -> Result<String, ConfigError> {
@@ -1781,8 +1897,10 @@ mod tests {
         )
         .expect("load global fallback config");
 
-        assert_eq!(loaded.project.scope, ProjectConfigScope::Global);
-        assert!(loaded.project.architecture.is_none());
+        assert!(matches!(
+            loaded.project,
+            ResolvedProjectConfig::Global { .. }
+        ));
         assert_eq!(loaded.warnings.len(), 1);
         assert!(loaded.warnings[0].contains("`[architecture]`"));
     }
@@ -1836,5 +1954,93 @@ mod tests {
         assert_eq!(discovered_via_link, Some(canonical_repo.clone()));
         assert_eq!(via_link_config.root_dir, canonical_repo);
         assert_eq!(joined, canonical_repo);
+    }
+
+    #[rstest::rstest]
+    #[case::discovered_strips_repo_hook(
+        "repo_with_hook",
+        false,
+        ProjectConfigScope::Discovered,
+        "repo_with_hook",
+        Some("Core"),
+        &["`[hook]` settings in repository `.omnicoach.toml` are ignored; configure them in `~/.config/omnicoach/config.toml`"]
+    )]
+    #[case::explicit_overrides_discovered_repo(
+        "repo_with_hook",
+        true,
+        ProjectConfigScope::Explicit,
+        "explicit_cfg",
+        Some("Explicit"),
+        &[]
+    )]
+    #[case::unconfigured_plain_repo(
+        "plain_repo",
+        false,
+        ProjectConfigScope::Discovered,
+        "plain_repo",
+        None,
+        &[]
+    )]
+    fn load_architecture_config_from_handles_repository_and_explicit_scopes(
+        #[case] target_dir_name: &str,
+        #[case] use_explicit: bool,
+        #[case] expected_scope: ProjectConfigScope,
+        #[case] expected_root_dir_name: &str,
+        #[case] expected_component: Option<&str>,
+        #[case] expected_warnings: &[&str],
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_with_hook = temp.path().join("repo_with_hook");
+        let plain_repo = temp.path().join("plain_repo");
+        let explicit_dir = temp.path().join("explicit_cfg");
+        std::fs::create_dir_all(&repo_with_hook).expect("mkdir repo_with_hook");
+        std::fs::create_dir_all(&plain_repo).expect("mkdir plain_repo");
+        std::fs::create_dir_all(&explicit_dir).expect("mkdir explicit_cfg");
+        std::fs::write(
+            repo_with_hook.join(CONFIG_FILE_NAME),
+            indoc::indoc! {r#"
+                [hook.rm]
+                auto-approve-in-tmp = true
+
+                [[architecture.components]]
+                name = "Core"
+                roots = ["core"]
+            "#},
+        )
+        .expect("write repo config");
+        let explicit_path = explicit_dir.join("arch.toml");
+        std::fs::write(
+            &explicit_path,
+            indoc::indoc! {r#"
+                [hook.rm]
+                auto-approve-in-tmp = true
+
+                [[architecture.components]]
+                name = "Explicit"
+                roots = ["explicit"]
+            "#},
+        )
+        .expect("write explicit config");
+
+        let target = temp.path().join(target_dir_name);
+        let loaded = load_architecture_config_from(
+            temp.path(),
+            &[target],
+            use_explicit.then_some(explicit_path.as_path()),
+        )
+        .expect("load arch config");
+        let project = &loaded.project;
+        let expected_root = std::fs::canonicalize(temp.path().join(expected_root_dir_name))
+            .expect("canonical expected root");
+        let first_component = project
+            .architecture
+            .as_ref()
+            .and_then(|architecture| architecture.components.first())
+            .map(|component| component.name.as_str());
+
+        assert_eq!(project.scope, expected_scope);
+        assert_eq!(project.root_dir.as_deref(), Some(expected_root.as_path()));
+        assert_eq!(first_component, expected_component);
+        assert_eq!(loaded.warnings, expected_warnings);
     }
 }

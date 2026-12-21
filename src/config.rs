@@ -3,10 +3,13 @@
 
 omnicoach_arch::architecture_component!(Config);
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::code_lint::project::ProjectConfig;
+use crate::code_lint::project::{
+    ContextConfig, ProjectConfig, ProjectConfigScope, normalize_path_for_glob,
+};
 use crate::diagnostic::RuleName;
 use crate::rule_declaration::RuleOverrides;
 
@@ -17,8 +20,9 @@ pub struct Config {
     pub disabled_rules: HashSet<RuleName>,
     /// Validated `[rules.<name>]` options, keyed by rule.
     pub rule_overrides: HashMap<RuleName, RuleOverrides>,
-    /// Project layout, path context (`test-patterns`, `source-roots`), and `[architecture]` settings.
-    pub project: ProjectConfig,
+    /// Project layout and path context (`test-patterns`, `source-roots`), plus repository-only
+    /// `[architecture]` settings when loaded from a repository or explicit config file.
+    pub project: ResolvedProjectConfig,
     /// Opt-in hook approval settings (default-disabled; stripped when loaded from a repository file).
     pub hook: HookConfig,
     /// Per-file rule ignores: glob patterns paired with the rules they disable.
@@ -26,6 +30,87 @@ pub struct Config {
     /// Problems that do not prevent loading, one message each, such as a `select` or
     /// `ignore` entry that changes no rule's outcome.
     pub warnings: Vec<String>,
+}
+
+/// Project layout and path-context settings resolved from either a repository/explicit config
+/// or user-global fallback configuration (`~/.config/omnicoach/config.toml`).
+///
+/// Only [`Self::Repository`] can hold `[architecture]` settings or pass directly to
+/// repository-only entrypoints such as `run_architecture_check`; [`Self::Global`] carries only
+/// path-context settings (`[context]`) and the fallback root directory.
+#[derive(Debug, Clone)]
+pub enum ResolvedProjectConfig {
+    /// Discovered from repository `.omnicoach.toml`, supplied via `--config`, or defaults.
+    Repository(ProjectConfig),
+    /// Loaded from user-global `~/.config/omnicoach/config.toml` fallback (`[context]` only).
+    Global {
+        /// Path context classifier and import source-root settings.
+        context: ContextConfig,
+        /// Directory anchoring relative path globs and `source-roots`.
+        root_dir: Option<PathBuf>,
+    },
+}
+
+impl Default for ResolvedProjectConfig {
+    fn default() -> Self {
+        Self::Repository(ProjectConfig::default())
+    }
+}
+
+impl ResolvedProjectConfig {
+    /// Returns the configuration root directory anchoring relative path globs and `source-roots`.
+    #[must_use]
+    pub(crate) fn root_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Repository(project) => project.root_dir.as_deref(),
+            Self::Global { root_dir, .. } => root_dir.as_deref(),
+        }
+    }
+
+    /// Replaces the configuration root directory.
+    pub(crate) fn set_root_dir(&mut self, next_root: PathBuf) {
+        match self {
+            Self::Repository(project) => project.root_dir = Some(next_root),
+            Self::Global { root_dir, .. } => *root_dir = Some(next_root),
+        }
+    }
+
+    /// Returns true if `path` matches any configured test pattern.
+    #[must_use]
+    pub(crate) fn is_test_path(&self, path: &Path) -> bool {
+        self.context()
+            .test_patterns
+            .is_match(self.normalize_path_for_glob(path))
+    }
+
+    /// Normalizes `path` relative to [`Self::root_dir`] for glob matching.
+    #[must_use]
+    pub(crate) fn normalize_path_for_glob(&self, path: &Path) -> String {
+        normalize_path_for_glob(path, self.root_dir())
+    }
+
+    /// Projects this configuration into a [`ProjectConfig`] for code and graph consumers that
+    /// honor user-global `[context]` fallback while keeping `[architecture]` unset for global
+    /// fallback.
+    #[must_use]
+    pub(crate) fn as_code_project_config(&self) -> Cow<'_, ProjectConfig> {
+        match self {
+            Self::Repository(project) => Cow::Borrowed(project),
+            Self::Global { context, root_dir } => Cow::Owned(ProjectConfig {
+                context: context.clone(),
+                root_dir: root_dir.clone(),
+                architecture: None,
+                scope: ProjectConfigScope::Discovered,
+            }),
+        }
+    }
+
+    const fn context(&self) -> &ContextConfig {
+        match self {
+            Self::Repository(project) => &project.context,
+            Self::Global { context, .. } => context,
+        }
+    }
 }
 
 /// Opt-in agent hook policy configuration.
@@ -126,10 +211,10 @@ mod tests {
                 compile_glob("tests/**").unwrap().compile_matcher(),
                 HashSet::from([STYLE_RULE]),
             )],
-            project: ProjectConfig {
+            project: ResolvedProjectConfig::Repository(ProjectConfig {
                 root_dir: Some(PathBuf::from("/repo")),
                 ..ProjectConfig::default()
-            },
+            }),
             ..Default::default()
         };
 

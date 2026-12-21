@@ -416,9 +416,6 @@ Candidates and known-gap follow-ups to prioritize, not commitments. Evaluated ca
   - *Target*: Add an optional Cargo feature (`features = ["miette"]`) that enables rich, syntax-highlighted source snippets with colored squiggly underlines and clickable rule documentation URLs, while keeping the default pre-commit hook binary lightweight and fast.
 - **Polished Diagnostic Summaries (`pluralizer` / Native Helper)**:
   - *Target*: Clean grammatical inflection ("1 violation" vs "3 violations") in terminal summary footers, JSON reports, and future JUnit/SARIF export formats.
-- **Per-Subcommand `ConfigOverrides` & `arch` Config Type** ([#17](https://github.com/Kajiih/omnicoach/issues/17)):
-  - *Current*: `ConfigOverrides` ([src/rule_selection.rs](src/rule_selection.rs)) marks `--config`, `--select`, and `--ignore` as `#[arg(global = true)]`, so `omnicoach arch --help` advertises `--select`/`--ignore` before `dispatch` rejects them at runtime, and `run_architecture_check` ([src/code_lint/runner.rs](src/code_lint/runner.rs)) defensively strips `ProjectConfigScope::Global`.
-  - *Target*: Split `--config` from `--select`/`--ignore` per subcommand and narrow `arch`'s config input so invalid flags and `ProjectConfigScope::Global` are unrepresentable at parse time and in Rust types.
 
 ---
 
