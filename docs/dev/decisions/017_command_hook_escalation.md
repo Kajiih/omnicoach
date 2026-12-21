@@ -20,15 +20,15 @@ Introduce a first-class, per-rule **two-step `Deny` → `ForceAsk` escalation** 
 | **P4** | **Fail closed on uncertainty or mixed violations.** | Blankets (`# omni:ask -- reason`), empty brackets, missing/whitespace reasons, `# omni:ignore`, syntax errors, comments nested inside quotes/heredocs/`$(...)`, unknown rules, and commands carrying any `DenyOnly` diagnostic alongside an `AllowForceAsk` diagnostic all remain `Deny`. |
 | **P5** | **Hook-layer decision only; `omnicoach command` stays pure.** | Standalone `omnicoach command` still reports every violation and exits `1`, appending a footer note when any reported rule allows hook escalation. `omnicoach --explain <rule>` automatically renders a `## Hook escalation` section for `AllowForceAsk` rules. |
 
-## 3. Initial Scope and Excluded Scope
+## 3. Scope and Excluded Scope
 
-- **Initial `AllowForceAsk` rules**: `shared-workspace-rewrite` only. Rules with pit-of-success local alternatives (`rm-in-scratch`, `unsandboxed-shell-pipeline`, file-tool coaching rules) remain `DenyOnly`.
+- **`AllowForceAsk` rules**: `shared-workspace-rewrite` and `rm-in-scratch` (where reclaiming space from large obsolete outputs already in `scratch/` has no alternative shell command or file-tool delete; routine small-file cleanup still self-corrects via Step 1 `Deny`). Rules with unconditional local alternatives (`unsandboxed-shell-pipeline`, file-tool coaching rules) remain `DenyOnly`.
 - **Excluded**: silent command-level suppression (`Deny` → `NoObjection`), persistent session/batch override files on disk (would weaken ADR 016 P3's trust boundary), and inspecting subprocess calls inside scripts (ADR 015 P1).
 
 ## 4. Consequences
 
-- Accidental violations of `shared-workspace-rewrite` still self-correct silently via `Deny`.
-- Intentional coordinated rewrites carry both affected workspace names and the agent's rationale directly into the user's `ForceAsk` confirmation dialog, with zero edits to `~/.config/omnicoach/config.toml`.
+- Accidental violations of `shared-workspace-rewrite` and `rm-in-scratch` still self-correct silently via `Deny`.
+- Intentional exceptions (coordinated shared-stack rewrites, or reclaiming substantial disk space from large obsolete outputs in `scratch/`) carry both the rule diagnostic and the agent's rationale directly into the user's `ForceAsk` confirmation dialog, with zero edits to `~/.config/omnicoach/config.toml` and without falling through to `[hook.rm]` auto-approval.
 - `CommandLintCommand` owns POSIX shell comment extraction (`ShellComment`), `CommandLintContract` owns `HookEscalation`, `RuleCatalog` renders `## Hook escalation` and `command_report_footer` from one source of truth, and `Hook` adds `hook::escalation => [event]`.
 
 ## References

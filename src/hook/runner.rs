@@ -1402,6 +1402,54 @@ mod tests {
         let scratch = temp_dir.path().join("scratch");
         let scratch_posix = scratch.to_string_lossy().replace('\\', "/");
         let command_line = format!("rm -f {scratch_posix}/status.txt");
+
+        let denied = evaluate_tmp_scratch_rm(temp_dir.path(), Some(&scratch), &command_line);
+        let approved = evaluate_tmp_scratch_rm(temp_dir.path(), None, &command_line);
+
+        let PreToolDecision::Deny { reason } = denied else {
+            panic!("expected Deny for bare rm-in-scratch, got {denied:?}");
+        };
+        assert!(reason.contains("[rm-in-scratch]"), "{reason}");
+        assert!(
+            reason.contains("omnicoach --explain rm-in-scratch"),
+            "{reason}"
+        );
+        assert!(!reason.contains("omni:ask"), "{reason}");
+        assert_eq!(approved, PreToolDecision::AutoApprove);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escalated_rm_in_scratch_returns_force_ask_never_auto_approve() {
+        let temp_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let scratch = temp_dir.path().join("scratch");
+        let scratch_posix = scratch.to_string_lossy().replace('\\', "/");
+        let escalated_command = format!(
+            "rm -rf {scratch_posix}/big_checkout # omni:ask[rm-in-scratch] -- reclaiming 4 GB forgotten checkout"
+        );
+
+        let escalated =
+            evaluate_tmp_scratch_rm(temp_dir.path(), Some(&scratch), &escalated_command);
+        let control = evaluate_tmp_scratch_rm(temp_dir.path(), None, &escalated_command);
+
+        assert_eq!(
+            escalated,
+            PreToolDecision::ForceAsk {
+                reason: indoc::indoc! {"
+                    [rm-in-scratch] Shell command `rm` deletes files in the session scratch directory.
+                      Agent rationale: reclaiming 4 GB forgotten checkout"}
+                .to_owned(),
+            }
+        );
+        assert_eq!(control, PreToolDecision::AutoApprove);
+    }
+
+    #[cfg(unix)]
+    fn evaluate_tmp_scratch_rm(
+        working_dir: &Path,
+        scratch_dir: Option<&Path>,
+        command_line: &str,
+    ) -> PreToolDecision {
         let config = Config {
             hook: HookConfig {
                 rm: HookRmConfig {
@@ -1412,39 +1460,23 @@ mod tests {
             },
             ..Config::default()
         };
-        let parsed = ParsedCommand::new(&command_line);
-        let with_scratch = CommandContext::new(temp_dir.path()).with_scratch_dir(&scratch);
-        let without_scratch = CommandContext::new(temp_dir.path());
-
-        let denied = evaluate_command_decision(
+        let parsed = ParsedCommand::new(command_line);
+        let mut context = CommandContext::new(working_dir);
+        if let Some(scratch) = scratch_dir {
+            context = context.with_scratch_dir(scratch);
+        }
+        evaluate_command_decision(
             &parsed,
-            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &with_scratch),
+            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &context),
             |parsed_cmd| {
                 evaluate_rm_policy(
                     parsed_cmd,
-                    Some(temp_dir.path()),
-                    with_scratch.sandbox_mode(),
+                    Some(working_dir),
+                    context.sandbox_mode(),
                     config.hook.rm,
                 )
             },
-        );
-        let approved = evaluate_command_decision(
-            &parsed,
-            |parsed_cmd| run_command_lint_parsed(parsed_cmd, &config, &without_scratch),
-            |parsed_cmd| {
-                evaluate_rm_policy(
-                    parsed_cmd,
-                    Some(temp_dir.path()),
-                    without_scratch.sandbox_mode(),
-                    config.hook.rm,
-                )
-            },
-        );
-        assert!(
-            matches!(denied, PreToolDecision::Deny { ref reason } if reason.contains("[rm-in-scratch]")),
-            "{denied:?}"
-        );
-        assert_eq!(approved, PreToolDecision::AutoApprove);
+        )
     }
 
     #[test]

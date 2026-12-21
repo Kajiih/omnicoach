@@ -1482,7 +1482,21 @@ fn test_hook_antigravity_rm_auto_approve_emits_exact_protojson() {
     "xdg/omnicoach/config.toml",
     "rm -f {artifact}/scratch/notes.txt",
     false,
-    &[r#"{"decision":"deny","reason":"#, "[rm-in-scratch]"]
+    &[
+        r#"{"decision":"deny","reason":"#,
+        "[rm-in-scratch]",
+        "omnicoach --explain rm-in-scratch",
+    ]
+)]
+#[case::escalated_rm_in_scratch_force_asks_never_auto_approves(
+    "xdg/omnicoach/config.toml",
+    "rm -rf {artifact}/scratch/big_checkout # omni:ask[rm-in-scratch] -- reclaiming 4 GB forgotten checkout",
+    false,
+    &[
+        r#"{"decision":"force_ask","reason":"#,
+        "[rm-in-scratch]",
+        "Agent rationale: reclaiming 4 GB forgotten checkout",
+    ]
 )]
 #[case::repo_local_hook_rm_config_is_ignored(
     "repo/.omnicoach.toml",

@@ -930,8 +930,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::escalatable("shared-workspace-rewrite", true)]
-    #[case::deny_only_opinionated("rm-in-scratch", false)]
+    #[case::escalatable_shared_workspace("shared-workspace-rewrite", true)]
+    #[case::escalatable_rm_in_scratch("rm-in-scratch", true)]
+    #[case::deny_only_opinionated("unsandboxed-shell-pipeline", false)]
     #[case::deny_only_unopinionated("divergent-jj-push", false)]
     fn command_report_footer_and_explain_surface_hook_escalation_only_for_escalatable_rules(
         #[case] rule_name: &'static str,

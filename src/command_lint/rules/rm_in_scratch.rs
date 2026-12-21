@@ -59,10 +59,15 @@ pub const RULE: CommandRule = CommandRule {
                 new filename. Use `/tmp` for ephemeral build or staging directories that require
                 cleanup."},
             when_to_allow: Some(indoc::indoc! {r#"
-                Disable this rule via `ignore = ["rm-in-scratch"]` in
-                `~/.config/omnicoach/config.toml` (or `.omnicoach.toml` when no global config is
-                present) when a workflow intentionally prunes large ephemeral outputs inside the
-                session scratch directory."#}),
+                When reclaiming substantial disk space from a large obsolete output already inside
+                the session scratch directory (such as a forgotten workspace checkout or a
+                multi-gigabyte archive) where leaving the files in place is impractical. Do not
+                escalate routine cleanup of small scripts, logs, or temporary files—leave those
+                persisted or overwrite them instead.
+
+                For workflows that routinely prune scratch outputs, disable this rule via
+                `ignore = ["rm-in-scratch"]` in `~/.config/omnicoach/config.toml` (or
+                `.omnicoach.toml` when no global config is present)."#}),
             known_problems: Some(indoc::indoc! {r#"
                 Dynamic paths (`rm -rf "$SCRATCH/foo"`, `rm ~/...`), upward-traversing globs
                 (`rm <scratch>/*/../*`), non-`rm`/`rmdir`/`unlink` deletion (`find -delete`,
@@ -91,7 +96,7 @@ pub const RULE: CommandRule = CommandRule {
             }],
         },
     },
-    hook_escalation: HookEscalation::DenyOnly,
+    hook_escalation: HookEscalation::AllowForceAsk,
     check: check_command,
 };
 
