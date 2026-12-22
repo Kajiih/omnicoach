@@ -1,7 +1,10 @@
 //! Boolean tag filter expressions, infix string parser, and static query checks.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::iter::Peekable;
 use std::ops::{BitAnd, BitOr, Not, Range};
+use std::str::CharIndices;
 
 use fixedbitset::FixedBitSet;
 use thiserror::Error;
@@ -111,21 +114,22 @@ impl Expr {
     /// 3. `AND`: `&`, `&&`, or `and`
     /// 4. `OR`: `|`, `||`, or `or`
     ///
-    /// Prefixing a tag label immediately with `=` (such as `=unix` or `!=unix`, with no space
-    /// after `=`) produces [`Self::ExplicitTag`], matching only items that list that tag directly
-    /// rather than via implication. Internal `=` characters remain part of tag labels (for
-    /// example, `status=done` and `=status=done`).
+    /// Prefixing a tag label immediately with `=` (such as `=unix`, `!=unix`, or `="foo bar"`,
+    /// with no space after `=`) produces [`Self::ExplicitTag`], matching only items that list that
+    /// tag directly rather than via implication. Internal `=` characters remain part of bare tag
+    /// labels (for example, `status=done` and `=status=done`).
     ///
-    /// Keyword operators (`not`, `and`, `or`) are matched ASCII case-insensitively. Any other run
-    /// of non-whitespace characters without a leading `=` or any of `(`, `)`, `!`, `&`, or `|` is
-    /// read as a tag label or alias (so `kebab-case`, `path/style`, and `key=value` tags work
-    /// without quotes).
+    /// Keyword operators (`not`, `and`, `or`) are matched ASCII case-insensitively. Any label that
+    /// satisfies [`Self::is_bare_label`] can be written unquoted (so `kebab-case`, `path/style`,
+    /// and `key=value` tags work without quotes). Any label can also be wrapped in double quotes
+    /// (`"..."`) to include whitespace, operators, a leading `=`, or keywords, with escape
+    /// sequences `\"`, `\\`, `\n`, `\r`, and `\t`.
     ///
     /// # Errors
     ///
     /// Returns [`ExprParseError`] with the UTF-8 byte span of the invalid token or end of input.
     pub fn parse(vocabulary: &Vocabulary, input: &str) -> Result<Self, ExprParseError> {
-        let tokens = tokenize(input);
+        let tokens = tokenize(input)?;
         if tokens.is_empty() {
             return Err(ExprParseError {
                 span: 0..input.len(),
@@ -149,12 +153,29 @@ impl Expr {
         Ok(expression)
     }
 
+    /// Whether `label` can be written unquoted in [`Self::parse`] (and is emitted unquoted by
+    /// [`Self::display`]).
+    ///
+    /// Returns `true` when `label` is non-empty, does not start with `=`, contains no whitespace,
+    /// control characters, or query delimiters (`(`, `)`, `!`, `&`, `|`, `"`), and is not an ASCII
+    /// case-insensitive keyword (`not`, `and`, `or`). Labels returning `false` remain valid in a
+    /// [`Vocabulary`] and can still be queried in double quotes (`"..."`).
+    #[must_use]
+    pub fn is_bare_label(label: &str) -> bool {
+        !label.is_empty()
+            && !label.starts_with('=')
+            && label.chars().all(is_ident_char)
+            && keyword_kind(label).is_none()
+    }
+
     /// Returns a [`fmt::Display`] adapter that formats `self` with canonical tag labels from
     /// `vocabulary` and minimal parentheses.
     ///
     /// Non-constant expressions use the same syntax [`Self::parse`] accepts (`=label` for
-    /// [`Self::ExplicitTag`], `!`, `&`, `|`). [`Self::All`] and [`Self::None`] format as `<all>`
-    /// and `<none>` for human diagnostics.
+    /// [`Self::ExplicitTag`], `!`, `&`, `|`), automatically double-quoting and escaping labels
+    /// where [`Self::is_bare_label`] is `false` so normalized non-constant queries round-trip
+    /// through [`Self::parse`]. [`Self::All`] and [`Self::None`] format as `<all>` and `<none>`
+    /// as diagnostic placeholders (not [`Self::parse`] keywords).
     ///
     /// # Panics
     ///
@@ -263,8 +284,11 @@ impl ExprDisplay<'_> {
         match expression {
             Expr::All => formatter.write_str(DISPLAY_ALL),
             Expr::None => formatter.write_str(DISPLAY_NONE),
-            Expr::Tag(id) => formatter.write_str(self.vocabulary.info(*id).label),
-            Expr::ExplicitTag(id) => write!(formatter, "={}", self.vocabulary.info(*id).label),
+            Expr::Tag(id) => fmt_label(self.vocabulary.info(*id).label, formatter),
+            Expr::ExplicitTag(id) => {
+                formatter.write_str("=")?;
+                fmt_label(self.vocabulary.info(*id).label, formatter)
+            }
             Expr::Not(inner) => {
                 formatter.write_str("!")?;
                 self.fmt_node(inner, Precedence::Not, formatter)
@@ -341,10 +365,11 @@ pub enum ExprParseErrorKind {
     /// The input string contained no tokens.
     #[error("expression is empty")]
     Empty,
-    /// An operator or closing parenthesis appeared where an operand or operator was expected.
+    /// An operator, closing parenthesis, control character, or adjacent token appeared where an
+    /// operand or operator was expected.
     #[error("unexpected token `{token}`")]
     UnexpectedToken {
-        /// The offending token text.
+        /// The offending token text as written.
         token: String,
     },
     /// The input ended right after an operator or opening parenthesis.
@@ -353,18 +378,27 @@ pub enum ExprParseErrorKind {
     /// An opening `(` had no matching `)`.
     #[error("unclosed `(`")]
     UnclosedParen,
-    /// A bare identifier named a [`TagGroup`] instead of a tag.
+    /// An opening `"` had no matching closing `"`.
+    #[error("unclosed `\"`")]
+    UnclosedString,
+    /// A backslash inside a quoted label was followed by an unrecognized escape character.
+    #[error("invalid escape `{escape}`")]
+    InvalidEscape {
+        /// The offending escape sequence as written (for example, `\q`).
+        escape: String,
+    },
+    /// A tag label token (bare or quoted) named a [`TagGroup`] instead of a tag.
     #[error("`{label}` names group `{}`, not a tag", group.name())]
     Group {
-        /// The identifier as written.
+        /// The unescaped label.
         label: String,
         /// The matched tag group.
         group: &'static TagGroup,
     },
-    /// A bare identifier matched no canonical tag or alias in the vocabulary.
+    /// A tag label token (bare or quoted) matched no canonical tag or alias in the vocabulary.
     #[error("unknown tag `{label}`")]
     UnknownTag {
-        /// The unrecognized identifier as written.
+        /// The unrecognized unescaped label.
         label: String,
     },
 }
@@ -425,6 +459,9 @@ pub enum ExprWarning {
 impl ExprWarning {
     /// Returns a [`fmt::Display`] adapter formatting this warning with canonical tag labels from
     /// `vocabulary`.
+    ///
+    /// Tag references format as [`Expr`] literals (auto-quoted when [`Expr::is_bare_label`] is
+    /// `false`), while group names stay unquoted display names.
     ///
     /// # Panics
     ///
@@ -499,10 +536,11 @@ impl<'a> ExprWarningDisplay<'a> {
                 explicit_broader,
             } => {
                 let narrow = self.literal(narrower, false);
-                let broader = self.vocabulary.info(explicit_broader).label;
+                let broader = self.literal(TagRef::effective(explicit_broader), false);
+                let explicit = self.literal(TagRef::explicit(explicit_broader), false);
                 write!(
                     formatter,
-                    "`{narrow}` implies `{broader}`, so `{narrow}` and `={broader}` cannot both \
+                    "`{narrow}` implies `{broader}`, so `{narrow}` and `{explicit}` cannot both \
                      hold"
                 )
             }
@@ -512,8 +550,8 @@ impl<'a> ExprWarningDisplay<'a> {
             } => write!(
                 formatter,
                 "`{}` and `{}` cannot both hold in exclusive group `{}`",
-                self.vocabulary.info(first).label,
-                self.vocabulary.info(second).label,
+                self.literal(TagRef::effective(first), false),
+                self.literal(TagRef::effective(second), false),
                 group.name()
             ),
             ContradictionKind::RequiredGroup { group } => write!(
@@ -550,10 +588,11 @@ impl<'a> ExprWarningDisplay<'a> {
             } => {
                 let narrow = self.literal(narrower, false);
                 let neg_narrow = self.literal(narrower, true);
-                let broader = self.vocabulary.info(explicit_broader).label;
+                let broader = self.literal(TagRef::effective(explicit_broader), false);
+                let neg_explicit = self.literal(TagRef::explicit(explicit_broader), true);
                 write!(
                     formatter,
-                    "`{narrow}` implies `{broader}`, so `{neg_narrow}` or `!={broader}` always \
+                    "`{narrow}` implies `{broader}`, so `{neg_narrow}` or `{neg_explicit}` always \
                      holds"
                 )
             }
@@ -562,9 +601,9 @@ impl<'a> ExprWarningDisplay<'a> {
                 conflicting: [first, second],
             } => write!(
                 formatter,
-                "`!{}` or `!{}` always holds because exclusive group `{}` forbids both",
-                self.vocabulary.info(first).label,
-                self.vocabulary.info(second).label,
+                "`{}` or `{}` always holds because exclusive group `{}` forbids both",
+                self.literal(TagRef::effective(first), true),
+                self.literal(TagRef::effective(second), true),
                 group.name()
             ),
             TautologyKind::RequiredGroup { group } => write!(
@@ -599,7 +638,7 @@ impl fmt::Display for LiteralDisplay<'_> {
         if self.tag_ref.explicit {
             formatter.write_str("=")?;
         }
-        formatter.write_str(self.vocabulary.info(self.tag_ref.tag).label)
+        fmt_label(self.vocabulary.info(self.tag_ref.tag).label, formatter)
     }
 }
 
@@ -703,6 +742,25 @@ pub enum TautologyKind {
     },
 }
 
+/// Formats `label` bare when [`Expr::is_bare_label`] holds, otherwise in minimal double quotes.
+fn fmt_label(label: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if Expr::is_bare_label(label) {
+        return formatter.write_str(label);
+    }
+    formatter.write_str("\"")?;
+    for character in label.chars() {
+        match character {
+            '"' => formatter.write_str("\\\"")?,
+            '\\' => formatter.write_str("\\\\")?,
+            '\n' => formatter.write_str("\\n")?,
+            '\r' => formatter.write_str("\\r")?,
+            '\t' => formatter.write_str("\\t")?,
+            other => write!(formatter, "{other}")?,
+        }
+    }
+    formatter.write_str("\"")
+}
+
 struct Parser<'a, 'b> {
     remaining: &'b [Token<'a>],
     vocabulary: &'b Vocabulary,
@@ -754,7 +812,7 @@ impl Parser<'_, '_> {
             return Err(self.unexpected_end());
         };
         self.remaining = rest;
-        match token.kind {
+        match &token.kind {
             TokenKind::OpenParen => {
                 let inner = self.parse_or()?;
                 match self.remaining.split_first() {
@@ -775,7 +833,7 @@ impl Parser<'_, '_> {
                 }
             }
             TokenKind::Explicit => match self.remaining.split_first() {
-                Some((next, after)) if next.span.start == token.span.end => match next.kind {
+                Some((next, after)) if next.span.start == token.span.end => match &next.kind {
                     TokenKind::Ident(label) => {
                         self.remaining = after;
                         self.resolve_tag(label, next.span.clone())
@@ -797,14 +855,16 @@ impl Parser<'_, '_> {
                 None => Err(self.unexpected_end()),
             },
             TokenKind::Ident(label) => self.resolve_tag(label, token.span.clone()).map(Expr::Tag),
-            TokenKind::CloseParen | TokenKind::And | TokenKind::Or | TokenKind::Not => {
-                Err(ExprParseError {
-                    span: token.span.clone(),
-                    kind: ExprParseErrorKind::UnexpectedToken {
-                        token: token.text.to_owned(),
-                    },
-                })
-            }
+            TokenKind::CloseParen
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Not
+            | TokenKind::Unexpected => Err(ExprParseError {
+                span: token.span.clone(),
+                kind: ExprParseErrorKind::UnexpectedToken {
+                    token: token.text.to_owned(),
+                },
+            }),
         }
     }
 
@@ -842,7 +902,7 @@ struct Token<'a> {
     span: Range<usize>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind<'a> {
     OpenParen,
     CloseParen,
@@ -850,10 +910,11 @@ enum TokenKind<'a> {
     Not,
     And,
     Or,
-    Ident(&'a str),
+    Ident(Cow<'a, str>),
+    Unexpected,
 }
 
-fn tokenize(input: &str) -> Vec<Token<'_>> {
+fn tokenize(input: &str) -> Result<Vec<Token<'_>>, ExprParseError> {
     let mut chars = input.char_indices().peekable();
     let mut tokens = Vec::new();
     while let Some((start, character)) = chars.next() {
@@ -905,6 +966,15 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
                     span: start..end,
                 }
             }
+            '"' => tokenize_quoted(input, start, &mut chars)?,
+            control if control.is_control() => {
+                let end = start + control.len_utf8();
+                Token {
+                    kind: TokenKind::Unexpected,
+                    text: &input[start..end],
+                    span: start..end,
+                }
+            }
             _ => {
                 let mut end = start + character.len_utf8();
                 while let Some((next_index, next_character)) =
@@ -913,15 +983,7 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
                     end = next_index + next_character.len_utf8();
                 }
                 let text = &input[start..end];
-                let kind = if text.eq_ignore_ascii_case("not") {
-                    TokenKind::Not
-                } else if text.eq_ignore_ascii_case("and") {
-                    TokenKind::And
-                } else if text.eq_ignore_ascii_case("or") {
-                    TokenKind::Or
-                } else {
-                    TokenKind::Ident(text)
-                };
+                let kind = keyword_kind(text).unwrap_or(TokenKind::Ident(Cow::Borrowed(text)));
                 Token {
                     kind,
                     text,
@@ -931,11 +993,81 @@ fn tokenize(input: &str) -> Vec<Token<'_>> {
         };
         tokens.push(token);
     }
-    tokens
+    Ok(tokens)
+}
+
+fn tokenize_quoted<'a>(
+    input: &'a str,
+    start: usize,
+    chars: &mut Peekable<CharIndices<'a>>,
+) -> Result<Token<'a>, ExprParseError> {
+    let content_start = start + 1;
+    let mut unescaped: Option<String> = None;
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '"' => {
+                let end = index + 1;
+                let value = unescaped
+                    .map_or_else(|| Cow::Borrowed(&input[content_start..index]), Cow::Owned);
+                return Ok(Token {
+                    kind: TokenKind::Ident(value),
+                    text: &input[start..end],
+                    span: start..end,
+                });
+            }
+            '\\' => {
+                let Some((escaped_index, escaped_char)) = chars.next() else {
+                    break;
+                };
+                let replacement = match escaped_char {
+                    '"' => '"',
+                    '\\' => '\\',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => {
+                        let end = escaped_index + escaped_char.len_utf8();
+                        return Err(ExprParseError {
+                            span: index..end,
+                            kind: ExprParseErrorKind::InvalidEscape {
+                                escape: input[index..end].to_owned(),
+                            },
+                        });
+                    }
+                };
+                let buffer =
+                    unescaped.get_or_insert_with(|| input[content_start..index].to_owned());
+                buffer.push(replacement);
+            }
+            other => {
+                if let Some(buffer) = &mut unescaped {
+                    buffer.push(other);
+                }
+            }
+        }
+    }
+    Err(ExprParseError {
+        span: start..start + 1,
+        kind: ExprParseErrorKind::UnclosedString,
+    })
 }
 
 const fn is_ident_char(character: char) -> bool {
-    !character.is_whitespace() && !matches!(character, '(' | ')' | '!' | '&' | '|')
+    !character.is_whitespace()
+        && !character.is_control()
+        && !matches!(character, '(' | ')' | '!' | '&' | '|' | '"')
+}
+
+const fn keyword_kind(text: &str) -> Option<TokenKind<'static>> {
+    if text.eq_ignore_ascii_case("not") {
+        Some(TokenKind::Not)
+    } else if text.eq_ignore_ascii_case("and") {
+        Some(TokenKind::And)
+    } else if text.eq_ignore_ascii_case("or") {
+        Some(TokenKind::Or)
+    } else {
+        None
+    }
 }
 
 /// Pushes `!` inward to individual tags (`!(a & b)` -> `!a | !b`) and flattens nested `And`/`Or`.
@@ -2046,5 +2178,226 @@ mod tests {
         let second = vocabulary();
         let foreign = second.id("linux").unwrap();
         let _ = build(foreign).lint(&first);
+    }
+
+    #[rstest]
+    #[case::slug("ebpf", true)]
+    #[case::path("arts/anime", true)]
+    #[case::internal_equals("status=done", true)]
+    #[case::unicode("日本語", true)]
+    #[case::apostrophe("o'reilly", true)]
+    #[case::angle_placeholder("<all>", true)]
+    #[case::empty("", false)]
+    #[case::space_only(" ", false)]
+    #[case::internal_space("foo bar", false)]
+    #[case::tab("a\tb", false)]
+    #[case::leading_equals("=lead", false)]
+    #[case::open_paren("a(b", false)]
+    #[case::close_paren("a)b", false)]
+    #[case::bang("K-ON!", false)]
+    #[case::ampersand("R&B", false)]
+    #[case::pipe("a|b", false)]
+    #[case::double_quote("a\"b", false)]
+    #[case::nul_control("a\0b", false)]
+    #[case::c1_control("a\u{0080}b", false)]
+    #[case::keyword_not("not", false)]
+    #[case::keyword_and_upper("AND", false)]
+    #[case::keyword_or_mixed("Or", false)]
+    fn is_bare_label_matches_single_unquoted_ident_bijection(
+        #[case] label: &str,
+        #[case] expected: bool,
+    ) {
+        let is_bare = Expr::is_bare_label(label);
+        let single_unquoted_ident = matches!(
+            tokenize(label).as_deref(),
+            Ok([Token {
+                kind: TokenKind::Ident(parsed),
+                text,
+                ..
+            }]) if parsed.as_ref() == label && *text == label
+        );
+
+        assert_eq!(is_bare, expected);
+        assert_eq!(single_unquoted_ident, expected);
+    }
+
+    fn non_bare_vocabulary() -> Vocabulary {
+        use crate::vocabulary::{OpenTagSpec, VocabularyBuilder};
+
+        const OPEN: TagGroup = TagGroup::new("Build mode", Cardinality::AtMostOne);
+        const SPACE_TAG: Tag = Tag::new(&AREA, "foo bar", "Has space.");
+        const LEAD_EQ: Tag = Tag::new(&AREA, "=lead", "Leading equals.");
+
+        VocabularyBuilder::from_sealed([SPACE_TAG, LEAD_EQ, FAST, SLOW])
+            .open_group(&OPEN)
+            .add_tags([
+                OpenTagSpec::new(&OPEN, "R&B", "Ampersand."),
+                OpenTagSpec::new(&OPEN, "K-ON!", "Bang."),
+                OpenTagSpec::new(&OPEN, "a(b)", "Parens."),
+                OpenTagSpec::new(&OPEN, "say \"hi\" \\ bye", "Quotes and slash."),
+                OpenTagSpec::new(&OPEN, "a\nb\rc\td", "Line and tab escapes."),
+                OpenTagSpec::new(&OPEN, "a\0b", "NUL control."),
+                OpenTagSpec::new(&OPEN, "a\u{2028}b", "Line separator."),
+                OpenTagSpec::new(&OPEN, "", "Empty label."),
+                OpenTagSpec::new(&OPEN, "and", "Keyword and."),
+                OpenTagSpec::new(&OPEN, "OR", "Keyword or."),
+                OpenTagSpec::new(&OPEN, "not", "Keyword not."),
+            ])
+            .build()
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::spaces("foo bar", "\"foo bar\"")]
+    #[case::leading_equals("=lead", "\"=lead\"")]
+    #[case::ampersand("R&B", "\"R&B\"")]
+    #[case::bang("K-ON!", "\"K-ON!\"")]
+    #[case::parens("a(b)", "\"a(b)\"")]
+    #[case::quotes_and_backslash("say \"hi\" \\ bye", "\"say \\\"hi\\\" \\\\ bye\"")]
+    #[case::line_and_tab_escapes("a\nb\rc\td", "\"a\\nb\\rc\\td\"")]
+    #[case::nul_control("a\0b", "\"a\0b\"")]
+    #[case::unicode_line_separator("a\u{2028}b", "\"a\u{2028}b\"")]
+    #[case::empty_label("", "\"\"")]
+    #[case::keyword_and("and", "\"and\"")]
+    #[case::keyword_or("OR", "\"OR\"")]
+    #[case::keyword_not("not", "\"not\"")]
+    fn quoted_labels_format_and_round_trip_in_effective_explicit_and_negated_forms(
+        #[case] label: &str,
+        #[case] formatted: &str,
+    ) {
+        let vocab = non_bare_vocabulary();
+        let id = vocab.id(label).unwrap();
+        let tag_expr = Expr::Tag(id);
+        let negated_explicit = !Expr::ExplicitTag(id);
+
+        assert_eq!(tag_expr.display(&vocab).to_string(), formatted);
+        assert_eq!(Expr::parse(&vocab, formatted), Ok(tag_expr));
+        assert_eq!(
+            negated_explicit.display(&vocab).to_string(),
+            format!("!={formatted}")
+        );
+        assert_eq!(
+            Expr::parse(&vocab, &format!("!={formatted}")),
+            Ok(negated_explicit)
+        );
+    }
+
+    #[rstest]
+    #[case::unclosed_at_start("\"foo", 0..1, ExprParseErrorKind::UnclosedString)]
+    #[case::unclosed_at_offset("linux & \"foo", 8..9, ExprParseErrorKind::UnclosedString)]
+    #[case::trailing_backslash("\"foo\\", 0..1, ExprParseErrorKind::UnclosedString)]
+    #[case::escaped_quote_eof("\"foo\\\"", 0..1, ExprParseErrorKind::UnclosedString)]
+    #[case::invalid_escape_ascii("\"\\q\"", 1..3, ExprParseErrorKind::InvalidEscape { escape: "\\q".to_owned() })]
+    #[case::invalid_escape_multibyte("\"a\\é\"", 2..5, ExprParseErrorKind::InvalidEscape { escape: "\\é".to_owned() })]
+    #[case::invalid_escape_reserved_u("\"\\u\"", 1..3, ExprParseErrorKind::InvalidEscape { escape: "\\u".to_owned() })]
+    #[case::spaced_explicit_quote("= \"linux\"", 0..1, ExprParseErrorKind::UnexpectedToken { token: "=".to_owned() })]
+    #[case::adjacent_bare_then_quoted("linux\"fast\"", 5..11, ExprParseErrorKind::UnexpectedToken { token: "\"fast\"".to_owned() })]
+    #[case::adjacent_quoted_then_quoted("\"linux\"\"fast\"", 7..13, ExprParseErrorKind::UnexpectedToken { token: "\"fast\"".to_owned() })]
+    #[case::unquoted_nul("\0", 0..1, ExprParseErrorKind::UnexpectedToken { token: "\0".to_owned() })]
+    #[case::unquoted_c1_control_at_offset(" \u{0080}", 1..3, ExprParseErrorKind::UnexpectedToken { token: "\u{0080}".to_owned() })]
+    #[case::whitespace_control_nel_is_empty("\u{0085}", 0..2, ExprParseErrorKind::Empty)]
+    #[case::left_to_right_error_before_control("linux & & \0", 8..9, ExprParseErrorKind::UnexpectedToken { token: "&".to_owned() })]
+    #[case::quoted_group_name("\"Operating system\"", 0..18, ExprParseErrorKind::Group { label: "Operating system".to_owned(), group: &OS })]
+    #[case::explicit_quoted_group_name("=\"Operating system\"", 1..19, ExprParseErrorKind::Group { label: "Operating system".to_owned(), group: &OS })]
+    #[case::quoted_unknown_tag("\"missing tag\"", 0..13, ExprParseErrorKind::UnknownTag { label: "missing tag".to_owned() })]
+    #[case::empty_quoted_unknown("\"\"", 0..2, ExprParseErrorKind::UnknownTag { label: String::new() })]
+    fn parse_reports_exact_spans_for_quoted_errors_and_control_characters(
+        #[case] input: &str,
+        #[case] expected_span: Range<usize>,
+        #[case] expected_kind: ExprParseErrorKind,
+    ) {
+        let vocab = vocabulary();
+        assert_eq!(
+            Expr::parse(&vocab, input),
+            Err(ExprParseError {
+                span: expected_span,
+                kind: expected_kind,
+            })
+        );
+    }
+
+    #[test]
+    fn new_parse_error_kinds_format_clear_messages() {
+        assert_eq!(
+            ExprParseErrorKind::UnclosedString.to_string(),
+            "unclosed `\"`"
+        );
+        assert_eq!(
+            ExprParseErrorKind::InvalidEscape {
+                escape: "\\q".to_owned()
+            }
+            .to_string(),
+            "invalid escape `\\q`"
+        );
+    }
+
+    #[rstest]
+    #[case::antichain_contradiction(
+        "\"foo bar\" & =\"=lead\"",
+        "`\"foo bar\"` implies `\"=lead\"`, so `\"foo bar\"` and `=\"=lead\"` cannot both hold"
+    )]
+    #[case::antichain_tautology(
+        "!\"foo bar\" | !=\"=lead\"",
+        "`\"foo bar\"` implies `\"=lead\"`, so `!\"foo bar\"` or `!=\"=lead\"` always holds"
+    )]
+    #[case::exclusive_group_contradiction(
+        "\"R&B\" & \"not\"",
+        "`\"R&B\"` and `\"not\"` cannot both hold in exclusive group `Build mode`"
+    )]
+    #[case::exclusive_group_tautology(
+        "!\"R&B\" | !\"not\"",
+        "`!\"R&B\"` or `!\"not\"` always holds because exclusive group `Build mode` forbids both"
+    )]
+    fn warning_display_auto_quotes_non_bare_literals_and_keeps_group_names_unquoted(
+        #[case] query: &str,
+        #[case] expected: &str,
+    ) {
+        const MODE: TagGroup = TagGroup::new("Build mode", Cardinality::AtMostOne);
+        const LEAD_EQ: Tag = Tag::new(&AREA, "=lead", "Leading equals.");
+        const SPACE_CHILD: Tag = Tag::new(&AREA, "foo bar", "Has space.").with_implies(&[LEAD_EQ]);
+        const OTHER_AREA: Tag = Tag::new(&AREA, "other", "Other area.");
+        const RNB: Tag = Tag::new(&MODE, "R&B", "Ampersand.");
+        const KW_NOT: Tag = Tag::new(&MODE, "not", "Keyword not.");
+
+        let vocab = Vocabulary::new([SPACE_CHILD, OTHER_AREA, RNB, KW_NOT, FAST, SLOW]).unwrap();
+        let warnings = Expr::parse(&vocab, query).unwrap().lint(&vocab);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].display(&vocab).to_string(), expected);
+    }
+
+    #[test]
+    fn tag_selection_to_expr_round_trips_non_bare_labels_through_display_and_parse() {
+        use crate::tag_selection::{TagSelection, Verdict};
+
+        const LEAD_EQ: Tag = Tag::new(&AREA, "=lead", "Leading equals.");
+        const SPACE_CHILD: Tag = Tag::new(&AREA, "foo bar", "Has space.").with_implies(&[LEAD_EQ]);
+        const RNB: Tag = Tag::new(&AREA, "R&B", "Ampersand.").with_implies(&[LEAD_EQ]);
+
+        let vocab = Vocabulary::new([SPACE_CHILD, RNB, FAST, SLOW]).unwrap();
+        let lead = vocab.id("=lead").unwrap();
+        let space = vocab.id("foo bar").unwrap();
+        let selection = TagSelection::new(
+            &vocab,
+            Verdict::Exclude,
+            [(lead, Verdict::Include), (space, Verdict::Exclude)],
+        )
+        .unwrap();
+
+        let expr = selection.to_expr(&vocab);
+        let printed = expr.display(&vocab).to_string();
+        assert_eq!(printed, "\"=lead\" & !\"foo bar\"");
+        assert_eq!(Expr::parse(&vocab, &printed), Ok(expr));
+    }
+
+    #[rstest]
+    #[case::ascii_tab_newlines("linux\t&\nfast\r")]
+    #[case::unicode_nel("linux\u{0085}&\u{0085}fast")]
+    fn whitespace_control_characters_act_as_separators(#[case] input: &str) {
+        let vocab = vocabulary();
+        let expected = Expr::all([
+            Expr::Tag(vocab.id("linux").unwrap()),
+            Expr::Tag(vocab.id("fast").unwrap()),
+        ]);
+        assert_eq!(Expr::parse(&vocab, input), Ok(expected));
     }
 }
