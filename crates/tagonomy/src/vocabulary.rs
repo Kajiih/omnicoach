@@ -366,12 +366,6 @@ impl PartialEq for Vocabulary {
                         .map(|id| id.index())
                         .eq(right.iter().map(|id| id.index()))
                 })
-            && self.labels.len() == other.labels.len()
-            && self.labels.iter().zip(&other.labels).all(
-                |((left_label, left_id), (right_label, right_id))| {
-                    left_label == right_label && left_id.index() == right_id.index()
-                },
-            )
     }
 }
 
@@ -523,6 +517,17 @@ impl Vocabulary {
     /// Every label [`Self::id`] resolves: canonical tag labels and aliases.
     pub fn labels(&self) -> impl Iterator<Item = &str> + '_ {
         self.labels.keys().map(Cow::as_ref)
+    }
+
+    /// Alternative labels that resolve to `id` (excluding its canonical label), in declaration
+    /// order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` belongs to a different [`Vocabulary`].
+    pub fn aliases(&self, id: TagId) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.assert_owns(id);
+        self.tags[id.index()].aliases()
     }
 
     /// The tags of `group`, in vocabulary order.
@@ -914,13 +919,14 @@ impl VocabularyDraft {
 
             let id = TagId::new(self.owner, self.tags.len());
             self.insert_label(spec.label.clone(), id);
-            for alias in spec.aliases {
-                self.insert_label(alias, id);
+            for alias in &spec.aliases {
+                self.insert_label(alias.clone(), id);
             }
 
             self.tags.push(TagRecord::Open {
                 label: spec.label,
                 group: spec.group,
+                aliases: spec.aliases,
                 description: spec.description,
                 scope_note: spec.scope_note,
             });
@@ -990,6 +996,7 @@ enum TagRecord {
     Open {
         label: Cow<'static, str>,
         group: &'static TagGroup,
+        aliases: Vec<Cow<'static, str>>,
         description: Cow<'static, str>,
         scope_note: Option<Cow<'static, str>>,
     },
@@ -1007,6 +1014,7 @@ impl TagRecord {
             Self::Open {
                 label,
                 group,
+                aliases: _,
                 description,
                 scope_note,
             } => TagInfo {
@@ -1016,6 +1024,17 @@ impl TagRecord {
                 scope_note: scope_note.as_deref(),
             },
         }
+    }
+
+    fn aliases(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        let count = match self {
+            Self::Sealed(tag) => tag.aliases().len(),
+            Self::Open { aliases, .. } => aliases.len(),
+        };
+        (0..count).map(move |index| match self {
+            Self::Sealed(tag) => tag.aliases()[index],
+            Self::Open { aliases, .. } => aliases[index].as_ref(),
+        })
     }
 
     const fn sealed_tag(&self) -> Option<&Tag> {
@@ -2077,6 +2096,67 @@ mod tests {
         assert_eq!(step_two.sealed_tag(char_a), None);
         assert!(step_two.implies(char_a, vcs));
         assert_ne!(step_one.vocabulary_id(), step_two.vocabulary_id());
+    }
+
+    #[rstest]
+    #[case::sealed_multi("multi", &["zeta", "alpha"])]
+    #[case::sealed_empty("fast", &[])]
+    #[case::open_built_multi("work-a", &["z-alias", "a-alias"])]
+    #[case::open_built_empty("plain-open", &[])]
+    #[case::open_extended_owned_multi("work-c", &["z-ext", "a-ext"])]
+    fn aliases_yield_declaration_order_for_sealed_open_and_extended_tags(
+        #[case] label: &str,
+        #[case] expected: &[&str],
+    ) {
+        const MULTI_ALIAS: Tag =
+            Tag::new(&TOPIC, "multi", "Multi-alias.").with_aliases(&["zeta", "alpha"]);
+
+        let base = VocabularyBuilder::from_sealed([MULTI_ALIAS, FAST])
+            .open_group(&ENTITIES)
+            .add_tags([
+                OpenTagSpec::new(&ENTITIES, "work-a", "Work A.")
+                    .with_aliases(["z-alias", "a-alias"]),
+                OpenTagSpec::new(&ENTITIES, "plain-open", "No aliases."),
+            ])
+            .build()
+            .unwrap();
+        let extended = base
+            .extend([OpenTagSpec::new(&ENTITIES, "work-c", "Work C.")
+                .with_aliases([String::from("z-ext"), String::from("a-ext")])])
+            .unwrap();
+
+        let iter = extended.aliases(extended.id(label).unwrap());
+        assert_eq!(iter.len(), expected.len());
+        assert_eq!(iter.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn vocabulary_equality_distinguishes_open_tag_alias_order() {
+        let base = VocabularyBuilder::from_sealed([JJ])
+            .open_group(&ENTITIES)
+            .build()
+            .unwrap();
+        let first_order = base
+            .extend([OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_aliases(["one", "two"])])
+            .unwrap();
+        let same_order_owned = base
+            .extend([OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.")
+                .with_aliases([String::from("one"), String::from("two")])])
+            .unwrap();
+        let reversed_order = base
+            .extend([OpenTagSpec::new(&ENTITIES, "alpha", "Alpha.").with_aliases(["two", "one"])])
+            .unwrap();
+
+        assert_eq!(first_order, same_order_owned);
+        assert_ne!(first_order, reversed_order);
+    }
+
+    #[test]
+    #[should_panic(expected = "TagId belongs to a different Vocabulary")]
+    fn vocabulary_aliases_panics_on_foreign_tag_id() {
+        let first = Vocabulary::new([JJ]).unwrap();
+        let second = Vocabulary::new([JJ]).unwrap();
+        let _ = first.aliases(second.id("jj").unwrap());
     }
 
     #[test]
