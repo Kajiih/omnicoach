@@ -181,7 +181,8 @@ pub enum ConfigError {
     /// A `[rules.<name>]` entry that the rule's declared options reject.
     #[error(transparent)]
     RuleOptions(#[from] RuleOptionsError),
-    /// An `[architecture]` table with duplicate or out-of-order component dependencies.
+    /// An invalid `[architecture]` table (empty components, duplicate or out-of-order
+    /// dependencies, or an invalid `public-exports` glob).
     #[error(transparent)]
     Architecture(#[from] ArchitectureConfigError),
 }
@@ -585,7 +586,12 @@ fn load_domain_config_with(
 ) -> Result<Config, ConfigError> {
     let resolved =
         resolve_domain_config_with(start_directory, overrides, domain, global_config_path)?;
-    let mut parsed = parse_repository_config(&resolved.content, overrides)?;
+    let mut parsed = match resolved.origin {
+        ConfigOrigin::Global => parse_raw_config(&resolved.content, overrides)?,
+        ConfigOrigin::Explicit | ConfigOrigin::Repository | ConfigOrigin::None => {
+            parse_repository_config(&resolved.content, overrides)?
+        }
+    };
     let project = match resolved.origin {
         ConfigOrigin::Explicit => {
             parsed.project.root_dir = Some(resolved.root_dir);
@@ -640,10 +646,18 @@ fn parse_repository_config(
     config_toml: &str,
     overrides: &ConfigOverrides,
 ) -> Result<ParsedConfig, ConfigError> {
-    let raw: RawConfig = toml::from_str(config_toml)?;
-    if let Some(ref architecture) = raw.architecture {
+    let parsed = parse_raw_config(config_toml, overrides)?;
+    if let Some(ref architecture) = parsed.project.architecture {
         architecture.validate()?;
     }
+    Ok(parsed)
+}
+
+fn parse_raw_config(
+    config_toml: &str,
+    overrides: &ConfigOverrides,
+) -> Result<ParsedConfig, ConfigError> {
+    let raw: RawConfig = toml::from_str(config_toml)?;
     let file = parse_selection(raw.select.as_deref(), &raw.ignore)?;
     let warnings = ineffective_selector_warnings(file.duplicates, &file.selection);
     let selection = apply_overrides(file.selection, overrides)?;
@@ -1870,24 +1884,28 @@ mod tests {
         assert_eq!(loaded.warnings, Vec::<String>::new());
     }
 
-    #[test]
-    fn global_config_strips_architecture_and_marks_global_scope() {
+    #[rstest::rstest]
+    #[case::populated_components(indoc::indoc! {r#"
+        [context]
+        test-patterns = ["**/*.rs"]
+
+        [[architecture.components]]
+        name = "Global"
+        roots = ["global_pkg"]
+    "#})]
+    #[case::options_only_empty_architecture(indoc::indoc! {r#"
+        [context]
+        test-patterns = ["**/*.rs"]
+
+        [architecture]
+        transitive-dependencies = false
+    "#})]
+    fn global_config_strips_architecture_and_marks_global_scope(#[case] global_toml: &str) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let repo_dir = temp_dir.path().join("repo");
         let global_path = temp_dir.path().join("global.toml");
         std::fs::create_dir_all(&repo_dir).expect("create repo dir");
-        std::fs::write(
-            &global_path,
-            indoc::indoc! {r#"
-                [context]
-                test-patterns = ["**/*.rs"]
-
-                [[architecture.components]]
-                name = "Global"
-                roots = ["global_pkg"]
-            "#},
-        )
-        .expect("write global config");
+        std::fs::write(&global_path, global_toml).expect("write global config");
 
         let loaded = load_domain_config_with(
             &repo_dir,
@@ -1903,6 +1921,36 @@ mod tests {
         ));
         assert_eq!(loaded.warnings.len(), 1);
         assert!(loaded.warnings[0].contains("`[architecture]`"));
+    }
+
+    #[rstest::rstest]
+    #[case::repository("repo/.omnicoach.toml", false)]
+    #[case::explicit("explicit.toml", true)]
+    fn repository_and_explicit_configs_reject_empty_architecture(
+        #[case] relative_config_path: &str,
+        #[case] pass_explicit_flag: bool,
+    ) {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp_dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let config_path = temp_dir.path().join(relative_config_path);
+        std::fs::write(
+            &config_path,
+            "[architecture]\ntransitive-dependencies = false\n",
+        )
+        .expect("write config");
+
+        let overrides = ConfigOverrides {
+            config_path: pass_explicit_flag.then_some(config_path),
+            ..ConfigOverrides::default()
+        };
+        let error = load_domain_config_with(&repo_dir, &overrides, AnalyzedInput::Code, None)
+            .expect_err("empty [architecture] in repo or explicit config must fail");
+
+        assert!(matches!(
+            error,
+            ConfigError::Architecture(ArchitectureConfigError::EmptyComponents)
+        ));
     }
 
     #[cfg(unix)]

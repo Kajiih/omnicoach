@@ -42,14 +42,6 @@ mod bin_entrypoint {
     omnicoach_arch::architecture_component!(demo_pkg::Bin);
 }
 
-#[expect(
-    clippy::empty_enums,
-    reason = "exercises an empty `define_architecture! {}` expansion under strict lints"
-)]
-mod empty_architecture {
-    omnicoach_arch::define_architecture! {}
-}
-
 #[test]
 fn generated_enum_lists_variants_in_declaration_order() {
     use architecture::ArchitectureComponent;
@@ -64,7 +56,6 @@ fn generated_enum_lists_variants_in_declaration_order() {
         ]
     );
     assert!(ArchitectureComponent::Domain < ArchitectureComponent::App);
-    assert_eq!(empty_architecture::ArchitectureComponent::all(), []);
 }
 
 #[test]

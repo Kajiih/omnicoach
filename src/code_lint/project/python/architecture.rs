@@ -190,7 +190,7 @@ pub(super) fn resolve_python_component<'a>(
 /// package ancestor of any declared Python component root.
 #[must_use]
 pub(super) fn routes_to_python_component(module_path: &str, spec: &ArchitectureSpec) -> bool {
-    if spec.from_macro_declarations || spec.components.is_empty() {
+    if spec.from_macro_declarations {
         return false;
     }
     module_path == ROOT_MODULE_TAG
@@ -867,7 +867,13 @@ mod tests {
             &source,
             &[],
         );
-        let spec = build_architecture_spec(&ArchitectureConfig::default(), false).unwrap();
+        let config: ArchitectureConfig = toml::from_str(indoc::indoc! {r#"
+            [[components]]
+            name = "Root"
+            roots = ["pkg"]
+        "#})
+        .expect("valid architecture config");
+        let spec = build_architecture_spec(&config, false).unwrap();
 
         assert!(is_first_party_python_import(
             ROOT_MODULE_TAG,

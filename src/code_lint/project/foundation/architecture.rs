@@ -23,8 +23,8 @@ pub enum ArchitectureError {
     /// Invalid `[architecture]` configuration or synthesized component DAG.
     #[error(transparent)]
     InvalidConfig(#[from] ArchitectureConfigError),
-    /// Invalid `define_architecture!` macro declaration (unknown, duplicate, or out-of-order
-    /// clause, or malformed syntax).
+    /// Invalid `define_architecture!` macro declaration (empty declaration, unknown, duplicate, or
+    /// out-of-order clause, or malformed syntax).
     #[error("invalid `define_architecture!` declaration: {0}")]
     InvalidMacroDeclaration(omnicoach_arch::ParseError),
     /// Failed to read an architecture declaration file from disk or the file source.
@@ -524,8 +524,6 @@ pub(in crate::code_lint::project) fn build_architecture_spec(
         });
     }
 
-    let require_component_coverage =
-        (!components.is_empty() || from_macro_declarations) && config.require_component_coverage;
     let external_package_owners = build_external_package_owners(&components);
     let component_roots = build_component_root_map(&components);
     let allowed_dependencies =
@@ -536,7 +534,7 @@ pub(in crate::code_lint::project) fn build_architecture_spec(
         .map(|(index, component)| (component.name.clone(), index))
         .collect();
     Ok(ArchitectureSpec {
-        require_component_coverage,
+        require_component_coverage: config.require_component_coverage,
         ignore_type_checking_imports: config.ignore_type_checking_imports,
         from_macro_declarations,
         components,

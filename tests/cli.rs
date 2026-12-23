@@ -2376,6 +2376,21 @@ fn test_architecture_if_configured_missing_path_exits_two() {
 
 #[rstest::rstest]
 #[case::malformed_toml(".omnicoach.toml", b"[invalid".as_slice(), "Failed to load configuration")]
+#[case::empty_architecture_table(
+    ".omnicoach.toml",
+    b"[architecture]\ntransitive-dependencies = false\n".as_slice(),
+    "must declare at least one `[[architecture.components]]` entry"
+)]
+#[case::explicit_empty_architecture_components(
+    ".omnicoach.toml",
+    b"[architecture]\ncomponents = []\n".as_slice(),
+    "must declare at least one `[[architecture.components]]` entry"
+)]
+#[case::empty_macro(
+    "src/architecture.rs",
+    b"omnicoach_arch::define_architecture! {}\n".as_slice(),
+    "must declare at least one component"
+)]
 #[case::invalid_macro(
     "src/architecture.rs",
     b"omnicoach_arch::define_architecture! { ??? }\n".as_slice(),
@@ -2416,6 +2431,32 @@ fn test_architecture_if_configured_preserves_error_exit_codes(
         output.stdout, output.stderr
     );
     assert!(output.stderr.contains(expected_stderr), "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+}
+
+#[test]
+fn test_architecture_rejects_empty_toml_architecture_paired_with_rust_macro() {
+    let temp = tempfile::tempdir().unwrap();
+    write_rust_architecture_crate(temp.path(), "sample");
+    fs::write(
+        temp.path().join(".omnicoach.toml"),
+        "[architecture]\ntransitive-dependencies = false\n",
+    )
+    .unwrap();
+
+    let output = run_cli_output(&["arch"], temp.path());
+    assert_eq!(
+        output.code, 2,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("must declare at least one `[[architecture.components]]` entry"),
+        "{}",
+        output.stderr
+    );
     assert!(output.stdout.is_empty(), "{}", output.stdout);
 }
 

@@ -72,6 +72,9 @@ impl ComponentRef {
 /// [`crate::architecture_component!`] invocation fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
+    /// A [`crate::define_architecture!`] invocation declared zero components.
+    #[error("`define_architecture!` must declare at least one component")]
+    EmptyDeclaration,
     /// A parenthesized clause is not recognized at that nesting level (including `owns_external`
     /// inside `modules: { ... }`).
     #[error("unknown clause `({clause}: ...)` on `{target}`")]
@@ -104,10 +107,10 @@ pub enum ParseError {
 ///
 /// Outer `#[...]` attributes (including `///` and `/** ... */` doc comments) are accepted on
 /// top-level components and skipped as balanced token trees without full `meta` validation (to
-/// keep `syn` on its `parsing`-only feature; `rustc` validates attribute contents). Inner
-/// `#![...]` attributes, attributes inside `modules`, unknown or duplicate clauses,
-/// `owns_external` inside `modules`, `owns_external` after `modules`, and unexpected trailing
-/// tokens fail closed with [`ParseError`].
+/// keep `syn` on its `parsing`-only feature; `rustc` validates attribute contents). Empty
+/// declarations (including whitespace- or comment-only bodies), inner `#![...]` attributes,
+/// attributes inside `modules`, unknown or duplicate clauses, `owns_external` inside `modules`,
+/// `owns_external` after `modules`, and unexpected trailing tokens fail closed with [`ParseError`].
 ///
 /// # Errors
 ///
@@ -173,6 +176,13 @@ fn parse_components(
     input: ParseStream<'_>,
     structured_error: &mut Option<ParseError>,
 ) -> syn::Result<Vec<DefinedComponent>> {
+    if input.is_empty() {
+        return Err(record_error(
+            structured_error,
+            input,
+            ParseError::EmptyDeclaration,
+        ));
+    }
     let mut components = Vec::new();
     while !input.is_empty() {
         skip_outer_attributes(input)?;
@@ -390,9 +400,14 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    #[test]
-    fn parse_empty_body_returns_empty_list() {
-        assert_eq!(parse_define_architecture("   // comment\n"), Ok(Vec::new()));
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace_and_comment("   // comment\n")]
+    fn parse_rejects_empty_body_with_empty_declaration(#[case] input: &str) {
+        assert_eq!(
+            parse_define_architecture(input),
+            Err(ParseError::EmptyDeclaration)
+        );
     }
 
     #[test]

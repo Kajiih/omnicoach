@@ -237,9 +237,7 @@ impl<'s> ProjectIndex<'s> {
         self.configured_architecture
             .get_or_init(|| {
                 let config = self.project_config.architecture.as_ref()?;
-                (!config.components.is_empty())
-                    .then(|| build_architecture_spec(config, false).ok())
-                    .flatten()
+                build_architecture_spec(config, false).ok()
             })
             .as_ref()
     }
@@ -283,7 +281,7 @@ impl<'s> ProjectIndex<'s> {
 
     /// Cheap pre-parse check for whether `path` with `lang` could be governed by an architecture
     /// specification in this project, skipping test files, Rust files outside the primary source
-    /// root, and non-Rust files when no non-empty TOML `[architecture]` block is configured.
+    /// root, and non-Rust files when no TOML `[architecture]` block is configured.
     #[must_use]
     pub(in crate::code_lint) fn may_apply_architecture_to_file(
         &self,
@@ -291,12 +289,8 @@ impl<'s> ProjectIndex<'s> {
         lang: Language,
     ) -> bool {
         let full_path = self.layout.resolve_query_path(path);
-        let has_toml_components = self
-            .project_config
-            .architecture
-            .as_ref()
-            .is_some_and(|config| !config.components.is_empty());
-        self.is_architecture_source_file(&full_path, lang, !has_toml_components)
+        let has_toml_architecture = self.project_config.architecture.is_some();
+        self.is_architecture_source_file(&full_path, lang, !has_toml_architecture)
     }
 
     /// Returns whether this project declares an active architecture specification.
@@ -439,16 +433,11 @@ fn resolve_workspace_architecture_spec(
     toml_config: Option<&ArchitectureConfig>,
     macro_config: Option<&ArchitectureConfig>,
 ) -> Result<Option<ArchitectureSpec>, ArchitectureError> {
-    let has_toml_components = toml_config.is_some_and(|config| !config.components.is_empty());
-    if let Some(synthesized) = macro_config {
-        if has_toml_components {
-            return Err(ArchitectureError::ConflictingDeclarations);
-        }
-        return build_architecture_spec(synthesized, true).map(Some);
-    }
-    match toml_config {
-        Some(config) if has_toml_components => build_architecture_spec(config, false).map(Some),
-        _ => Ok(None),
+    match (toml_config, macro_config) {
+        (Some(_), Some(_)) => Err(ArchitectureError::ConflictingDeclarations),
+        (None, Some(synthesized)) => build_architecture_spec(synthesized, true).map(Some),
+        (Some(config), None) => build_architecture_spec(config, false).map(Some),
+        (None, None) => Ok(None),
     }
 }
 
@@ -1086,6 +1075,70 @@ mod tests {
 
         assert_eq!(error, expected);
         assert_eq!(index.architecture_error(), Some(&expected));
+    }
+
+    #[rstest::rstest]
+    #[case::empty_macro_only(None, "omnicoach_arch::define_architecture! {}\n")]
+    #[case::comment_only_macro(None, "omnicoach_arch::define_architecture! { /* empty */ }\n")]
+    #[case::empty_macro_with_toml_components(
+        Some(indoc::indoc! {r#"
+            [[architecture.components]]
+            name = "Core"
+            roots = ["core"]
+        "#}),
+        "omnicoach_arch::define_architecture! {}\n"
+    )]
+    fn try_architecture_spec_fails_closed_on_empty_macro_declaration(
+        #[case] toml_content: Option<&str>,
+        #[case] architecture_source: &str,
+    ) {
+        let root = Path::new("/repo");
+        let mut files = vec![
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("src/lib.rs", "pub mod architecture;\n"),
+            ("src/architecture.rs", architecture_source),
+        ];
+        files.extend(toml_content.map(|content| (".omnicoach.toml", content)));
+        let source = MemoryFileSource::from_relative_files(root, &files);
+        let config = toml_content.map_or_else(ProjectConfig::default, |content| {
+            ProjectConfig::from_toml_str(content).expect("valid TOML config")
+        });
+        let index = ProjectIndex::discover_with_config(root, &source, &config)
+            .expect("index discovery should succeed");
+        let expected = ArchitectureError::InvalidMacroDeclaration(
+            omnicoach_arch::ParseError::EmptyDeclaration,
+        );
+
+        let error = index
+            .try_architecture_spec()
+            .expect_err("empty define_architecture! must fail closed");
+
+        assert_eq!(error, expected);
+        assert_eq!(index.architecture_error(), Some(&expected));
+    }
+
+    #[test]
+    fn try_architecture_spec_ignores_doc_comment_mentioning_define_architecture() {
+        let root = Path::new("/repo");
+        let source = MemoryFileSource::from_relative_files(
+            root,
+            &[
+                ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+                ("src/lib.rs", "pub mod architecture;\n"),
+                (
+                    "src/architecture.rs",
+                    "//! Notes mentioning define_architecture! without invoking it.\npub fn info() {}\n",
+                ),
+            ],
+        );
+        let index = ProjectIndex::new(ProjectLayout::discover(root, &source, &[]), &source);
+
+        assert!(
+            index
+                .try_architecture_spec()
+                .expect("no macro call")
+                .is_none()
+        );
     }
 
     #[test]

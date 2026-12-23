@@ -74,4 +74,4 @@ Enable `features = ["parse"]` to parse the delimiter-stripped body of `define_ar
 }
 ```
 
-Unknown, duplicate, or out-of-order parenthesized clauses fail closed with a structured `ParseError`.
+Empty declarations and unknown, duplicate, or out-of-order parenthesized clauses fail closed with a structured `ParseError`.

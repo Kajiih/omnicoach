@@ -87,7 +87,7 @@ impl<'s> RustIndex<'s> {
     /// # Errors
     ///
     /// Returns [`ArchitectureError::InvalidMacroDeclaration`] when `define_architecture!` contains
-    /// an unknown, duplicate, or out-of-order clause or malformed syntax, or
+    /// an empty declaration, an unknown, duplicate, or out-of-order clause, or malformed syntax, or
     /// [`ArchitectureError::Io`] when `src/architecture.rs` or a Rust source file under
     /// `source_root` cannot be read or traversed.
     pub(in crate::code_lint::project) fn macro_architecture_config(

@@ -14,7 +14,7 @@
 //!   [`architecture_component!`].
 //! - **`parse` (opt-in):** exposes `parse_define_architecture`, `parse_component_arg`,
 //!   `DefinedComponent`, `DefinedSubmodule`, `ComponentRef`, and `ParseError`, failing closed on
-//!   unknown, duplicate, or out-of-order clauses.
+//!   empty declarations and unknown, duplicate, or out-of-order clauses.
 //!
 //! # Example
 //!
@@ -150,6 +150,12 @@ macro_rules! __define_submodules {
 /// }
 /// ```
 ///
+/// Empty `define_architecture! {}` declarations fail to compile:
+///
+/// ```compile_fail
+/// omnicoach_arch::define_architecture! {}
+/// ```
+///
 /// Lone commas in empty lists fail to compile:
 ///
 /// ```compile_fail
@@ -160,13 +166,11 @@ macro_rules! __define_submodules {
 #[macro_export]
 macro_rules! define_architecture {
     ($(
-        $(
-            $(#[$meta:meta])*
-            $node:ident => [ $( $( $dep:ident ),+ $(,)? )? ]
-                $( (owns_external: [ $( $( $ext:literal ),+ $(,)? )? ]) )?
-                $( (modules: { $($mods:tt)* }) )?
-        ),+ $(,)?
-    )?) => {
+        $(#[$meta:meta])*
+        $node:ident => [ $( $( $dep:ident ),+ $(,)? )? ]
+            $( (owns_external: [ $( $( $ext:literal ),+ $(,)? )? ]) )?
+            $( (modules: { $($mods:tt)* }) )?
+    ),+ $(,)?) => {
         /// Architectural components representing bounded functional units across the codebase.
         #[derive(
             ::core::fmt::Debug,
@@ -179,24 +183,24 @@ macro_rules! define_architecture {
             ::core::hash::Hash,
         )]
         pub enum ArchitectureComponent {
-            $( $(
+            $(
                 $(#[$meta])*
                 $node,
-            )+ )?
+            )+
         }
 
         impl ArchitectureComponent {
             /// All declared components in topological declaration order.
             #[must_use]
             pub const fn all() -> &'static [Self] {
-                &[ $( $( Self::$node, )+ )? ]
+                &[ $( Self::$node, )+ ]
             }
 
             /// The component's declared identifier as a static string slice.
             #[must_use]
             pub const fn as_str(self) -> &'static str {
                 match self {
-                    $( $( Self::$node => ::core::stringify!($node), )+ )?
+                    $( Self::$node => ::core::stringify!($node), )+
                 }
             }
         }
@@ -214,7 +218,7 @@ macro_rules! define_architecture {
         }
 
         const _: () = {
-            $( $(
+            $(
                 let _: &[&::core::primitive::str] = &[ $( $( $( $ext, )+ )? )? ];
                 $( $(
                     ::core::assert!(
@@ -229,7 +233,7 @@ macro_rules! define_architecture {
                     );
                 )+ )?
                 $crate::__define_submodules!($( $($mods)* )?);
-            )+ )?
+            )+
         };
     };
 }

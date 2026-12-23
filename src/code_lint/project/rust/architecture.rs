@@ -53,9 +53,6 @@ pub(super) fn evaluate_rust_file_architecture(
     };
     let summary = summarize_rust_file(file);
     let mut findings = FileArchitectureFindings::default();
-    if spec.components.is_empty() && !spec.from_macro_declarations {
-        return findings;
-    }
 
     collect_rust_missing_architecture_roots(
         &module_path,

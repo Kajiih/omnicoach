@@ -58,7 +58,7 @@ impl ProjectFacts {
         let mut components = Vec::new();
         let mut seen_components = BTreeSet::new();
 
-        if let Some(resolved) = spec.filter(|resolved| !resolved.components.is_empty()) {
+        if let Some(resolved) = spec {
             let included_declared: HashSet<&str> = match scope {
                 ProjectGraphScope::FullProject => resolved
                     .components

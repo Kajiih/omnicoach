@@ -45,6 +45,13 @@ impl Default for ContextConfig {
 /// Validation failure in an `[architecture]` configuration block.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArchitectureConfigError {
+    /// An explicit `[architecture]` table declares zero `[[architecture.components]]` entries.
+    #[error(
+        "`architecture.components`: `[architecture]` must declare at least one \
+         `[[architecture.components]]` entry (remove `[architecture]` if this project does not \
+         declare an architecture)"
+    )]
+    EmptyComponents,
     /// Two `[[architecture.components]]` entries share the same `name`.
     #[error("`architecture.components`: duplicate component `{0}`")]
     DuplicateComponent(String),
@@ -94,27 +101,15 @@ pub struct ArchitectureConfig {
     pub components: Vec<ArchitectureComponentConfig>,
 }
 
-impl Default for ArchitectureConfig {
-    fn default() -> Self {
-        Self {
-            source_roots: Vec::new(),
-            transitive_dependencies: true,
-            require_component_coverage: true,
-            ignore_type_checking_imports: false,
-            components: Vec::new(),
-        }
-    }
-}
-
 impl ArchitectureConfig {
-    /// Validates that component names are unique, every `depends-on` entry names an earlier
-    /// component in `[[architecture.components]]`, and every `public-exports` pattern compiles as
-    /// a valid glob.
+    /// Validates that at least one component is declared, component names are unique, every
+    /// `depends-on` entry names an earlier component in `[[architecture.components]]`, and every
+    /// `public-exports` pattern compiles as a valid glob.
     ///
     /// # Errors
     ///
-    /// Returns [`ArchitectureConfigError`] on duplicate component names, forward/unknown
-    /// `depends-on` references, or invalid `public-exports` glob syntax.
+    /// Returns [`ArchitectureConfigError`] on an empty component list, duplicate component names,
+    /// forward/unknown `depends-on` references, or invalid `public-exports` glob syntax.
     pub fn validate(&self) -> Result<(), ArchitectureConfigError> {
         validate_component_dag(&self.components)?;
         for component in &self.components {
@@ -353,6 +348,9 @@ pub fn compile_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
 pub(super) fn validate_component_dag(
     components: &[ArchitectureComponentConfig],
 ) -> Result<(), ArchitectureConfigError> {
+    if components.is_empty() {
+        return Err(ArchitectureConfigError::EmptyComponents);
+    }
     validate_topological_order(
         components,
         |component| component.name.as_str(),
@@ -552,18 +550,13 @@ mod tests {
 
     #[test]
     fn test_validate_rejects_invalid_public_export_glob() {
-        let architecture = ArchitectureConfig {
-            components: vec![ArchitectureComponentConfig {
-                name: "Auth".to_owned(),
-                roots: vec!["pkg.auth".to_owned()],
-                depends_on: Vec::new(),
-                isolate_children: false,
-                owns_external: Vec::new(),
-                public_exports: Some(vec!["[unclosed".to_owned()]),
-                submodules: Vec::new(),
-            }],
-            ..ArchitectureConfig::default()
-        };
+        let architecture: ArchitectureConfig = toml::from_str(indoc::indoc! {r#"
+            [[components]]
+            name = "Auth"
+            roots = ["pkg.auth"]
+            public-exports = ["[unclosed"]
+        "#})
+        .expect("parse architecture table");
         let error = architecture
             .validate()
             .expect_err("unclosed bracket glob in public-exports must fail validation");
@@ -661,6 +654,30 @@ mod tests {
                 ArchitectureConfigError::InvalidPublicExportGlob { .. }
             ))
         ));
+    }
+
+    #[rstest::rstest]
+    #[case::empty_table("[architecture]\n")]
+    #[case::explicit_empty_components("[architecture]\ncomponents = []\n")]
+    #[case::options_without_components("[architecture]\ntransitive-dependencies = false\n")]
+    fn test_from_toml_str_rejects_explicit_empty_architecture_table(#[case] content: &str) {
+        let error = ProjectConfig::from_toml_str(content)
+            .expect_err("explicit empty [architecture] table must fail validation");
+
+        assert_eq!(
+            error,
+            ProjectTomlError::Architecture(ArchitectureConfigError::EmptyComponents)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_file("")]
+    #[case::context_only("[context]\nsource-roots = [\"src\"]\n")]
+    fn test_from_toml_str_allows_omitted_architecture_table(#[case] content: &str) {
+        let parsed = ProjectConfig::from_toml_str(content)
+            .expect("config without [architecture] table should parse");
+
+        assert!(parsed.architecture.is_none());
     }
 
     #[test]
