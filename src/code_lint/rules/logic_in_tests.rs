@@ -34,9 +34,9 @@ pub const RULE: CodeRule = CodeRule {
             summary: "Flags control-flow statements and conditional expressions inside test functions.",
             what_it_does: indoc::indoc! {r"
                 Flags branching and loop constructs directly inside a test function body: `if`,
-                `match`, `for`, `while`, `try`, conditional `if`-`else` expressions, and
-                `if`-filtered comprehensions in Python; `if`, `match`, `for`, `while`, and `loop`
-                expressions in Rust.
+                `match`, `for`, `while`, `try`/`except` (excluding bare `try`/`finally` teardown
+                blocks), conditional `if`-`else` expressions, and `if`-filtered comprehensions in
+                Python; `if`, `match`, `for`, `while`, and `loop` expressions in Rust.
 
                 Nested helper functions, classes, and closures or `lambda` expressions defined
                 inside a test are not inspected, so fake implementations and sort callbacks may
@@ -178,6 +178,14 @@ crate::test_utils::rule_test!(
                         assert by_id == {1: "alice"}
                         assert lazy_names == ("alice",)
                 "#,
+                bare_try_finally_exempt => r"
+                    def test_unix_socket_routing():
+                        server = start_socket()
+                        try:
+                            assert route() is not None
+                        finally:
+                            server.close()
+                ",
             ],
             fail: [
                 if_statement => r#"
@@ -220,11 +228,96 @@ crate::test_utils::rule_test!(
                             parse("bad")
                         except ValueError as err:
                             assert str(err) == "bad"
+                "# => {
+                    span: r#"
+                        try:
+                            parse("bad")
+                        except ValueError as err:
+                            assert str(err) == "bad"
+                    "#,
+                    summary: "a `try`/`except` statement",
+                },
+                try_except_star_statement => r#"
+                    def test_try_except_star():
+                        try:
+                            run_group()
+                        except* ValueError as err_group:
+                            assert len(err_group.exceptions) == 1
+                "# => {
+                    span: r#"
+                        try:
+                            run_group()
+                        except* ValueError as err_group:
+                            assert len(err_group.exceptions) == 1
+                    "#,
+                    summary: "a `try`/`except` statement",
+                },
+                try_except_else_statement => r#"
+                    def test_try_except_else():
+                        try:
+                            value = parse("1")
+                        except ValueError:
+                            raise AssertionError("unexpected failure")
+                        else:
+                            assert value == 1
+                "# => r#"
+                    try:
+                        value = parse("1")
+                    except ValueError:
+                        raise AssertionError("unexpected failure")
+                    else:
+                        assert value == 1
+                "#,
+                try_except_finally_statement => r#"
+                    def test_try_except_finally():
+                        resource = open_resource()
+                        try:
+                            parse("bad")
+                        except ValueError as err:
+                            assert str(err) == "bad"
+                        finally:
+                            resource.close()
                 "# => r#"
                     try:
                         parse("bad")
                     except ValueError as err:
                         assert str(err) == "bad"
+                    finally:
+                        resource.close()
+                "#,
+                branch_inside_bare_try_finally_body => r#"
+                    def test_branch_in_try_body(flag):
+                        server = start_socket()
+                        try:
+                            if flag:
+                                assert route() is not None
+                        finally:
+                            server.close()
+                "# => r#"
+                    if flag:
+                        assert route() is not None
+                "#,
+                branch_inside_bare_try_finally_cleanup => r#"
+                    def test_branch_in_finally(server):
+                        try:
+                            assert route() is not None
+                        finally:
+                            if server is not None:
+                                server.close()
+                "# => r#"
+                    if server is not None:
+                        server.close()
+                "#,
+                loop_inside_bare_try_finally_cleanup => r#"
+                    def test_loop_in_finally(streams):
+                        try:
+                            assert route() is not None
+                        finally:
+                            for stream in streams:
+                                stream.close()
+                "# => r#"
+                    for stream in streams:
+                        stream.close()
                 "#,
                 ternary_if_expression => r#"
                     def test_ternary(flag):

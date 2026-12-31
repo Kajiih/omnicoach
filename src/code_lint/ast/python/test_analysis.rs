@@ -140,7 +140,9 @@ pub fn collect_test_logic_constructs(file: &ParsedFile) -> Vec<TestLogicConstruc
                 Stmt::Match(_) => Some("a `match` statement"),
                 Stmt::For(_) => Some("a `for` loop"),
                 Stmt::While(_) => Some("a `while` loop"),
-                Stmt::Try(_) => Some("a `try` statement"),
+                Stmt::Try(try_statement) if !try_statement.handlers.is_empty() => {
+                    Some("a `try`/`except` statement")
+                }
                 _ => None,
             };
             if let Some(description) = construct {
