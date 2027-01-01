@@ -15,8 +15,8 @@ const BANNED: ListOption = ListOption {
     doc: "Type suffixes flagged at the end of an identifier.",
     default: FilterListDefaults {
         base: &[
-            "_list", "_arr", "_dict", "_map", "_vec", "_str", "_int", "_bool", "_set", "_ptr",
-            "_float", "_byte",
+            "_list", "_arr", "_dict", "_map", "_vec", "_str", "_int", "_bool", "_ptr", "_float",
+            "_byte",
         ],
         extend: &[],
         remove: &[],
@@ -62,11 +62,16 @@ pub const RULE: CodeRule<ListOption> = CodeRule {
                   `_dict` in a payload schema): add only those suffixes to `remove-banned` under
                   `[rules.type-suffixed-name]` in `.omnicoach.toml` rather than ignoring the file
                   with `per-file-ignores`, so other type-suffixed local variables in the module
-                  (such as `_str` or `_set`) are still checked.
+                  (such as `_str` or `_int`) are still checked.
                 - A single parameter or attribute name fixed by an external caller contract (such as
                   `hook_arr`): suppress that site with `# omni:ignore[type-suffixed-name]` and a
                   reason rather than weakening `remove-banned` across the project."}),
-            known_problems: None,
+            known_problems: Some(indoc::indoc! {r#"
+                `_set` is excluded from the default suffix list because it frequently names an
+                English past-participle state (`env_set`, `value_set`, `fields_set`) or a domain
+                type (`local_set`, `syntax_set`, `theme_set`) rather than a `set`/`HashSet`
+                collection. Opt in per project with `extend-banned = ["_set"]` under
+                `[rules.type-suffixed-name]`."#}),
             references: &[Reference {
                 title: "Making Wrong Code Look Wrong (Joel Spolsky)",
                 url: "https://www.joelonsoftware.com/2005/05/11/making-wrong-code-look-wrong/",
@@ -169,6 +174,13 @@ crate::test_utils::rule_test!(
                         def update(self) -> None:
                             self.users_dict = {}
                 "#,
+                set_suffix_not_banned_by_default => r#"
+                    from collections.abc import Mapping
+
+                    env_set: Mapping[str, str] = {}
+                    fields_set = {"name"}
+                    OP_CODE_NOT_SET = -1
+                "#,
             ],
             fail: [
                 assignment_binding => r#"
@@ -229,6 +241,15 @@ crate::test_utils::rule_test!(
                     fn run(node: &Node) -> bool {
                         let has_map = node.children().any(|child| child.kind() == "map");
                         has_map
+                    }
+                "#,
+                set_suffix_not_banned_by_default => r#"
+                    struct Cell {
+                        value_set: bool,
+                    }
+
+                    fn run(local_set: &LocalSet) {
+                        let was_set = false;
                     }
                 "#,
             ],
