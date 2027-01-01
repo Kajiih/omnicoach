@@ -15,8 +15,8 @@ const BANNED: ListOption = ListOption {
     doc: "Time-unit suffixes flagged at the end of an identifier.",
     default: FilterListDefaults {
         base: &[
-            "_seconds", "_secs", "_sec", "_minutes", "_mins", "_min", "_hours", "_hrs", "_hr",
-            "_days", "_millis", "_ms", "_micros", "_us", "_nanos", "_ns",
+            "_seconds", "_secs", "_sec", "_minutes", "_mins", "_hours", "_hrs", "_hr", "_days",
+            "_millis", "_ms", "_micros", "_us", "_nanos", "_ns",
         ],
         extend: &[],
         remove: &[],
@@ -63,9 +63,14 @@ pub const RULE: CodeRule<ListOption> = CodeRule {
                 fixed with a time-unit suffix (such as `timeout_secs` in a JSON payload); convert to
                 `timedelta` or `Duration` at the parsing boundary and suppress the schema field with
                 `# omni:ignore[primitive-duration]` and a reason."}),
-            known_problems: Some(indoc::indoc! {r"
-                Only the name is read, not the type, so a suffixed name is flagged even when it
-                already holds a `timedelta` or `Duration`."}),
+            known_problems: Some(indoc::indoc! {r#"
+                - Only the name is read, not the type, so a suffixed name is flagged even when it
+                  already holds a `timedelta` or `Duration`.
+                - Bare `_min` is excluded from the default suffix list because it overwhelmingly
+                  denotes a minimum bound (`ASCII_VISIBLE_MIN`, `durations_min`, `n_min`) rather
+                  than minutes; `_mins` and `_minutes` remain banned by default, and projects can
+                  opt `_min` back in with `extend-banned = ["_min"]` under
+                  `[rules.primitive-duration]`."#}),
             references: &[
                 Reference {
                     title: "Python docs: datetime.timedelta",
@@ -157,11 +162,18 @@ crate::test_utils::rule_test!(
                         def update(self) -> None:
                             self.timeout_secs = 10
                 "#,
+                min_suffix_not_banned_by_default => r#"
+                    MEMBER_WINDOW_MIN = 64
+                    durations_min = 0.005
+                "#,
             ],
             fail: [
                 variable_with_seconds_suffix => r#"
                     timeout_secs = 10
                 "# => "timeout_secs",
+                variable_with_mins_suffix => r#"
+                    retry_mins = 5
+                "# => "retry_mins",
                 variable_with_millis_suffix => r#"
                     delay_ms = 250
                 "# => "delay_ms",
@@ -196,6 +208,13 @@ crate::test_utils::rule_test!(
                 exact_suffix_without_prefix_exempt => r#"
                     fn run() {
                         let _secs = 5;
+                    }
+                "#,
+                min_suffix_not_banned_by_default => r#"
+                    const ASCII_VISIBLE_MIN: u8 = 0x20;
+
+                    fn run() {
+                        let n_min = 0usize;
                     }
                 "#,
             ],
