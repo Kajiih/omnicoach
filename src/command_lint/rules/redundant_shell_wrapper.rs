@@ -118,12 +118,10 @@ fn is_redundant_shell_wrapper(cmd: &InterceptedCommand) -> bool {
     if !cmd.env_assignments.is_empty() || cmd.has_dynamic_word() {
         return false;
     }
-    if matches!(cmd.program_base_name(), "bash" | "sh") {
-        is_redundant_shell_c(cmd)
-    } else if cmd.program_name() == "eval" {
-        is_redundant_eval(cmd)
-    } else {
-        false
+    match (cmd.program_name(), cmd.program_base_name()) {
+        (_, "bash" | "sh") => is_redundant_shell_c(cmd),
+        ("eval", _) => is_redundant_eval(cmd),
+        _ => false,
     }
 }
 
