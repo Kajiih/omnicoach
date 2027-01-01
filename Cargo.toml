@@ -42,7 +42,7 @@ globset = "0.4"
 ignore = "0.4"
 indoc = "2.0.7"
 line-index = "0.1.2"
-omnicoach-arch = { path = "crates/omnicoach-arch", version = "0.0.1", features = ["parse"] }
+omnicoach-arch = { path = "crates/omnicoach-arch", version = "0.0.2", features = ["parse"] }
 path-clean = "1.0"
 # Held on 0.0.357 (stable `rowan 0.17`) until upstream ships stable `rowan 0.18` and `ra-ap-rustc_unicode` (see ROADMAP.md).
 ra_ap_syntax = "0.0.357"
@@ -55,7 +55,7 @@ serde_json = "1.0"
 similar = "2.7"
 strsim = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-tagonomy = { path = "crates/tagonomy", version = "0.0.2" }
+tagonomy = { path = "crates/tagonomy", version = "0.0.3" }
 thiserror = "2.0"
 toml = { version = "1.1", features = ["preserve_order"] }
 unicode-ident = "1.0"
@@ -83,7 +83,7 @@ members = [".", "crates/omnicoach-arch", "crates/omnicoach-py", "crates/tagonomy
 default-members = [".", "crates/omnicoach-arch", "crates/tagonomy"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "Lightweight, high-signal static analysis and command linter for Python and Rust"
 repository = "https://github.com/Kajiih/omnicoach"

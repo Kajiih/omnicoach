@@ -1,6 +1,6 @@
 [package]
 name = "omnicoach-arch"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 description = "Compile-time-checked Rust component DAG declaration macros and optional DSL parser for omnicoach"
 readme = "README.md"
